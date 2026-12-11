@@ -78,11 +78,56 @@ struct RawTable {
 struct RawRow {
     name: String,
     #[serde(default)]
-    when: RawWhen,
+    when: Alternatives,
     to: Option<String>,
     role: Option<String>,
     leave: Option<bool>,
     review: Option<bool>,
+}
+
+/// `when` is one table of conditions, or a list of tables: the row then takes a message that meets all the
+/// conditions of any one of them.
+#[derive(Debug)]
+struct Alternatives(Vec<RawWhen>);
+
+impl Default for Alternatives {
+    fn default() -> Alternatives {
+        Alternatives(vec![RawWhen::default()])
+    }
+}
+
+impl<'de> Deserialize<'de> for Alternatives {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<Alternatives, D::Error> {
+        use serde::de::{MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Alternatives;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a table of conditions or a list of such tables")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Alternatives, A::Error> {
+                Ok(Alternatives(vec![RawWhen::deserialize(
+                    MapAccessDeserializer::new(map),
+                )?]))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Alternatives, A::Error> {
+                let mut all = Vec::new();
+                while let Some(w) = seq.next_element::<RawWhen>()? {
+                    all.push(w);
+                }
+                Ok(Alternatives(all))
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -183,8 +228,15 @@ struct Conditions {
 #[derive(Debug)]
 pub struct Row {
     pub name: String,
-    cond: Conditions,
+    /// The alternatives: the row takes a message that meets every condition of at least one of them.
+    cond: Vec<Conditions>,
     pub dest: Dest,
+}
+
+impl Row {
+    pub fn matches(&self, m: &Facts) -> bool {
+        self.cond.iter().any(|c| c.matches(m))
+    }
 }
 
 #[derive(Debug)]
@@ -318,7 +370,7 @@ impl Table {
                 }
             }
             rows.push(Row {
-                cond: conditions(r.when, &name)?,
+                cond: alternatives(r.when, &name)?,
                 name,
                 dest,
             });
@@ -407,6 +459,15 @@ fn destination(r: &RawRow, name: &str, aliases: &[String]) -> Result<Dest> {
         address: address.to_owned(),
         tag: tag.map(str::to_owned),
     })
+}
+
+fn alternatives(w: Alternatives, row: &str) -> Result<Vec<Conditions>> {
+    if w.0.is_empty() {
+        return Err(Error::Config(format!(
+            "row `{row}`: `when` is an empty list, which would match nothing"
+        )));
+    }
+    w.0.into_iter().map(|one| conditions(one, row)).collect()
 }
 
 fn conditions(w: RawWhen, row: &str) -> Result<Conditions> {
@@ -568,7 +629,7 @@ impl Conditions {
 impl Table {
     /// The row that takes a message, or None when none does.
     pub fn decide(&self, m: &Facts) -> Option<usize> {
-        self.rows.iter().position(|r| r.cond.matches(m))
+        self.rows.iter().position(|r| r.matches(m))
     }
 
     fn dest(&self, row: Option<usize>) -> &Dest {
@@ -774,7 +835,7 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
     for m in &all {
         let mut taken: Option<usize> = None;
         for (i, row) in table.rows.iter().enumerate() {
-            if row.cond.matches(m) {
+            if row.matches(m) {
                 accs[i].alone += 1;
                 taken.get_or_insert(i);
             }
@@ -1159,7 +1220,7 @@ mod tests {
             "version = 1\n[[row]]\nname = \"a\"\nleave = true\nwhen = { from_domain = [\"example.com\", \"example.net\"], list_unsubscribe = true, after = \"2024-01-01\", before = \"2025-01-01\", larger_than = 50 }\n",
         )
         .unwrap();
-        let c = &t.rows[0].cond;
+        let c = &t.rows[0].cond[0];
         let mut m = facts_of("news@shop.example.com");
         m.list_unsubscribe = true;
         assert!(c.matches(&m), "the registrable domain matches");
@@ -1188,9 +1249,38 @@ mod tests {
         m.recipients = vec![("me+shop@example.org".into(), Some("shop".into()))];
         m.labels = vec!["\\inbox".into()];
         m.folder = "[Gmail]/All Mail".into();
-        assert!(t.rows[0].cond.matches(&m));
+        assert!(t.rows[0].matches(&m));
         m.recipients = vec![("me@example.org".into(), None)];
-        assert!(!t.rows[0].cond.matches(&m));
+        assert!(!t.rows[0].matches(&m));
+    }
+
+    #[test]
+    fn a_list_of_condition_tables_takes_a_message_that_meets_any_one_of_them() {
+        let t = parse(
+            "version = 1\n[[row]]\nname = \"a\"\nleave = true\nwhen = [{ from = \"a@x.example\" }, { list_unsubscribe = true, bulk = true }]\n",
+        )
+        .unwrap();
+        let mut m = facts_of("a@x.example");
+        assert!(t.rows[0].matches(&m), "the first alternative");
+        m = facts_of("b@x.example");
+        assert!(!t.rows[0].matches(&m));
+        m.list_unsubscribe = true;
+        assert!(
+            !t.rows[0].matches(&m),
+            "one condition of the second alternative is not enough"
+        );
+        m.bulk = true;
+        assert!(t.rows[0].matches(&m), "the second alternative");
+        assert!(
+            err("version = 1\n[[row]]\nname = \"a\"\nleave = true\nwhen = []\n")
+                .contains("empty list")
+        );
+        let unknown =
+            err("version = 1\n[[row]]\nname = \"a\"\nleave = true\nwhen = [{ colour = 1 }]\n");
+        assert!(
+            unknown.contains("line") && unknown.contains("colour"),
+            "{unknown}"
+        );
     }
 
     #[test]

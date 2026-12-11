@@ -276,6 +276,40 @@ when = { from = "*@nowhere.invalid" }
 }
 
 #[test]
+fn a_row_can_take_a_message_in_any_one_of_several_ways() {
+    let dir = TempDir::new("sort-alternatives");
+    let path = inventory(&dir);
+    let store = Store::open_existing(&path).unwrap();
+    let table = |when: &str| {
+        Table::parse(
+            &format!(
+                "version = 1\n[[row]]\nname = \"either\"\nto = \"me+either@example.org\"\nwhen = {when}\n"
+            ),
+            &addresses(),
+        )
+        .unwrap()
+    };
+    let taken = |when: &str| {
+        let r = sorting::dry_run(&store, &table(when), &Limits::default()).unwrap();
+        r.rows.iter().find(|s| s.name == "either").unwrap().messages
+    };
+    // the shop (2) and the bank (1) are three different messages
+    assert_eq!(taken(r#"[{ plus = "shop" }, { plus = "bank" }]"#), 3);
+    // two ways that reach the same message take it once
+    assert_eq!(
+        taken(r#"[{ plus = "bank" }, { from_domain = "example.com", plus = "bank" }]"#),
+        1
+    );
+    // all conditions of one alternative must hold: the shop wrote nothing itself
+    assert_eq!(
+        taken(r#"[{ plus = "shop", sent = true }, { plus = "bank" }]"#),
+        1
+    );
+    // a single table still reads as before
+    assert_eq!(taken(r#"{ plus = "shop" }"#), 2);
+}
+
+#[test]
 fn the_target_limits_show_up_as_warnings_before_anything_is_imported() {
     let dir = TempDir::new("sort-limits");
     let path = inventory(&dir);
