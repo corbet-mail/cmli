@@ -13,7 +13,7 @@ around it that makes a mailbox move safe to run once and safe to repeat:
 | Piece | What it does | Status |
 |---|---|---|
 | `survey` | Reads the source without touching it and reports what an import would bring: messages, bytes, unread, folders or labels, messages without a `Message-ID`, repeated ids, messages over the target's size limit. Headers and sizes only, no bodies, no writes. | available |
-| `run` | Drives the import and the export for one job. A rerun converges instead of duplicating. | planned |
+| `run` | Drives the import (source into a local archive) and the export (archive into the target account) for one job. A rerun converges instead of duplicating; `--dry-run` plans without writing to the target. | available |
 | `verify` | Compares the source listing, the engine's archive and the target, message by message, and writes a receipt. | planned |
 | `empty` | Removes from the source exactly the messages the receipt proves are in the target. Never part of any default flow. | planned |
 
@@ -53,6 +53,17 @@ max_message_size = 26214400
 max_mailboxes = 250
 ```
 
+## What `run` does and does not do
+
+* The copy keeps each message's original date, read/unread state, flags and folder (or labels: one message
+  with several labels is one message in several mailboxes).
+* It exports mailboxes and emails only, never prunes and never rewrites the flags of mail the target already
+  holds, so a repeated or resumed run adds only what is missing.
+* Mail without a label lands in the folder named after the Takeout file it came from; renaming that
+  folder is a decision for the person whose mail it is.
+* A dry run still lets the engine create an empty archive file; it copies no mail into it and writes nothing to the target.
+* The archive is a full local copy of the source mail, kept until the owner removes it. It is not a backup.
+
 ## Safety properties
 
 * The source is read-only except in `empty`, and `empty` is a separate command
@@ -65,6 +76,8 @@ max_mailboxes = 250
 * Passwords travel in the environment of the child process, never on a command
   line, and are never printed. A job file that cannot be parsed is reported by
   line number and message only.
+* An `imap://` source is upgraded with STARTTLS; with `allow_cleartext` it stays in the clear, exactly as the
+  engine does, so a survey and a run reach the source the same way.
 * cmli keeps every message. It deletes nothing at the source unless `empty` is
   run, and nothing at the target, ever.
 
@@ -84,8 +97,21 @@ max_mailboxes = 250
 cargo test
 ```
 
-The tests run against a throwaway IMAP server that cmli's own test suite
-starts on a loopback port. No network and no real mailbox is involved.
+Most tests run against a throwaway IMAP server that the suite starts on a loopback port, and against a
+stand-in for the engine. No network and no real mailbox is involved.
+
+The tests of a whole run use the real engine and a throwaway Stalwart server that the suite sets up in a
+temporary directory (no privilege, loopback ports only). They need three programs, named in the
+environment, and say so and pass without running when one is missing:
+
+| Variable | Program |
+|---|---|
+| `CMLI_TEST_VANDELAY` | the Vandelay engine |
+| `CMLI_TEST_STALWART` | the Stalwart server |
+| `CMLI_TEST_STALWART_CLI` | the Stalwart command line tool |
+
+They show that an IMAP source and a Takeout tree arrive whole, that the target's own filing rules do not
+touch imported mail, that a rerun adds nothing, and that new mail at the source arrives in the next run.
 
 ## Licence
 

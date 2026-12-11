@@ -44,7 +44,7 @@ pub struct Source {
     pub password: Option<SecretRef>,
     /// Authorization identity for a master-user login (imap only).
     pub act_as: Option<String>,
-    /// Permit credentials over a connection that is not encrypted. Loopback is always allowed.
+    /// Permit credentials over an `imap://` connection that is not encrypted. Without it the connection must upgrade with STARTTLS or the run is refused; with it no upgrade is attempted (the copy engine behaves the same).
     #[serde(default)]
     pub allow_cleartext: bool,
     /// The directory of a takeout or maildir source.
@@ -167,6 +167,17 @@ impl Job {
                 }
             }
             SourceKind::Takeout | SourceKind::Maildir => {
+                if s.kind == SourceKind::Takeout && (!s.include.is_empty() || !s.exclude.is_empty())
+                {
+                    return Err(Error::Config(
+                        "source.include and source.exclude do not apply to a takeout source".into(),
+                    ));
+                }
+                if !s.skip_roles.is_empty() {
+                    return Err(Error::Config(
+                        "source.skip_roles belongs to imap sources".into(),
+                    ));
+                }
                 if s.path.is_none() {
                     return Err(Error::Config(
                         "source.path is required for a takeout or maildir source".into(),

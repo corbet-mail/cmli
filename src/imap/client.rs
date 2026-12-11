@@ -11,7 +11,7 @@ use crate::secret::Secret;
 use base64::Engine as _;
 use std::collections::BTreeSet;
 use std::io::{self, BufReader, Read, Write};
-use std::net::{IpAddr, TcpStream};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,7 +47,7 @@ impl Write for Stream {
 
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// Allow credentials over a connection that is not encrypted (loopback never needs this).
+    /// Allow credentials over an `imap://` connection that is not encrypted; no STARTTLS upgrade is attempted.
     pub allow_cleartext: bool,
     /// How long one read or write may take.
     pub io_timeout: Duration,
@@ -115,11 +115,6 @@ pub fn parse_url(url: &str) -> Result<Endpoint> {
         port,
         implicit_tls,
     })
-}
-
-fn is_loopback(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
@@ -336,7 +331,6 @@ pub struct Connection {
 impl Connection {
     pub fn connect(url: &str, opts: Options) -> Result<Connection> {
         let ep = parse_url(url)?;
-        let loopback = is_loopback(&ep.host);
         let tcp = TcpStream::connect((ep.host.as_str(), ep.port)).map_err(|e| {
             Error::Source(format!("cannot connect to {}:{}: {e}", ep.host, ep.port))
         })?;
@@ -367,14 +361,16 @@ impl Connection {
         }
         conn.refresh_capabilities()?;
         if !ep.implicit_tls {
-            if conn.caps.contains("STARTTLS") {
+            if conn.opts.allow_cleartext {
+                // As the copy engine does with `imap://` and its own permission for the clear: no upgrade is attempted.
+            } else if conn.caps.contains("STARTTLS") {
                 conn.run_ok("STARTTLS")?;
                 let Stream::Plain(tcp) = conn.r.into_inner() else {
                     unreachable!("STARTTLS starts from a plain stream")
                 };
                 conn.r = BufReader::new(start_tls(&ep.host, tcp)?);
                 conn.refresh_capabilities()?;
-            } else if !loopback && !conn.opts.allow_cleartext {
+            } else {
                 return Err(Error::Refused(format!(
                     "{} offers no STARTTLS and the job does not allow credentials in the clear (source.allow_cleartext)",
                     ep.host

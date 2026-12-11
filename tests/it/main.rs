@@ -4,6 +4,11 @@
 //! One integration test binary (one link of the dependency closure). Tests that need an external program
 //! (the importer, a throwaway mail server) skip themselves, saying so, unless the program is named in the environment.
 
+#[cfg(unix)]
+mod engine;
 mod fake_imap;
+#[cfg(unix)]
+mod real;
+mod stalwart;
 mod support;
 mod survey;

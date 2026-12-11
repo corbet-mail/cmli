@@ -1,0 +1,334 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! The whole run with the real engine against a throwaway Stalwart server.
+
+use crate::stalwart::{Account, Server, Tools, tools};
+use crate::support::{TempDir, message};
+use std::collections::BTreeMap;
+use std::process::Output;
+
+/// A job from a source (a snippet of the `[source]` table) into the `new` account of the server.
+fn write_job(dir: &TempDir, tools: &Tools, server: &Server, source: &str) -> std::path::PathBuf {
+    let old = server.old();
+    let new = server.new_account();
+    let old_pw = dir.write("old.pw", &old.password);
+    let new_pw = dir.write("new.pw", &new.password);
+    dir.write(
+        "job.toml",
+        format!(
+            "[source]\n{}\n\n[target]\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\naccount = \"{}\"\n\n[archive]\npath = \"{}\"\n\n[engine]\nprogram = \"{}\"\n",
+            source.replace("@OLD_PW@", &old_pw.display().to_string()).replace("@OLD_USER@", &old.user),
+            server.http_url(),
+            new.user,
+            new_pw.display(),
+            new.user,
+            dir.path().join("archive.sqlite").display(),
+            tools.vandelay.display()
+        ),
+    )
+}
+
+fn cmli(args: &[&str], job: &std::path::Path) -> Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_cmli"))
+        .args(args)
+        .arg("--job")
+        .arg(job)
+        .output()
+        .unwrap()
+}
+
+fn show(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+/// Folder name to message count, folders without mail left out.
+fn counts(account: &BTreeMap<String, Vec<cmli::imap::client::Msg>>) -> BTreeMap<String, usize> {
+    account
+        .iter()
+        .filter(|(_, m)| !m.is_empty())
+        .map(|(k, v)| (k.clone(), v.len()))
+        .collect()
+}
+
+fn count_of(account: &BTreeMap<String, Vec<cmli::imap::client::Msg>>, folder: &str) -> usize {
+    account.get(folder).map_or(0, Vec::len)
+}
+
+fn unseen(msgs: &[cmli::imap::client::Msg]) -> usize {
+    msgs.iter().filter(|m| !m.seen()).count()
+}
+
+fn fill_source(server: &Server, who: &Account) {
+    server.append(
+        who,
+        "INBOX",
+        "\\Seen",
+        "15-Jan-2020 10:00:00 +0000",
+        &message("a@old.example", "one", "first"),
+    );
+    server.append(
+        who,
+        "INBOX",
+        "",
+        "16-Feb-2021 11:00:00 +0000",
+        &message("b@old.example", "two", "second"),
+    );
+    server.append(
+        who,
+        "INBOX",
+        "\\Seen \\Flagged",
+        "17-Mar-2022 12:00:00 +0000",
+        &message("c@old.example", "three", "third"),
+    );
+    server.append(
+        who,
+        "Receipts",
+        "\\Seen",
+        "18-Apr-2022 13:00:00 +0000",
+        &message("d@old.example", "four", "fourth"),
+    );
+    server.append(
+        who,
+        "Receipts",
+        "\\Seen",
+        "19-May-2022 14:00:00 +0000",
+        &message("e@old.example", "five", "fifth"),
+    );
+    server.append(
+        who,
+        "Junk Mail",
+        "",
+        "20-Jun-2022 15:00:00 +0000",
+        &message("j@old.example", "junk", "buy"),
+    );
+}
+
+#[test]
+fn an_imap_source_arrives_whole_unfiltered_and_a_rerun_adds_nothing() {
+    let Some(tools) = tools("an_imap_source_arrives_whole_unfiltered_and_a_rerun_adds_nothing")
+    else {
+        return;
+    };
+    let server = Server::start(&tools);
+    let (old, new) = (server.old(), server.new_account());
+    fill_source(&server, &old);
+
+    // The target already files everything that is delivered into "Filed"; one delivered message proves it does.
+    server.install_sieve(
+        &new,
+        "filing",
+        "require [\"fileinto\", \"mailbox\"];\r\nfileinto :create \"Filed\";\r\n",
+    );
+    server.deliver(
+        "outside@example.org",
+        &new.user,
+        &message("control@example.org", "control", "delivered"),
+    );
+    // One message of the source is already at the target, as after an interrupted copy: it must not be copied again.
+    server.append(
+        &new,
+        "INBOX",
+        "\\Seen \\Flagged",
+        "17-Mar-2022 12:00:00 +0000",
+        &message("c@old.example", "three", "third"),
+    );
+    let before = server.wait_for(&new, "Filed", 1);
+    assert_eq!(
+        count_of(&before, "Filed"),
+        1,
+        "the filing rule must be live: {before:?}\n{}",
+        server.log_tail()
+    );
+
+    let dir = TempDir::new("real-imap");
+    let job = write_job(
+        &dir,
+        &tools,
+        &server,
+        &format!(
+            "kind = \"imap\"\nurl = \"{}\"\nuser = \"@OLD_USER@\"\npassword = \"file:@OLD_PW@\"\nallow_cleartext = true\nskip_roles = [\"junk\"]",
+            server.imap_url()
+        ),
+    );
+    let source_before = server.read(&old);
+
+    // A dry run plans and says so; the target is untouched.
+    let dry = cmli(&["run", "--dry-run"], &job);
+    assert!(dry.status.success(), "{}", show(&dry));
+    assert!(show(&dry).contains("dry run"), "{}", show(&dry));
+    assert_eq!(
+        server.read(&new),
+        before,
+        "a dry run must not write the target"
+    );
+
+    let first = cmli(&["run"], &job);
+    assert!(
+        first.status.success(),
+        "{}\n{}",
+        show(&first),
+        server.log_tail()
+    );
+    let target = server.read(&new);
+    let expected: BTreeMap<String, usize> = BTreeMap::from([
+        ("INBOX".into(), 3),
+        ("Receipts".into(), 2),
+        ("Filed".into(), 1),
+    ]);
+    assert_eq!(counts(&target), expected, "{target:?}\n{}", show(&first));
+    assert_eq!(
+        unseen(&target["INBOX"]),
+        1,
+        "the unread message stays unread"
+    );
+    assert_eq!(
+        target["INBOX"]
+            .iter()
+            .filter(|m| m.flags.iter().any(|f| f == "\\Flagged"))
+            .count(),
+        1
+    );
+    let dates: Vec<String> = target["INBOX"]
+        .iter()
+        .filter_map(|m| m.internal_date.clone())
+        .collect();
+    for year in ["2020", "2021", "2022"] {
+        assert!(
+            dates.iter().any(|d| d.contains(year)),
+            "the original dates are kept: {dates:?}"
+        );
+    }
+    assert_eq!(
+        count_of(&target, "Filed"),
+        1,
+        "imported mail must not pass through the filing rule"
+    );
+    assert_eq!(
+        count_of(&target, "Junk Mail"),
+        0,
+        "a skipped folder stays behind"
+    );
+    assert_eq!(
+        server.read(&old),
+        source_before,
+        "the source must be exactly as it was"
+    );
+
+    // The same run again changes nothing.
+    let again = cmli(&["run"], &job);
+    assert!(again.status.success(), "{}", show(&again));
+    assert_eq!(
+        counts(&server.read(&new)),
+        expected,
+        "a rerun must not duplicate"
+    );
+
+    // New mail at the source arrives in the next run, and only that.
+    server.append(
+        &old,
+        "INBOX",
+        "",
+        "01-Jul-2022 09:00:00 +0000",
+        &message("f@old.example", "six", "sixth"),
+    );
+    let third = cmli(&["run"], &job);
+    assert!(third.status.success(), "{}", show(&third));
+    let target = server.read(&new);
+    assert_eq!(count_of(&target, "INBOX"), 4, "{target:?}");
+    assert_eq!(count_of(&target, "Receipts"), 2);
+    assert_eq!(count_of(&target, "Filed"), 1);
+}
+
+#[test]
+fn a_takeout_mbox_keeps_its_labels_and_dates() {
+    let Some(tools) = tools("a_takeout_mbox_keeps_its_labels_and_dates") else {
+        return;
+    };
+    let server = Server::start(&tools);
+    let dir = TempDir::new("real-takeout");
+    let mbox = "\
+From 1@xxx Mon Jan 15 10:00:00 +0000 2020
+Message-ID: <t1@old.example>
+Date: Wed, 15 Jan 2020 10:00:00 +0000
+X-Gmail-Labels: Inbox,Receipts
+Subject: one
+
+first
+
+From 2@xxx Tue Feb 16 11:00:00 +0000 2021
+Message-ID: <t2@old.example>
+Date: Tue, 16 Feb 2021 11:00:00 +0000
+X-Gmail-Labels: Inbox,Unread
+Subject: two
+
+second
+
+From 3@xxx Thu Mar 17 12:00:00 +0000 2022
+Message-ID: <t3@old.example>
+Date: Thu, 17 Mar 2022 12:00:00 +0000
+X-Gmail-Labels: Sent
+Subject: three
+
+third
+
+From 4@xxx Mon Apr 18 13:00:00 +0000 2022
+Message-ID: <t4@old.example>
+Date: Mon, 18 Apr 2022 13:00:00 +0000
+Subject: four
+
+fourth
+";
+    dir.write("takeout/Mail/All mail Including Spam and Trash.mbox", mbox);
+    dir.write(
+        "takeout/Calendar/me.ics",
+        "BEGIN:VCALENDAR\nEND:VCALENDAR\n",
+    );
+    let job = write_job(
+        &dir,
+        &tools,
+        &server,
+        &format!(
+            "kind = \"takeout\"\npath = \"{}\"",
+            dir.path().join("takeout").display()
+        ),
+    );
+    let run = cmli(&["run"], &job);
+    assert!(
+        run.status.success(),
+        "{}\n{}",
+        show(&run),
+        server.log_tail()
+    );
+    let target = server.read(&server.new_account());
+    // Four messages, five places: the first one carries two labels and is ONE message in two mailboxes.
+    let expected: BTreeMap<String, usize> = BTreeMap::from([
+        ("INBOX".into(), 2),
+        ("Receipts".into(), 1),
+        ("Sent Items".into(), 1),
+        ("All mail Including Spam and Trash".into(), 1),
+    ]);
+    assert_eq!(counts(&target), expected, "{target:?}");
+    let mut ids: Vec<&str> = target
+        .values()
+        .flatten()
+        .filter_map(|m| m.message_id.as_deref())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 4, "four distinct messages: {ids:?}");
+    assert_eq!(
+        unseen(&target["INBOX"]),
+        1,
+        "the Unread label becomes an unread message"
+    );
+    assert!(target["INBOX"].iter().any(|m| {
+        m.internal_date
+            .as_deref()
+            .is_some_and(|d| d.contains("2020"))
+    }));
+}

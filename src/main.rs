@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 
 use clap::{Parser, Subcommand};
+use cmli::engine;
 use cmli::error::{Result, exit};
 use cmli::job::Job;
 use cmli::survey;
@@ -30,6 +31,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Copy the source into the target: the import into the archive, then the export. Safe to repeat.
+    Run {
+        /// The job file.
+        #[arg(long, short, env = "CMLI_JOB")]
+        job: PathBuf,
+        /// Plan only: nothing is written anywhere.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -57,6 +67,23 @@ fn dispatch(cli: Cli) -> Result<()> {
             } else {
                 print!("{}", survey::render(&s));
             }
+            Ok(())
+        }
+        Command::Run { job, dry_run } => {
+            let job = Job::load(&job)?;
+            let report = engine::run(
+                &job,
+                &engine::RunOptions { dry_run },
+                &mut std::io::stderr(),
+            )?;
+            for note in &report.skipped {
+                println!("skipped {note}");
+            }
+            println!(
+                "import: {}; export: {}",
+                if report.imported { "done" } else { "not run" },
+                if report.exported { "done" } else { "not run" }
+            );
             Ok(())
         }
     }

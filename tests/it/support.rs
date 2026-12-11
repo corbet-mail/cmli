@@ -33,6 +33,17 @@ impl TempDir {
     }
 }
 
+#[cfg(unix)]
+impl TempDir {
+    /// A program the tests can start.
+    pub fn executable(&self, name: &str, content: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.write(name, content);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+}
+
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 fn quick() -> Options {
     Options {
+        allow_cleartext: true,
         retry_base: Duration::from_millis(1),
         ..Options::default()
     }
@@ -298,7 +299,7 @@ fn the_command_prints_json_and_a_bad_job_exits_with_the_usage_status() {
     let job_file = dir.write(
         "job.toml",
         format!(
-            "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nskip_roles = [\"junk\", \"trash\"]\n\n[target]\nurl = \"https://mail.example.net\"\nuser = \"a\"\npassword = \"env:X\"\naccount = \"x\"\n\n[archive]\npath = \"{}\"\n",
+            "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\nskip_roles = [\"junk\", \"trash\"]\n\n[target]\nurl = \"https://mail.example.net\"\nuser = \"a\"\npassword = \"env:X\"\naccount = \"x\"\n\n[archive]\npath = \"{}\"\n",
             fake.url(),
             secret_path.display(),
             dir.path().join("a.sqlite").display()
@@ -329,4 +330,25 @@ fn the_command_prints_json_and_a_bad_job_exits_with_the_usage_status() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("hunter2"));
+}
+
+#[test]
+fn credentials_are_not_sent_in_the_clear_unless_the_job_allows_it() {
+    let dir = TempDir::new("clear");
+    let fake = Fake::start(gmail_state());
+    let job = imap_job(&dir, &fake.url(), "", "");
+    let opts = Options {
+        allow_cleartext: false,
+        ..quick()
+    };
+    let err = survey::run_with(&job, opts).unwrap_err();
+    assert!(matches!(err, Error::Refused(_)), "{err}");
+    assert!(err.to_string().contains("allow_cleartext"), "{err}");
+    assert!(
+        !fake
+            .verbs()
+            .iter()
+            .any(|v| v == "AUTHENTICATE" || v == "LOGIN"),
+        "no login may be sent"
+    );
 }
