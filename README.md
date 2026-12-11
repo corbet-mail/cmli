@@ -106,7 +106,15 @@ Every row names exactly one destination:
 | `review = true` | Undecided: nothing is imported until the table is changed. |
 
 Conditions (`when`) all have to hold; a list holds when any entry matches. Text is matched case-blind, `*` stands
-for any run of characters and `?` for one.
+for any run of characters and `?` for one. When a row has several ways to qualify, `when` can also be a list of
+condition tables: the row takes a message that meets all conditions of at least one of them.
+
+```toml
+[[row]]
+name = "the old address, by recipient or by label"
+to = "person+old@example.net"
+when = [{ recipient = "old@example.org" }, { label = "old@example.org" }]
+```
 
 | Condition | Matches on |
 |---|---|
