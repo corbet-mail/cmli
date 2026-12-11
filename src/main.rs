@@ -1,0 +1,63 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+use clap::{Parser, Subcommand};
+use cmli::error::{Result, exit};
+use cmli::job::Job;
+use cmli::survey;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "cmli",
+    version,
+    about = "Bring old mail from another provider into a JMAP server, verify it, and only then empty the source"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Read the source and report what an import would carry. Writes nothing anywhere.
+    Survey {
+        /// The job file.
+        #[arg(long, short, env = "CMLI_JOB")]
+        job: PathBuf,
+        /// Print the survey as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match dispatch(cli) {
+        Ok(()) => ExitCode::from(exit::OK as u8),
+        Err(e) => {
+            eprintln!("cmli: {e}");
+            ExitCode::from(e.status() as u8)
+        }
+    }
+}
+
+fn dispatch(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::Survey { job, json } => {
+            let job = Job::load(&job)?;
+            let s = survey::run(&job)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&s)
+                        .map_err(|e| cmli::error::Error::Io(e.to_string()))?
+                );
+            } else {
+                print!("{}", survey::render(&s));
+            }
+            Ok(())
+        }
+    }
+}

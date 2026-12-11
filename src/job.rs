@@ -1,0 +1,273 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! The job file: everything private about one import lives here (and in the secrets it points to).
+//! A job names one source and one target account; the tool itself is the same for every input.
+
+use crate::error::{Error, Result};
+use crate::secret::SecretRef;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Job {
+    pub source: Source,
+    pub target: Target,
+    pub archive: Archive,
+    #[serde(default)]
+    pub engine: Engine,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub receipt: Receipt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    /// Any IMAP server (Gmail is recognised by its extension and handled as labels).
+    Imap,
+    /// A Google Takeout tree, or any tree of `.mbox` files.
+    Takeout,
+    /// A local Maildir++ tree.
+    Maildir,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub kind: SourceKind,
+    /// `imaps://host[:port]` or `imap://host[:port]` (imap only).
+    pub url: Option<String>,
+    pub user: Option<String>,
+    pub password: Option<SecretRef>,
+    /// Authorization identity for a master-user login (imap only).
+    pub act_as: Option<String>,
+    /// Permit credentials over a connection that is not encrypted. Loopback is always allowed.
+    #[serde(default)]
+    pub allow_cleartext: bool,
+    /// The directory of a takeout or maildir source.
+    pub path: Option<PathBuf>,
+    /// Folder roles left out of the import, for example `junk` and `trash`. Decided by the owner of the mail.
+    #[serde(default)]
+    pub skip_roles: Vec<String>,
+    /// Folder name filters (regular expressions), the same meaning as the engine's.
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    /// Base URL of the JMAP server.
+    pub url: String,
+    /// HTTP Basic user. A master-user login is written `account%administrator`.
+    pub user: String,
+    pub password: SecretRef,
+    /// The account the mail goes into.
+    pub account: String,
+    /// Accept this SHA-256 fingerprint for a self-signed certificate (a throwaway server).
+    pub tls_pin: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Archive {
+    /// The engine's working file: a full local copy of the source mail. Stays until the owner removes it.
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Engine {
+    /// The importer program (Vandelay), by name on PATH or by path.
+    #[serde(default = "Engine::default_program")]
+    pub program: String,
+}
+
+impl Engine {
+    fn default_program() -> String {
+        "vandelay".into()
+    }
+}
+
+impl Default for Engine {
+    fn default() -> Engine {
+        Engine {
+            program: Engine::default_program(),
+        }
+    }
+}
+
+/// Facts about the target that the survey checks the source against. Copied from the server's declaration.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub max_message_size: Option<u64>,
+    pub max_mailboxes: Option<u64>,
+    pub max_mailbox_depth: Option<u64>,
+    pub max_mailboxes_per_message: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Receipt {
+    /// Where `verify` writes its receipt and `empty` reads it. Default: the archive path with `.receipt.json`.
+    pub path: Option<PathBuf>,
+}
+
+impl Job {
+    pub fn load(path: &Path) -> Result<Job> {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            Error::Config(format!("cannot read the job file {}: {e}", path.display()))
+        })?;
+        Job::parse(&text, &path.display().to_string())
+    }
+
+    /// Parses a job. A parse error names the line and the problem but never quotes the line itself:
+    /// a mistake such as a password written in place of a reference must not be echoed.
+    pub fn parse(text: &str, origin: &str) -> Result<Job> {
+        let job: Job = toml::from_str(text).map_err(|e| {
+            let line = e.span().map_or(0, |s| {
+                text[..s.start.min(text.len())].matches('\n').count() + 1
+            });
+            Error::Config(format!(
+                "the job file {origin} is invalid at line {line}: {}",
+                e.message()
+            ))
+        })?;
+        job.check()?;
+        Ok(job)
+    }
+
+    fn check(&self) -> Result<()> {
+        let s = &self.source;
+        match s.kind {
+            SourceKind::Imap => {
+                let url = s.url.as_deref().ok_or_else(|| {
+                    Error::Config("source.url is required for an imap source".into())
+                })?;
+                if !(url.starts_with("imaps://") || url.starts_with("imap://")) {
+                    return Err(Error::Config(
+                        "source.url must start with imaps:// or imap://".into(),
+                    ));
+                }
+                if s.user.is_none() || s.password.is_none() {
+                    return Err(Error::Config(
+                        "source.user and source.password are required for an imap source".into(),
+                    ));
+                }
+                if s.path.is_some() {
+                    return Err(Error::Config(
+                        "source.path belongs to takeout and maildir sources".into(),
+                    ));
+                }
+            }
+            SourceKind::Takeout | SourceKind::Maildir => {
+                if s.path.is_none() {
+                    return Err(Error::Config(
+                        "source.path is required for a takeout or maildir source".into(),
+                    ));
+                }
+                if s.url.is_some() || s.user.is_some() || s.password.is_some() || s.act_as.is_some()
+                {
+                    return Err(Error::Config(
+                        "source.url, user, password and act_as belong to imap sources".into(),
+                    ));
+                }
+            }
+        }
+        for pattern in s.include.iter().chain(&s.exclude) {
+            regex::Regex::new(pattern).map_err(|e| {
+                Error::Config(format!(
+                    "the folder filter `{pattern}` is not a regular expression: {e}"
+                ))
+            })?;
+        }
+        if !self.target.url.starts_with("https://") && !self.target.url.starts_with("http://") {
+            return Err(Error::Config(
+                "target.url must start with https:// or http://".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn receipt_path(&self) -> PathBuf {
+        match &self.receipt.path {
+            Some(path) => path.clone(),
+            None => {
+                let mut name = self.archive.path.as_os_str().to_owned();
+                name.push(".receipt.json");
+                PathBuf::from(name)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IMAP: &str = r#"
+[source]
+kind = "imap"
+url = "imaps://imap.example.org"
+user = "old@example.org"
+password = "env:OLD_PASSWORD"
+skip_roles = ["junk", "trash"]
+
+[target]
+url = "https://mail.example.net"
+user = "admin"
+password = "env:NEW_PASSWORD"
+account = "someone"
+
+[archive]
+path = "/var/tmp/old.sqlite"
+"#;
+
+    #[test]
+    fn an_imap_job_loads_with_defaults() {
+        let job = Job::parse(IMAP, "test").unwrap();
+        assert_eq!(job.source.kind, SourceKind::Imap);
+        assert_eq!(job.engine.program, "vandelay");
+        assert_eq!(
+            job.receipt_path(),
+            PathBuf::from("/var/tmp/old.sqlite.receipt.json")
+        );
+    }
+
+    #[test]
+    fn a_secret_given_as_a_value_is_refused() {
+        let text = IMAP.replace("env:OLD_PASSWORD", "hunter2");
+        let err = Job::parse(&text, "test").unwrap_err().to_string();
+        assert!(!err.contains("hunter2"), "{err}");
+        assert!(err.contains("line 6"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_key_is_an_error() {
+        let text = format!("{IMAP}\n[extra]\nx = 1\n");
+        assert!(Job::parse(&text, "test").is_err());
+    }
+
+    #[test]
+    fn a_takeout_job_needs_a_path_and_no_imap_keys() {
+        let text = IMAP.replace("kind = \"imap\"", "kind = \"takeout\"");
+        assert!(Job::parse(&text, "test").is_err());
+    }
+
+    #[test]
+    fn a_bad_folder_filter_is_found_before_anything_runs() {
+        let text = IMAP.replace("skip_roles", "include = [\"(\"]\nskip_roles");
+        assert!(
+            Job::parse(&text, "test")
+                .unwrap_err()
+                .to_string()
+                .contains("regular expression")
+        );
+    }
+}

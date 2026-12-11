@@ -1,0 +1,405 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! A throwaway IMAP server on a loopback port: just enough of the protocol for the read, verify and empty
+//! commands, with a Gmail-flavoured mode (the extension marker, `\All`, message ids) and refusals on demand.
+//! It records every command verb it is sent, so a test can prove that a read-only command only read.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+pub struct FakeMsg {
+    pub uid: u64,
+    pub flags: Vec<String>,
+    pub raw: Vec<u8>,
+    pub gm_msgid: u64,
+}
+
+#[derive(Clone)]
+pub struct FakeFolder {
+    pub name: String,
+    pub attrs: Vec<String>,
+    pub uidvalidity: u64,
+    pub messages: Vec<FakeMsg>,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub folders: Vec<FakeFolder>,
+    pub gmail: bool,
+    pub user: String,
+    pub password: String,
+    /// Answer FETCH with this refusal (code, text) from the n-th FETCH on.
+    pub refuse_fetch_from: Option<(u32, String, String)>,
+    /// Refuse the first n FETCH commands with a transient answer, then behave.
+    pub transient_fetches: u32,
+    pub fetches: u32,
+    /// Every command verb received, in order (`UID STORE` counts as `UID STORE`).
+    pub verbs: Vec<String>,
+    pub next_uid: u64,
+}
+
+pub struct Fake {
+    pub addr: SocketAddr,
+    pub state: Arc<Mutex<State>>,
+}
+
+impl Fake {
+    pub fn start(state: State) -> Fake {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let addr = listener.local_addr().expect("local address");
+        let state = Arc::new(Mutex::new(state));
+        let shared = Arc::clone(&state);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || serve(stream, shared));
+            }
+        });
+        Fake { addr, state }
+    }
+
+    pub fn url(&self) -> String {
+        format!("imap://127.0.0.1:{}", self.addr.port())
+    }
+
+    pub fn verbs(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .verbs
+            .clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn folder(&self, name: &str) -> FakeFolder {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .folders
+            .iter()
+            .find(|f| f.name == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no folder {name}"))
+    }
+}
+
+pub fn folder(name: &str, attrs: &[&str], messages: Vec<FakeMsg>) -> FakeFolder {
+    FakeFolder {
+        name: name.into(),
+        attrs: attrs.iter().map(|a| (*a).into()).collect(),
+        uidvalidity: 1000,
+        messages,
+    }
+}
+
+pub fn msg(uid: u64, flags: &[&str], raw: Vec<u8>) -> FakeMsg {
+    FakeMsg {
+        uid,
+        flags: flags.iter().map(|f| (*f).into()).collect(),
+        raw,
+        gm_msgid: 9_000_000 + uid,
+    }
+}
+
+fn header_block(raw: &[u8]) -> Vec<u8> {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .unwrap_or(raw.len());
+    raw[..end].to_vec()
+}
+
+fn message_id_header(raw: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(&header_block(raw)).into_owned();
+    let mut out = String::new();
+    for line in text.split("\r\n") {
+        if line.to_ascii_lowercase().starts_with("message-id:") {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str("\r\n");
+    out.into_bytes()
+}
+
+/// `1,3:5,9:*` against the uids present.
+fn uid_set(spec: &str, present: &[u64]) -> Vec<u64> {
+    let max = present.iter().copied().max().unwrap_or(0);
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let (a, b) = match part.split_once(':') {
+            Some((a, b)) => (a, b),
+            None => (part, part),
+        };
+        let num = |s: &str| {
+            if s == "*" {
+                max
+            } else {
+                s.parse::<u64>().unwrap_or(0)
+            }
+        };
+        let (lo, hi) = (num(a).min(num(b)), num(a).max(num(b)));
+        out.extend(present.iter().copied().filter(|u| *u >= lo && *u <= hi));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// A write to a client that has gone away ends the connection quietly.
+macro_rules! say {
+    ($out:expr, $($arg:tt)*) => {
+        if write!($out, $($arg)*).is_err() {
+            return;
+        }
+    };
+}
+
+fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
+    let Ok(mut out) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    let mut selected: Option<String> = None;
+    let mut authenticated = false;
+    say!(out, "* OK ready\r\n");
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let line = line.trim_end().to_owned();
+        let mut parts = line.splitn(3, ' ');
+        let (tag, verb, rest) = (
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or("").to_ascii_uppercase(),
+            parts.next().unwrap_or("").to_owned(),
+        );
+        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let verb_logged = if verb == "UID" {
+            format!(
+                "UID {}",
+                rest.split(' ').next().unwrap_or("").to_ascii_uppercase()
+            )
+        } else {
+            verb.clone()
+        };
+        st.verbs.push(verb_logged);
+        match verb.as_str() {
+            "CAPABILITY" => {
+                let gm = if st.gmail { " X-GM-EXT-1" } else { "" };
+                say!(
+                    out,
+                    "* CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR UIDPLUS{gm}\r\n{tag} OK done\r\n"
+                );
+            }
+            "LOGIN" => {
+                let words: Vec<&str> = rest.split(' ').collect();
+                let unq = |s: &str| s.trim_matches('"').to_owned();
+                if words.len() == 2 && unq(words[0]) == st.user && unq(words[1]) == st.password {
+                    authenticated = true;
+                    say!(out, "{tag} OK logged in\r\n");
+                } else {
+                    say!(
+                        out,
+                        "{tag} NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)\r\n"
+                    );
+                }
+            }
+            "AUTHENTICATE" => {
+                use base64::Engine as _;
+                let blob = rest.strip_prefix("PLAIN ").unwrap_or("");
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(blob)
+                    .unwrap_or_default();
+                let fields: Vec<&[u8]> = raw.split(|b| *b == 0).collect();
+                if fields.len() == 3
+                    && fields[1] == st.user.as_bytes()
+                    && fields[2] == st.password.as_bytes()
+                {
+                    authenticated = true;
+                    say!(out, "{tag} OK authenticated\r\n");
+                } else {
+                    say!(
+                        out,
+                        "{tag} NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)\r\n"
+                    );
+                }
+            }
+            "LOGOUT" => {
+                say!(out, "* BYE bye\r\n{tag} OK done\r\n");
+                return;
+            }
+            _ if !authenticated => say!(out, "{tag} NO login first\r\n"),
+            "LIST" => {
+                for f in &st.folders {
+                    let attrs = f.attrs.join(" ");
+                    say!(out, "* LIST ({attrs}) \"/\" \"{}\"\r\n", f.name);
+                }
+                say!(out, "{tag} OK done\r\n");
+            }
+            "EXAMINE" | "SELECT" => {
+                let name = rest.trim().trim_matches('"').to_owned();
+                match st.folders.iter().find(|f| f.name == name) {
+                    Some(f) => {
+                        say!(
+                            out,
+                            "* {} EXISTS\r\n* OK [UIDVALIDITY {}] valid\r\n* OK [UIDNEXT {}] next\r\n{tag} OK [{}] done\r\n",
+                            f.messages.len(),
+                            f.uidvalidity,
+                            f.messages.iter().map(|m| m.uid).max().unwrap_or(0) + 1,
+                            if verb == "EXAMINE" {
+                                "READ-ONLY"
+                            } else {
+                                "READ-WRITE"
+                            }
+                        );
+                        selected = Some(name);
+                    }
+                    None => say!(out, "{tag} NO [NONEXISTENT] no such folder\r\n"),
+                }
+            }
+            "FETCH" => {
+                st.fetches += 1;
+                let n = st.fetches;
+                if let Some((from, code, text)) = st.refuse_fetch_from.clone()
+                    && n >= from
+                {
+                    say!(out, "{tag} NO [{code}] {text}\r\n");
+                    continue;
+                }
+                if st.transient_fetches > 0 {
+                    st.transient_fetches -= 1;
+                    say!(out, "{tag} NO [UNAVAILABLE] Temporary system error\r\n");
+                    continue;
+                }
+                let gm = st.gmail;
+                let range = rest.split(' ').next().unwrap_or("1:1");
+                let (a, b) = range.split_once(':').unwrap_or((range, range));
+                let (a, b): (usize, usize) = (a.parse().unwrap_or(1), b.parse().unwrap_or(1));
+                let name = selected.clone().unwrap_or_default();
+                let folder = st.folders.iter().find(|f| f.name == name).cloned();
+                if let Some(f) = folder {
+                    for (i, m) in f.messages.iter().enumerate() {
+                        let seq = i + 1;
+                        if seq < a || seq > b {
+                            continue;
+                        }
+                        let hdr = message_id_header(&m.raw);
+                        let gm_part = if gm {
+                            format!(" X-GM-MSGID {}", m.gm_msgid)
+                        } else {
+                            String::new()
+                        };
+                        say!(
+                            out,
+                            "* {seq} FETCH (UID {} FLAGS ({}) INTERNALDATE \"18-Mar-2024 12:00:00 +0000\" RFC822.SIZE {}{gm_part} BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\r\n",
+                            m.uid,
+                            m.flags.join(" "),
+                            m.raw.len(),
+                            hdr.len()
+                        );
+                        if out.write_all(&hdr).is_err() {
+                            return;
+                        }
+                        say!(out, ")\r\n");
+                    }
+                }
+                say!(out, "{tag} OK done\r\n");
+            }
+            "UID" => {
+                let mut w = rest.splitn(3, ' ');
+                let sub = w.next().unwrap_or("").to_ascii_uppercase();
+                let set = w.next().unwrap_or("").to_owned();
+                let args = w.next().unwrap_or("").to_owned();
+                let name = selected.clone().unwrap_or_default();
+                match sub.as_str() {
+                    "STORE" => {
+                        let present: Vec<u64> = st
+                            .folders
+                            .iter()
+                            .find(|f| f.name == name)
+                            .map(|f| f.messages.iter().map(|m| m.uid).collect())
+                            .unwrap_or_default();
+                        let wanted = uid_set(&set, &present);
+                        if let Some(f) = st.folders.iter_mut().find(|f| f.name == name) {
+                            for m in f.messages.iter_mut().filter(|m| wanted.contains(&m.uid)) {
+                                if !m.flags.iter().any(|x| x == "\\Deleted") {
+                                    m.flags.push("\\Deleted".into());
+                                }
+                            }
+                        }
+                        say!(out, "{tag} OK done\r\n");
+                    }
+                    "EXPUNGE" => {
+                        let present: Vec<u64> = st
+                            .folders
+                            .iter()
+                            .find(|f| f.name == name)
+                            .map(|f| f.messages.iter().map(|m| m.uid).collect())
+                            .unwrap_or_default();
+                        let wanted = uid_set(&set, &present);
+                        if let Some(f) = st.folders.iter_mut().find(|f| f.name == name) {
+                            f.messages.retain(|m| {
+                                !(wanted.contains(&m.uid)
+                                    && m.flags.iter().any(|x| x == "\\Deleted"))
+                            });
+                        }
+                        say!(out, "{tag} OK done\r\n");
+                    }
+                    "COPY" => {
+                        let dest = args.trim().trim_matches('"').to_owned();
+                        let src: Vec<FakeMsg> = st
+                            .folders
+                            .iter()
+                            .find(|f| f.name == name)
+                            .map(|f| f.messages.clone())
+                            .unwrap_or_default();
+                        let present: Vec<u64> = src.iter().map(|m| m.uid).collect();
+                        let wanted = uid_set(&set, &present);
+                        let mut next = st.next_uid.max(5000);
+                        if let Some(d) = st.folders.iter_mut().find(|f| f.name == dest) {
+                            for m in src.into_iter().filter(|m| wanted.contains(&m.uid)) {
+                                next += 1;
+                                d.messages.push(FakeMsg {
+                                    uid: next,
+                                    flags: m
+                                        .flags
+                                        .iter()
+                                        .filter(|f| *f != "\\Deleted")
+                                        .cloned()
+                                        .collect(),
+                                    ..m
+                                });
+                            }
+                            st.next_uid = next;
+                            say!(out, "{tag} OK done\r\n");
+                        } else {
+                            say!(out, "{tag} NO [TRYCREATE] no such folder\r\n");
+                        }
+                    }
+                    _ => say!(out, "{tag} BAD unsupported\r\n"),
+                }
+            }
+            _ => say!(out, "{tag} BAD unsupported {verb}\r\n"),
+        }
+        let _ = out.flush();
+    }
+}
+
+#[allow(dead_code)]
+pub fn counts(f: &Fake) -> BTreeMap<String, usize> {
+    f.state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .folders
+        .iter()
+        .map(|x| (x.name.clone(), x.messages.len()))
+        .collect()
+}

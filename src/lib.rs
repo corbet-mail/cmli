@@ -1,0 +1,21 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! cmli: bring a person's old mail from another provider into a JMAP server, check that it arrived,
+//! and only then, on an explicit command, empty the source.
+//!
+//! The copy itself is done by an existing importer (Vandelay, run as a separate program). This crate
+//! reads the source without writing to it (`survey`), drives the importer from one declared job (`run`),
+//! proves source, archive and target agree (`verify`), and holds the one command that deletes at the
+//! source (`empty`), which refuses to act without a fresh verification receipt.
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod headers;
+pub mod imap;
+pub mod job;
+pub mod maildir;
+pub mod mbox;
+pub mod secret;
+pub mod survey;

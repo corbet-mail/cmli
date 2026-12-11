@@ -1,0 +1,9 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! One integration test binary (one link of the dependency closure). Tests that need an external program
+//! (the importer, a throwaway mail server) skip themselves, saying so, unless the program is named in the environment.
+
+mod fake_imap;
+mod support;
+mod survey;

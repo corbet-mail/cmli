@@ -1,0 +1,16 @@
+schema = 1
+project = "cmli"
+
+[render]
+render_schema = 2
+
+# Cargo.lock is committed; the pinned tool passes --locked to every cargo invocation.
+[checks.test]
+kind = "cargo"
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["test"]
+workflow = "ci"
+command = ["bash", ".ci/run-job.sh"]
