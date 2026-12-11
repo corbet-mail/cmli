@@ -52,6 +52,9 @@ pub struct Plan {
     pub done: u64,
     pub todo: u64,
     pub todo_bytes: u64,
+    /// Fetched into another folder than the outcomes now name. They are at the target already, and moving mail
+    /// there is not something a run does, so a run with any of these stops.
+    pub moved: u64,
     /// Where the messages to fetch will land: directory in the staging tree and how many.
     pub dirs: BTreeMap<String, u64>,
 }
@@ -113,6 +116,11 @@ pub fn plan(store: &Store, staging: &Staging) -> Result<Plan> {
             held,
         ) = row.map_err(sql)?;
         plan.kept += 1;
+        let wanted_dir = stage::dir_name(&kind, target.as_deref().unwrap_or("INBOX"));
+        if state.as_deref() == Some("kept") && dir.as_deref().is_some_and(|d| d != wanted_dir) {
+            plan.moved += 1;
+            continue;
+        }
         match (state.as_deref(), dir.as_deref(), file.as_deref(), held) {
             (Some("gone"), ..) => {
                 plan.done += 1;
@@ -126,7 +134,7 @@ pub fn plan(store: &Store, staging: &Staging) -> Result<Plan> {
             }
             _ => {}
         }
-        let dir = stage::dir_name(&kind, target.as_deref().unwrap_or("INBOX"));
+        let dir = wanted_dir;
         let (uidvalidity, uid, size) = (
             uidvalidity.max(0) as u64,
             uid.max(0) as u64,

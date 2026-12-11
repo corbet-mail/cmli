@@ -53,6 +53,20 @@ pub struct Report {
     pub refused_by_target: u64,
     /// At the target, but not in the mailbox the archive names (not blocking: the content is safe).
     pub placement_differs: u64,
+    /// A sorted run: kept messages whose staged file is missing, changed or not fetched yet.
+    pub not_staged: u64,
+    /// A sorted run: at the target, but not in the folder the sorter chose.
+    pub misplaced: u64,
+    /// A sorted run: kept, but gone from the source when they were asked for (reported, not blocking).
+    pub vanished: u64,
+    /// A sorted run: messages the table leaves at the source.
+    pub left: u64,
+    /// A sorted run: messages waiting for a decision, not imported.
+    pub review: u64,
+    /// A sorted run: fetched earlier, though the table no longer keeps them (they stay at the target).
+    pub no_longer_kept: u64,
+    /// A sorted run: the size the source listed differs from the size of what it delivered.
+    pub size_differs: u64,
     pub archive_emails: u64,
     pub target_emails: u64,
     /// The first problems, in words.
@@ -68,7 +82,7 @@ impl Report {
 
 const SAMPLE: usize = 20;
 
-fn note(r: &mut Report, text: String) {
+pub(crate) fn note(r: &mut Report, text: String) {
     if r.problems.len() < SAMPLE {
         r.problems.push(text);
     }
@@ -302,6 +316,25 @@ pub fn receipt_path(job: &Job) -> Result<std::path::PathBuf> {
     job.receipt_path()
 }
 
+/// The proven messages as the receipt lists them: by source folder and UIDVALIDITY.
+fn by_folder(proven: Vec<(String, u64, u64, u64)>) -> Vec<receipt::Folder> {
+    let mut grouped: BTreeMap<(String, u64), Vec<(u64, u64)>> = BTreeMap::new();
+    for (f, v, uid, size) in proven {
+        grouped.entry((f, v)).or_default().push((uid, size));
+    }
+    grouped
+        .into_iter()
+        .map(|((name, uidvalidity), mut messages)| {
+            messages.sort_unstable();
+            receipt::Folder {
+                name,
+                uidvalidity,
+                messages,
+            }
+        })
+        .collect()
+}
+
 /// Verifies the job. On success an IMAP source gets a receipt; on any problem a stale receipt is removed.
 pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
     let target = job.target()?;
@@ -315,24 +348,18 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
     let mut report;
     let mut folders: Vec<receipt::Folder> = Vec::new();
     match job.source.kind {
+        SourceKind::Imap if job.sorting.is_some() => {
+            let (r, proven) = crate::verify_sorted::run(job)?;
+            report = r;
+            folders = by_folder(proven);
+        }
         SourceKind::Imap => {
             let source = list_imap(job, opts)?;
             let target = read_target(job, &archive)?;
             let (r, proven) = compare(&source, &archive, &target);
             report = r;
             report.source = "imap".into();
-            let mut by_folder: BTreeMap<(String, u64), Vec<(u64, u64)>> = BTreeMap::new();
-            for (f, v, uid, size) in proven {
-                by_folder.entry((f, v)).or_default().push((uid, size));
-            }
-            for ((name, uidvalidity), mut messages) in by_folder {
-                messages.sort_unstable();
-                folders.push(receipt::Folder {
-                    name,
-                    uidvalidity,
-                    messages,
-                });
-            }
+            folders = by_folder(proven);
         }
         SourceKind::Takeout | SourceKind::Maildir => {
             report = verify_local(job, &archive)?;
@@ -456,6 +483,28 @@ pub fn render(r: &Report) -> String {
             r.placement_differs,
             "at the target, in a different mailbox than the archive names",
         ),
+        (r.not_staged, "kept, but not in the staging tree as fetched"),
+        (
+            r.misplaced,
+            "at the target, but not in the folder the table names",
+        ),
+        (
+            r.vanished,
+            "kept, but gone from the source when they were asked for (not counted above)",
+        ),
+        (
+            r.no_longer_kept,
+            "fetched earlier, but the table no longer keeps them (they stay at the target)",
+        ),
+        (
+            r.size_differs,
+            "the source listed another size than it delivered (the delivered bytes are the ones proven)",
+        ),
+        (
+            r.left,
+            "left at the source by the table (nothing was copied)",
+        ),
+        (r.review, "waiting in review (nothing was copied)"),
     ] {
         if n > 0 {
             let _ = writeln!(s, "  {n}: {label}");
@@ -493,11 +542,10 @@ mod tests {
         [b; 32]
     }
 
+    type EmailRow<'a> = (i64, u64, u8, Option<&'a str>, &'a [i64]);
+
     /// An archive with INBOX (role inbox) and Receipts, and emails `(local, size, sha, message id, mailboxes)`.
-    fn archive(
-        emails: &[(i64, u64, u8, Option<&str>, &[i64])],
-        imap: &[(&str, u64, u64, i64)],
-    ) -> Archive {
+    fn archive(emails: &[EmailRow], imap: &[(&str, u64, u64, i64)]) -> Archive {
         let mut a = Archive::default();
         a.mailboxes.insert(
             1,

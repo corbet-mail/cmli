@@ -480,6 +480,13 @@ pub fn run_sorted(
     let staging_path = job.staging()?;
     let staging = Staging::at(&staging_path);
     let plan = fetch::plan(&store, &staging)?;
+    if plan.moved > 0 {
+        return Err(Error::Refused(format!(
+            "{} messages were fetched into another folder than the sorting table now names. They are at the target \
+             already and a run does not move mail there: change the table back, or move them at the target by hand",
+            plan.moved
+        )));
+    }
     let mut report = RunReport::default();
     let review: i64 = store
         .db()

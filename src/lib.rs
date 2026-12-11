@@ -32,3 +32,4 @@ pub mod stage;
 pub mod survey;
 pub mod utf7;
 pub mod verify;
+pub mod verify_sorted;
