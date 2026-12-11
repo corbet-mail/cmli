@@ -264,7 +264,16 @@ impl Store {
     /// An existing file must belong to the same source: `identity` names it (never a secret).
     pub fn open(path: Option<&Path>, identity: &str) -> Result<Store> {
         let db = match path {
-            Some(p) => Connection::open(p).map_err(sql)?,
+            Some(p) => {
+                let db = Connection::open(p).map_err(sql)?;
+                // The file names the owner's correspondents: only its owner may read it.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+                }
+                db
+            }
             None => Connection::open_in_memory().map_err(sql)?,
         };
         let in_memory = path.is_none();
@@ -666,6 +675,23 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(own, ["me@example.org"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cmli-inv-{}-mode", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("inventory.sqlite");
+        let mut s = Store::open(Some(&path), "x").unwrap();
+        let st = s.begin_folder(&info("F"), 0, 1, false).unwrap();
+        s.add_chunk(st.id, &[rec(1, false)]).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
