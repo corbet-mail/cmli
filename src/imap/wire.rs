@@ -110,7 +110,12 @@ fn invalid(text: impl Into<String>) -> io::Error {
 fn read_line<R: BufRead>(r: &mut R) -> io::Result<Vec<u8>> {
     let mut line = Vec::new();
     loop {
-        let available = r.fill_buf()?;
+        // a signal that interrupts the read is not an error: ask again
+        let available = match r.fill_buf() {
+            Ok(a) => a,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if available.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -356,6 +361,40 @@ mod tests {
 
     fn parse(bytes: &[u8]) -> Response {
         read_response(&mut io::BufReader::new(bytes)).unwrap()
+    }
+
+    #[test]
+    fn a_read_that_a_signal_interrupted_is_asked_again() {
+        use std::io::{BufRead, Read};
+        struct Flaky<'a> {
+            data: &'a [u8],
+            interruptions: u32,
+        }
+        impl Read for Flaky<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.data.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Ok(n)
+            }
+        }
+        impl BufRead for Flaky<'_> {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                if self.interruptions > 0 {
+                    self.interruptions -= 1;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(self.data)
+            }
+            fn consume(&mut self, n: usize) {
+                self.data = &self.data[n..];
+            }
+        }
+        let mut r = Flaky {
+            data: b"* 3 EXISTS\r\nrest",
+            interruptions: 3,
+        };
+        assert_eq!(read_line(&mut r).unwrap(), b"* 3 EXISTS");
     }
 
     #[test]
