@@ -60,6 +60,9 @@ pub struct State {
     /// Refuse the first n FETCH commands with a transient answer, then behave.
     pub transient_fetches: u32,
     pub fetches: u32,
+    /// Answer `UID FETCH` with this refusal (code, text) from the n-th one on.
+    pub refuse_body_from: Option<(u32, String, String)>,
+    pub uid_fetches: u32,
     /// The text of every FETCH command, to prove what a run asked for.
     pub fetch_log: Vec<String>,
     /// Every command verb received, in order (`UID STORE` counts as `UID STORE`).
@@ -404,6 +407,41 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                 let args = w.next().unwrap_or("").to_owned();
                 let name = selected.clone().unwrap_or_default();
                 match sub.as_str() {
+                    "FETCH" => {
+                        st.uid_fetches += 1;
+                        let n = st.uid_fetches;
+                        st.fetch_log.push(format!("UID FETCH {set} {args}"));
+                        if let Some((from, code, text)) = st.refuse_body_from.clone()
+                            && n >= from
+                        {
+                            say!(out, "{tag} NO [{code}] {text}\r\n");
+                            continue;
+                        }
+                        let folder = st.folders.iter().find(|f| f.name == name).cloned();
+                        if let Some(f) = folder {
+                            let present: Vec<u64> = f.messages.iter().map(|m| m.uid).collect();
+                            let wanted = uid_set(&set, &present);
+                            for (i, m) in f.messages.iter().enumerate() {
+                                if !wanted.contains(&m.uid) {
+                                    continue;
+                                }
+                                say!(
+                                    out,
+                                    "* {} FETCH (UID {} FLAGS ({}) INTERNALDATE \"{}\" BODY[] {{{}}}\r\n",
+                                    i + 1,
+                                    m.uid,
+                                    m.flags.join(" "),
+                                    m.internal_date,
+                                    m.raw.len()
+                                );
+                                if out.write_all(&m.raw).is_err() {
+                                    return;
+                                }
+                                say!(out, ")\r\n");
+                            }
+                        }
+                        say!(out, "{tag} OK done\r\n");
+                    }
                     "STORE" => {
                         let present: Vec<u64> = st
                             .folders

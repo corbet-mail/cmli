@@ -364,6 +364,8 @@ pub struct Msg {
     pub labels: Vec<String>,
     /// The header lines that were asked for, raw.
     pub header: Vec<u8>,
+    /// The whole message, when it was asked for.
+    pub body: Option<Vec<u8>>,
 }
 
 impl Msg {
@@ -772,6 +774,23 @@ impl Connection {
         Ok(())
     }
 
+    /// Reads whole messages by uid from the open folder, without marking them read (`BODY.PEEK`). `uids` is a
+    /// uid set as the protocol writes it (`4,9,12:15`). `each` gets the messages as they arrive.
+    pub fn bodies(&mut self, uids: &str, each: &mut dyn FnMut(Msg) -> Result<()>) -> Result<()> {
+        let reply = self.run_ok(&format!(
+            "UID FETCH {uids} (UID FLAGS INTERNALDATE BODY.PEEK[])"
+        ))?;
+        for d in &reply.data {
+            if d.len() == 3
+                && d[1].is_atom("FETCH")
+                && let Some(items) = d[2].list()
+            {
+                each(parse_fetch(items))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Marks messages `\Deleted` by uid. Only the uids given are touched.
     pub fn uid_store_deleted(&mut self, uids: &str) -> Result<()> {
         self.run_ok(&format!("UID STORE {uids} +FLAGS.SILENT (\\Deleted)"))
@@ -821,6 +840,7 @@ fn parse_fetch(items: &[Value]) -> Msg {
                     .map(|l| l.iter().filter_map(|v| v.string()).collect())
                     .unwrap_or_default()
             }
+            "BODY[]" => msg.body = value.bytes().map(<[u8]>::to_vec),
             k if k.starts_with("BODY[HEADER.FIELDS") => {
                 if let Some(bytes) = value.bytes() {
                     msg.message_id = headers::message_id(bytes);

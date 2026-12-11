@@ -549,3 +549,322 @@ fn a_real_server_gives_an_inventory_that_knows_the_sent_folder_and_the_plus_addr
     assert_eq!(r["plus_addresses"][0]["tag"], "shop");
     assert_eq!(r["plus_addresses"][0]["messages"], 3);
 }
+
+#[test]
+fn a_sorted_run_lands_every_kept_message_in_the_folder_the_sorter_chose() {
+    let Some(tools) = tools("a_sorted_run_lands_every_kept_message_in_the_folder_the_sorter_chose")
+    else {
+        return;
+    };
+    let server = Server::start(&tools);
+    let (old, new) = (server.old(), server.new_account());
+    let dir = TempDir::new("real-sorted");
+    let from = |who: &str, id: &str| {
+        mail(
+            &[
+                ("Message-ID", id),
+                ("From", &format!("{who}@old.example")),
+                ("To", "me@example.org"),
+                ("Subject", "hello"),
+            ],
+            "body of the message",
+        )
+    };
+    // the target already files everything that is delivered into "Filed"; imported mail must not meet that rule
+    server.install_sieve(
+        &new,
+        "filing",
+        "require [\"fileinto\", \"mailbox\"];\r\nfileinto :create \"Filed\";\r\n",
+    );
+    let messages = [
+        (
+            "INBOX",
+            "\\Seen",
+            "15-Jan-2020 10:00:00 +0000",
+            "shop",
+            "<m1@old.example>",
+        ),
+        (
+            "INBOX",
+            "",
+            "16-Feb-2021 11:00:00 +0000",
+            "dating",
+            "<m2@old.example>",
+        ),
+        (
+            "INBOX",
+            "\\Seen \\Flagged",
+            "17-Mar-2022 12:00:00 +0000",
+            "friend",
+            "<m3@old.example>",
+        ),
+        (
+            "INBOX",
+            "\\Seen \\Answered",
+            "18-Apr-2022 13:00:00 +0000",
+            "cafe",
+            "<m4@old.example>",
+        ),
+        (
+            "INBOX",
+            "\\Seen",
+            "19-May-2022 14:00:00 +0000",
+            "rd",
+            "<m5@old.example>",
+        ),
+        (
+            "INBOX",
+            "\\Seen",
+            "20-Jun-2022 15:00:00 +0000",
+            "mine",
+            "<m6@old.example>",
+        ),
+        (
+            "INBOX",
+            "\\Seen",
+            "21-Jul-2022 16:00:00 +0000",
+            "kept",
+            "<m7@old.example>",
+        ),
+        (
+            "INBOX",
+            "\\Seen",
+            "22-Aug-2022 17:00:00 +0000",
+            "undecided",
+            "<m8@old.example>",
+        ),
+        (
+            "Receipts",
+            "\\Seen",
+            "23-Sep-2022 18:00:00 +0000",
+            "bank",
+            "<m9@old.example>",
+        ),
+        (
+            "INBOX",
+            "\\Seen \\Draft",
+            "24-Oct-2022 09:00:00 +0000",
+            "draft",
+            "<m10@old.example>",
+        ),
+        (
+            "INBOX",
+            "\\Seen",
+            "25-Nov-2022 10:00:00 +0000",
+            "bin",
+            "<m11@old.example>",
+        ),
+        (
+            "INBOX",
+            "",
+            "26-Dec-2022 11:00:00 +0000",
+            "spam",
+            "<m12@old.example>",
+        ),
+    ];
+    for (folder, flags, date, who, id) in messages {
+        server.append(&old, folder, flags, date, &from(who, id));
+    }
+    let account = &new.user;
+    let table = format!(
+        r#"
+version = 1
+[[row]]
+name = "the shop"
+to = "{account_local}+shop@{domain}"
+when = {{ from = "shop@old.example" }}
+[[row]]
+name = "a dot in the folder"
+to = "{account_local}+bdsm.dating@{domain}"
+when = {{ from = "dating@old.example" }}
+[[row]]
+name = "people"
+to = "{account}"
+when = {{ from = "friend@old.example" }}
+[[row]]
+name = "an accent"
+to = "{account_local}+Café@{domain}"
+when = {{ from = "cafe@old.example" }}
+[[row]]
+name = "an ampersand"
+to = "{account_local}+R&D@{domain}"
+when = {{ from = "rd@old.example" }}
+[[row]]
+name = "his own"
+role = "sent"
+when = {{ from = "mine@old.example" }}
+[[row]]
+name = "kept for later"
+role = "archive"
+when = {{ from = "kept@old.example" }}
+[[row]]
+name = "a draft"
+role = "drafts"
+when = {{ from = "draft@old.example" }}
+[[row]]
+name = "thrown away at the source, kept here"
+role = "trash"
+when = {{ from = "bin@old.example" }}
+[[row]]
+name = "junk"
+role = "junk"
+when = {{ from = "spam@old.example" }}
+[[row]]
+name = "receipts stay"
+leave = true
+when = {{ folder = "Receipts" }}
+"#,
+        account_local = account.split('@').next().unwrap(),
+        domain = account.split('@').nth(1).unwrap(),
+    );
+    let table_file = dir.write("table.toml", table);
+    let old_pw = dir.write("old.pw", &old.password);
+    let new_pw = dir.write("new.pw", &new.password);
+    let job = dir.write(
+        "job.toml",
+        format!(
+            "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\nallow_cleartext = true\n\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\naddresses = [\"{}\"]\n\n[target]\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\naccount = \"{}\"\n\n[archive]\npath = \"{}\"\n\n[engine]\nprogram = \"{}\"\n",
+            server.imap_url(),
+            old.user,
+            old_pw.display(),
+            dir.path().join("inventory.sqlite").display(),
+            table_file.display(),
+            account,
+            server.http_url(),
+            new.user,
+            new_pw.display(),
+            new.user,
+            dir.path().join("archive.sqlite").display(),
+            tools.vandelay.display()
+        ),
+    );
+    let source_before = server.read(&old);
+    let surveyed = cmli(&["survey"], &job);
+    assert!(surveyed.status.success(), "{}", show(&surveyed));
+    let sorted = cmli(&["sort"], &job);
+    assert!(sorted.status.success(), "{}", show(&sorted));
+    let sorted_text = show(&sorted);
+    assert!(sorted_text.contains("12 messages"), "{sorted_text}");
+    assert!(sorted_text.contains("10 to fetch"), "{sorted_text}");
+    assert!(sorted_text.contains("1 left"), "{sorted_text}");
+    assert!(sorted_text.contains("1 in review"), "{sorted_text}");
+
+    let dry = cmli(&["run", "--dry-run"], &job);
+    assert!(dry.status.success(), "{}", show(&dry));
+    assert!(show(&dry).contains("10 to fetch"), "{}", show(&dry));
+    assert!(
+        server.read(&new).values().all(Vec::is_empty),
+        "a dry run writes nothing to the target"
+    );
+
+    let first = cmli(&["run"], &job);
+    assert!(
+        first.status.success(),
+        "{}\n{}",
+        show(&first),
+        server.log_tail()
+    );
+    let target = server.read(&new);
+    // every folder the table named exists once, with the name the target writes it (modified UTF-7), and
+    // a plus part with a dot is one folder; special folders are the target's own
+    let expected: BTreeMap<String, usize> = [
+        "INBOX",
+        "shop",
+        "bdsm.dating",
+        "Caf&AOk-",
+        "R&-D",
+        "Sent Items",
+        "Archive",
+        "Drafts",
+        "Deleted Items",
+        "Junk Mail",
+    ]
+    .iter()
+    .map(|f| ((*f).to_owned(), 1))
+    .collect();
+    assert_eq!(counts(&target), expected, "{target:?}\n{}", show(&first));
+    // dates to the second, and read or unread as at the source
+    let one = |folder: &str| &target[folder][0];
+    assert!(
+        one("shop")
+            .internal_date
+            .as_deref()
+            .unwrap()
+            .starts_with("15-Jan-2020 10:00:00")
+    );
+    assert!(
+        one("INBOX")
+            .internal_date
+            .as_deref()
+            .unwrap()
+            .starts_with("17-Mar-2022 12:00:00")
+    );
+    assert!(
+        !one("bdsm.dating").seen(),
+        "the unread message stays unread"
+    );
+    assert!(one("shop").seen());
+    assert!(one("INBOX").flags.iter().any(|f| f == "\\Flagged"));
+    assert!(one("Caf&AOk-").flags.iter().any(|f| f == "\\Answered"));
+    assert!(one("Drafts").flags.iter().any(|f| f == "\\Draft"));
+    // delivery rules do not touch imported mail, and nothing waiting in review or left alone arrived
+    assert_eq!(count_of(&target, "Filed"), 0, "{target:?}");
+    assert_eq!(count_of(&target, "Receipts"), 0);
+    assert_eq!(
+        server.read(&old),
+        source_before,
+        "the source is exactly as it was"
+    );
+
+    // the same run again changes nothing, at the source or at the target
+    let again = cmli(&["run"], &job);
+    assert!(
+        again.status.success(),
+        "{}\n{}",
+        show(&again),
+        server.log_tail()
+    );
+    assert!(
+        show(&again).contains("fetched 0 messages"),
+        "{}",
+        show(&again)
+    );
+    assert_eq!(
+        counts(&server.read(&new)),
+        expected,
+        "a rerun must not duplicate"
+    );
+    assert_eq!(server.read(&old), source_before);
+
+    // a message of the source that was marked read since is still one message at the target
+    server.append(
+        &old,
+        "INBOX",
+        "\\Seen",
+        "27-Jan-2023 12:00:00 +0000",
+        &from("shop", "<m13@old.example>"),
+    );
+    let surveyed = cmli(&["survey"], &job);
+    assert!(surveyed.status.success(), "{}", show(&surveyed));
+    // the survey ran after the sort: the new message has no outcome yet, so a run refuses
+    let refused = cmli(&["run"], &job);
+    assert_eq!(refused.status.code(), Some(1), "{}", show(&refused));
+    assert!(show(&refused).contains("no outcome"), "{}", show(&refused));
+    let sorted = cmli(&["sort"], &job);
+    assert!(sorted.status.success(), "{}", show(&sorted));
+    let third = cmli(&["run"], &job);
+    assert!(
+        third.status.success(),
+        "{}\n{}",
+        show(&third),
+        server.log_tail()
+    );
+    assert!(
+        show(&third).contains("fetched 1 messages"),
+        "{}",
+        show(&third)
+    );
+    let target = server.read(&new);
+    assert_eq!(count_of(&target, "shop"), 2, "{target:?}");
+    assert_eq!(count_of(&target, "INBOX"), 1);
+}

@@ -8,6 +8,7 @@ mod empty;
 #[cfg(unix)]
 mod engine;
 mod fake_imap;
+mod fetch;
 mod inventory;
 #[cfg(unix)]
 mod real;
