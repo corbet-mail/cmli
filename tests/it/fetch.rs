@@ -520,3 +520,35 @@ fn a_sorted_run_needs_an_imap_source() {
     assert!(matches!(err, Error::Config(_)), "{err}");
     assert!(err.to_string().contains("IMAP source"), "{err}");
 }
+
+#[test]
+fn mail_that_is_at_the_target_is_not_moved_by_a_changed_table() {
+    let fake = Fake::start(plain_account());
+    let s = setup("fetch-moved", &fake.url(), PLAIN_TABLE);
+    s.survey();
+    s.sort();
+    run(&s).unwrap();
+    let engine_calls = s.engine_log().lines().count();
+    // the table now sends the inbox's mail to a folder: it is at the target already, in the inbox
+    let table = s.dir.path().join("table.toml");
+    let text = std::fs::read_to_string(&table).unwrap();
+    std::fs::write(
+        &table,
+        text.replace("to = \"me@example.org\"", "to = \"me+later@example.org\""),
+    )
+    .unwrap();
+    s.sort();
+    let err = run(&s).unwrap_err();
+    assert!(matches!(err, Error::Refused(_)), "{err}");
+    assert!(err.to_string().contains("3 messages"), "{err}");
+    assert!(err.to_string().contains("does not move mail"), "{err}");
+    assert_eq!(
+        s.engine_log().lines().count(),
+        engine_calls,
+        "the engine did not run"
+    );
+    assert!(
+        !s.staging.join(".later").exists(),
+        "nothing was fetched into the new folder"
+    );
+}

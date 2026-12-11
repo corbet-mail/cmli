@@ -216,6 +216,22 @@ Not covered: the bytes of the source messages are not downloaded a second time, 
 and archive rests on size, Message-ID and the engine's own read. `target.tls_pin` is for the engine only;
 verification needs a target with an ordinary certificate.
 
+### After a sorted run
+
+`verify` on a job with a `[sorting]` table accounts for every message of the inventory, and does not read the
+source (what was fetched is what the recorded digest covers; `empty` looks at the live source itself):
+
+| Outcome | What verify says |
+|---|---|
+| Kept (an address or a special folder) | Proven when the staged file still has the digest recorded at the fetch (read from disk again), the archive holds the same content, and the target holds the same content (the server computes the digest) **in the folder the outcome names**. Content at the target in another folder is reported as misplaced and blocks. Identical messages need as many copies as there are wanted. |
+| Left at the source | Counted. Nothing was copied. |
+| In review | Counted. Nothing was copied. |
+| Kept, but gone from the source when asked for | Counted as vanished; it does not block, because the source no longer has it. |
+| Fetched earlier, no longer kept by the table | Counted; the message stays where the earlier run put it. |
+| No outcome | Blocks: run `sort` again. |
+
+When everything kept is proven a receipt is written, listing exactly the proven messages, for `empty`.
+
 ## What `empty` does
 
 `cmli empty --job job.toml --mode trash|delete` is the only command that changes the source. The way the mail

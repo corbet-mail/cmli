@@ -723,7 +723,7 @@ when = {{ folder = "Receipts" }}
     let job = dir.write(
         "job.toml",
         format!(
-            "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\nallow_cleartext = true\n\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\naddresses = [\"{}\"]\n\n[target]\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\naccount = \"{}\"\n\n[archive]\npath = \"{}\"\n\n[engine]\nprogram = \"{}\"\n",
+            "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\nallow_cleartext = true\nskip_roles = [\"junk\", \"trash\"]\n\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\naddresses = [\"{}\"]\n\n[target]\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\naccount = \"{}\"\n\n[archive]\npath = \"{}\"\n\n[engine]\nprogram = \"{}\"\n",
             server.imap_url(),
             old.user,
             old_pw.display(),
@@ -836,6 +836,50 @@ when = {{ folder = "Receipts" }}
     );
     assert_eq!(server.read(&old), source_before);
 
+    // verification accounts for every message of the inventory: kept ones proven, the others counted
+    let verified = cmli(&["verify", "--json"], &job);
+    assert!(
+        verified.status.success(),
+        "{}\n{}",
+        show(&verified),
+        server.log_tail()
+    );
+    let report: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(
+        (report["expected"].as_u64(), report["verified"].as_u64()),
+        (Some(10), Some(10)),
+        "{report}"
+    );
+    assert_eq!(report["left"], 1, "{report}");
+    assert_eq!(report["review"], 1, "{report}");
+    assert_eq!(report["misplaced"], 0, "{report}");
+    assert!(dir.path().join("archive.sqlite.receipt.json").exists());
+
+    // the target loses a message: the proof fails, and a rerun brings it back
+    server.delete_first(&new, "shop");
+    let failed = cmli(&["verify"], &job);
+    assert_eq!(failed.status.code(), Some(3), "{}", show(&failed));
+    assert!(
+        show(&failed).contains("not at the target"),
+        "{}",
+        show(&failed)
+    );
+    assert!(!dir.path().join("archive.sqlite.receipt.json").exists());
+    let again = cmli(&["run"], &job);
+    assert!(again.status.success(), "{}", show(&again));
+    let verified = cmli(&["verify"], &job);
+    assert!(
+        verified.status.success(),
+        "{}\n{}",
+        show(&verified),
+        server.log_tail()
+    );
+    assert!(
+        show(&verified).contains("1: waiting in review"),
+        "{}",
+        show(&verified)
+    );
+
     // a message of the source that was marked read since is still one message at the target
     server.append(
         &old,
@@ -867,4 +911,47 @@ when = {{ folder = "Receipts" }}
     let target = server.read(&new);
     assert_eq!(count_of(&target, "shop"), 2, "{target:?}");
     assert_eq!(count_of(&target, "INBOX"), 1);
+
+    // emptying the source on the strength of the receipt takes exactly the kept messages: what the table left
+    // alone and what waits in review stay where they are
+    let verified = cmli(&["verify"], &job);
+    assert!(
+        verified.status.success(),
+        "{}\n{}",
+        show(&verified),
+        server.log_tail()
+    );
+    let shown = cmli(&["empty", "--mode", "trash"], &job);
+    assert!(shown.status.success(), "{}", show(&shown));
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    let phrase = shown
+        .split("--confirm \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("the plan names its phrase: {shown}"))
+        .to_owned();
+    let emptied = cmli(&["empty", "--mode", "trash", "--confirm", &phrase], &job);
+    assert!(
+        emptied.status.success(),
+        "{}\n{}",
+        show(&emptied),
+        server.log_tail()
+    );
+    let source = server.read(&old);
+    assert_eq!(
+        count_of(&source, "INBOX"),
+        1,
+        "only the message in review stays: {source:?}"
+    );
+    assert_eq!(
+        count_of(&source, "Receipts"),
+        1,
+        "what the table left alone stays"
+    );
+    assert_eq!(count_of(&source, "Deleted Items"), 11);
+    assert_eq!(
+        count_of(&server.read(&new), "shop"),
+        2,
+        "the target keeps everything"
+    );
 }
