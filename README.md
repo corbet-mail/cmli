@@ -14,6 +14,7 @@ around it that makes a mailbox move safe to run once and safe to repeat:
 |---|---|---|
 | `survey` | Reads the source without touching it and reports what an import would bring: messages, bytes, unread, folders or labels, messages without a `Message-ID`, repeated ids, messages over the target's size limit. Headers and sizes only, no bodies, no writes. What it learns about every message goes into a local inventory file. It continues where an interrupted run stopped. | available |
 | `report` | Reads the inventory file (no network) and prints tables: who writes, to which addresses (plus parts included), how much is mail from lists or machines, whom the owner ever wrote to, per year and per label. | available |
+| `sort` | Applies the owner's sorting table to the inventory (no network): every message gets one recorded outcome, an address of the target account (its plus part is a folder), a special folder, left where it is, or review. `--dry-run` shows the effect and writes nothing. | available |
 | `run` | Drives the import (source into a local archive) and the export (archive into the target account) for one job. A rerun converges instead of duplicating; `--dry-run` plans without writing to the target. | available |
 | `verify` | Compares the source listing, the engine's archive and the target, message by message, and writes a receipt when everything is proven. | available |
 | `empty` | Removes from an IMAP source exactly the messages the receipt proves are in the target. Never part of any default flow; changes nothing unless given the confirmation phrase it prints. | available |
@@ -52,13 +53,84 @@ path = "/var/tmp/cmli/person.sqlite"
 [inventory]                       # where the survey keeps what it learns about every message
 path = "/var/tmp/cmli/person.inventory.sqlite"
 
+[sorting]                         # needed by `sort` only
+table = "/etc/cmli/sorting.toml"
+addresses = ["person@example.net"]  # the addresses that name the target account (aliases, no plus part)
+
 [limits]                          # copied from the target server's declaration
 max_message_size = 26214400
 max_mailboxes = 250
 ```
 
 `[target]` and `[archive]` are needed by `run`, `verify` and `empty` only; a job that is used for the survey
-and the report needs `[source]` and `[inventory]`.
+and the report needs `[source]` and `[inventory]`; `sort` needs `[inventory]` and `[sorting]`.
+
+## The sorting table and `sort`
+
+The table is declared data: a TOML file with rows, tried from the top, and the first row whose conditions all
+hold takes the message. There is no learning and no model in it; the same table and the same inventory give the
+same outcomes. `sort` works on the inventory file alone.
+
+```toml
+version = 1
+unmatched = "review"           # what no row takes: "review" (the default) or "leave"
+
+[[row]]
+name = "mail he sent himself"
+role = "sent"
+when = { sent = true }
+
+[[row]]
+name = "spam and trash stay where they are"
+leave = true
+when = { folder = ["[Gmail]/Spam", "[Gmail]/Trash"] }
+
+[[row]]
+name = "the shop"
+to = "person+shop@example.net"      # the plus part is the folder
+when = { from_domain = "shop.example.com" }
+
+[[row]]
+name = "people he wrote to"
+to = "person@example.net"           # no plus part: the inbox
+when = { he_wrote = true }
+```
+
+Every row names exactly one destination:
+
+| Key | Meaning |
+|---|---|
+| `to = "base+tag@domain"` | An address of the target account. The base must be one of `[sorting] addresses`. The plus part becomes a top-level folder named exactly as written (the target's own delivery rule files `base+tag` mail the same way); without a plus part the mail goes to the inbox. |
+| `role = "sent"`, `"drafts"`, `"archive"`, `"trash"`, `"junk"` | The target's special folder of that role. |
+| `leave = true` | Not kept: nothing is downloaded and nothing is written; the message stays at the source. |
+| `review = true` | Undecided: nothing is imported until the table is changed. |
+
+Conditions (`when`) all have to hold; a list holds when any entry matches. Text is matched case-blind, `*` stands
+for any run of characters and `?` for one.
+
+| Condition | Matches on |
+|---|---|
+| `from`, `from_domain` | The sender address, or its domain or registrable domain |
+| `recipient`, `plus` | Any recipient address of the message (To, Cc, Bcc, Delivered-To and the like), or its plus part |
+| `folder`, `label` | The source folder, a Gmail label |
+| `list_id`, `list`, `list_unsubscribe`, `bulk`, `auto` | The list header, whether one is there, an unsubscribe link, bulk mailing, an automatic sender |
+| `sent`, `seen` | Written by the owner, read |
+| `he_wrote` | The sender is an address the owner wrote to |
+| `in_his_conversation` | The message belongs to a conversation the owner took part in |
+| `before`, `after` | The date the mail arrived (`YYYY-MM-DD`; `after` is inclusive, `before` exclusive) |
+| `larger_than` | The size in bytes |
+
+The table is checked when it is read, before anything else: a `to` base that is not an address of the target
+account, a plus part that cannot be a folder name (`/`, a control character, over 255 characters), a plus part
+that is the name of a folder the target keeps for itself (`inbox`, `sent`, `trash` and the like), two folders that
+differ only by case, a date that is not `YYYY-MM-DD`, an unknown key. An error names the line and never quotes the
+text.
+
+`sort --dry-run` prints one table with a row per table row (messages, size, first and last date, where it goes),
+the folders the kept mail needs, the senders behind each row and warnings: rows that match nothing, rows hidden
+behind an earlier row, the target's folder and size limits, and the messages waiting in review. Without
+`--dry-run` the same decision is recorded in the inventory, one outcome per message, together with the hash of the
+table; the next `sort` replaces the outcomes in one transaction.
 
 ## What `survey` keeps and `report` shows
 

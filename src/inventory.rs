@@ -107,8 +107,18 @@ CREATE VIEW IF NOT EXISTS written_groups AS
 -- Conversations the owner took part in, and messages the owner answered or was answered in.
 CREATE VIEW IF NOT EXISTS his_threads AS
   SELECT DISTINCT thread AS thread FROM messages WHERE sent = 1 AND thread IS NOT NULL;
+
 CREATE VIEW IF NOT EXISTS his_message_ids AS
   SELECT DISTINCT message_id AS message_id FROM messages WHERE sent = 1 AND message_id IS NOT NULL;
+
+-- The sorter's decision for every message: which table row took it and where it goes.
+CREATE TABLE IF NOT EXISTS outcomes(
+  message INTEGER PRIMARY KEY,
+  row INTEGER,
+  kind TEXT NOT NULL,
+  target TEXT NOT NULL,
+  folder TEXT
+);
 ";
 
 /// The header lines the inventory reads, as one block, for sources that hold whole messages.
@@ -312,6 +322,32 @@ impl Store {
         Ok(store)
     }
 
+    /// Opens an existing inventory for reading and writing (the sorter records its outcomes in it).
+    pub fn open_existing_rw(path: &Path) -> Result<Store> {
+        if !path.is_file() {
+            return Err(Error::Config(format!(
+                "there is no inventory at {}; run the survey first",
+                path.display()
+            )));
+        }
+        let db = Connection::open(path).map_err(sql)?;
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(sql)?;
+        if version != SCHEMA_VERSION {
+            return Err(Error::Refused(format!(
+                "the file at {} is not an inventory this tool writes (schema {version})",
+                path.display()
+            )));
+        }
+        // An older file gains the tables added since (all additive).
+        db.execute_batch(SCHEMA).map_err(sql)?;
+        Ok(Store {
+            db,
+            in_memory: false,
+        })
+    }
+
     /// Opens an existing inventory for reading only.
     pub fn open_existing(path: &Path) -> Result<Store> {
         if !path.is_file() {
@@ -346,6 +382,10 @@ impl Store {
 
     pub fn db(&self) -> &Connection {
         &self.db
+    }
+
+    pub fn db_mut(&mut self) -> &mut Connection {
+        &mut self.db
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {

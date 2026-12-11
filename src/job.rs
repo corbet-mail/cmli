@@ -19,6 +19,8 @@ pub struct Job {
     pub archive: Option<Archive>,
     #[serde(default)]
     pub inventory: Inventory,
+    /// The sorting table and the target's addresses; needed by `sort` only.
+    pub sorting: Option<Sorting>,
     #[serde(default)]
     pub engine: Engine,
     #[serde(default)]
@@ -84,6 +86,17 @@ pub struct Target {
 #[serde(deny_unknown_fields)]
 pub struct Inventory {
     pub path: Option<PathBuf>,
+}
+
+/// How the old mail is sorted into the target's addresses.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sorting {
+    /// The owner's sorting table (see the README).
+    pub table: PathBuf,
+    /// The addresses that name the target account (its aliases, without a plus part). A row may send mail only
+    /// to `one of these` or to one of these with a plus part.
+    pub addresses: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,6 +248,20 @@ impl Job {
     pub fn archive(&self) -> Result<&Archive> {
         self.archive.as_ref().ok_or_else(|| {
             Error::Config("this command needs an [archive] table in the job file".into())
+        })
+    }
+
+    /// The `[sorting]` table, for the commands that sort.
+    pub fn sorting(&self) -> Result<&Sorting> {
+        self.sorting.as_ref().ok_or_else(|| {
+            Error::Config("this command needs a [sorting] table in the job file".into())
+        })
+    }
+
+    /// The inventory file, for the commands that read or write it.
+    pub fn inventory_path(&self) -> Result<&Path> {
+        self.inventory.path.as_deref().ok_or_else(|| {
+            Error::Config("this command needs an [inventory] path in the job file".into())
         })
     }
 

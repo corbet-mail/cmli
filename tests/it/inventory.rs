@@ -13,7 +13,7 @@ use cmli::report::{self, Report};
 use cmli::survey;
 use std::time::Duration;
 
-fn quick() -> Options {
+pub(crate) fn quick() -> Options {
     Options {
         allow_cleartext: true,
         retry_base: Duration::from_millis(1),
@@ -21,7 +21,7 @@ fn quick() -> Options {
     }
 }
 
-fn job_text(dir: &TempDir, url: &str, user: &str, extra_source: &str) -> String {
+pub(crate) fn job_text(dir: &TempDir, url: &str, user: &str, extra_source: &str) -> String {
     let secret = dir.write("source.secret", "pw\n");
     format!(
         "[source]\nkind = \"imap\"\nurl = \"{url}\"\nuser = \"{user}\"\npassword = \"file:{}\"\nallow_cleartext = true\n{extra_source}\n\n[inventory]\npath = \"{}\"\n",
@@ -49,7 +49,7 @@ const BULK: &[(&str, &str)] = &[
 
 /// A Gmail-like account: the owner's address `me@example.org`, a newsletter, a friend he wrote to,
 /// a colleague in the same conversation, an automatic notice, a draft, one spam and one trashed message.
-fn gmail_account() -> State {
+pub(crate) fn gmail_account() -> State {
     let m = |id, headers: &[(&str, &str)]| {
         let mut all = vec![("Message-ID", id)];
         all.extend_from_slice(headers);
