@@ -117,6 +117,8 @@ pub struct Limits {
 pub struct Receipt {
     /// Where `verify` writes its receipt and `empty` reads it. Default: the archive path with `.receipt.json`.
     pub path: Option<PathBuf>,
+    /// How old a receipt may be when `empty` uses it, in hours. Default 24.
+    pub max_age_hours: Option<u64>,
 }
 
 impl Job {

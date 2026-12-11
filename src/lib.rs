@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod archive;
+pub mod empty;
 pub mod engine;
 pub mod error;
 pub mod headers;

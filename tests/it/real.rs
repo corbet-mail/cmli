@@ -151,7 +151,7 @@ fn an_imap_source_arrives_whole_unfiltered_and_a_rerun_adds_nothing() {
         &tools,
         &server,
         &format!(
-            "kind = \"imap\"\nurl = \"{}\"\nuser = \"@OLD_USER@\"\npassword = \"file:@OLD_PW@\"\nallow_cleartext = true\nskip_roles = [\"junk\"]",
+            "kind = \"imap\"\nurl = \"{}\"\nuser = \"@OLD_USER@\"\npassword = \"file:@OLD_PW@\"\nallow_cleartext = true\nskip_roles = [\"junk\", \"trash\"]",
             server.imap_url()
         ),
     );
@@ -280,6 +280,60 @@ fn an_imap_source_arrives_whole_unfiltered_and_a_rerun_adds_nothing() {
     assert!(
         !receipt_path.exists(),
         "a failed verification must leave no receipt"
+    );
+
+    // A rerun brings the lost message back, and then the verification passes again.
+    let again = cmli(&["run"], &job);
+    assert!(again.status.success(), "{}", show(&again));
+    let verified = cmli(&["verify"], &job);
+    assert!(
+        verified.status.success(),
+        "{}\n{}",
+        show(&verified),
+        server.log_tail()
+    );
+    assert!(receipt_path.exists());
+
+    // Emptying the source on the strength of that receipt: first the plan, then the phrase it printed.
+    let source_before = server.read(&old);
+    let shown = cmli(&["empty", "--mode", "trash"], &job);
+    assert!(shown.status.success(), "{}", show(&shown));
+    assert_eq!(
+        server.read(&old),
+        source_before,
+        "showing the plan must change nothing"
+    );
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    let phrase = shown
+        .split("--confirm \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("the plan names its phrase: {shown}"))
+        .to_owned();
+    let emptied = cmli(&["empty", "--mode", "trash", "--confirm", &phrase], &job);
+    assert!(
+        emptied.status.success(),
+        "{}\n{}",
+        show(&emptied),
+        server.log_tail()
+    );
+    let source_after = server.read(&old);
+    assert_eq!(count_of(&source_after, "INBOX"), 0, "{source_after:?}");
+    assert_eq!(count_of(&source_after, "Receipts"), 0);
+    assert_eq!(
+        count_of(&source_after, "Junk Mail"),
+        1,
+        "what the job skipped is not touched"
+    );
+    assert_eq!(
+        count_of(&source_after, "Deleted Items"),
+        6,
+        "the mail went to the Trash folder"
+    );
+    assert_eq!(
+        count_of(&server.read(&new), "INBOX"),
+        4,
+        "the target keeps everything"
     );
 }
 

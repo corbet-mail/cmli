@@ -1,0 +1,408 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! The emptying command, against the fake IMAP source only: it never runs against anything real in a test.
+
+use crate::fake_imap::{Fake, State, folder, msg};
+use crate::support::{TempDir, message};
+use cmli::empty::{self, Mode};
+use cmli::error::Error;
+use cmli::imap::Options;
+use cmli::job::Job;
+use cmli::receipt::{self, Receipt};
+use std::time::Duration;
+
+fn quick() -> Options {
+    Options {
+        allow_cleartext: true,
+        retry_base: Duration::from_millis(1),
+        ..Options::default()
+    }
+}
+
+/// A source with INBOX (uids 1 to 4, one of them not in the receipt) and a Trash folder.
+fn source() -> State {
+    let m = |id: &str| message(id, id, "body");
+    State {
+        user: "user".into(),
+        password: "pw".into(),
+        folders: vec![
+            folder(
+                "INBOX",
+                &[],
+                vec![
+                    msg(1, &["\\Seen"], m("a@x")),
+                    msg(2, &[], m("b@x")),
+                    msg(3, &[], m("c@x")),
+                    msg(4, &["\\Seen"], m("d@x")),
+                ],
+            ),
+            folder("Receipts", &[], vec![msg(1, &[], m("e@x"))]),
+            folder("Trash", &["\\Trash"], vec![]),
+        ],
+        ..State::default()
+    }
+}
+
+fn size(state: &State, folder: &str, uid: u64) -> u64 {
+    state
+        .folders
+        .iter()
+        .find(|f| f.name == folder)
+        .unwrap()
+        .messages
+        .iter()
+        .find(|m| m.uid == uid)
+        .unwrap()
+        .raw
+        .len() as u64
+}
+
+struct Case {
+    dir: TempDir,
+    fake: Fake,
+    job: Job,
+}
+
+/// A job, a receipt that proves INBOX 1-3 and Receipts 1 (INBOX 4 arrived after verification), a running fake.
+fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut Receipt)) -> Case {
+    let dir = TempDir::new("empty");
+    let mut state = source();
+    let sizes = (
+        size(&state, "INBOX", 1),
+        size(&state, "INBOX", 2),
+        size(&state, "INBOX", 3),
+        size(&state, "Receipts", 1),
+    );
+    mutate_state(&mut state);
+    let fake = Fake::start(state);
+    let secret = dir.write("source.pw", "pw");
+    let target = dir.write("target.pw", "tp");
+    let text = format!(
+        "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\nskip_roles = [\"trash\"]\n\n[target]\nurl = \"https://mail.example.net\"\nuser = \"admin\"\npassword = \"file:{}\"\naccount = \"person\"\n\n[archive]\npath = \"{}\"\n",
+        fake.url(),
+        secret.display(),
+        target.display(),
+        dir.path().join("archive.sqlite").display()
+    );
+    let job = Job::parse(&text, "test").unwrap();
+    let mut r = Receipt {
+        version: receipt::VERSION,
+        created: receipt::now(),
+        source: receipt::Place {
+            url: fake.url(),
+            who: "user".into(),
+        },
+        target: receipt::Place {
+            url: "https://mail.example.net".into(),
+            who: "person".into(),
+        },
+        folders: vec![
+            receipt::Folder {
+                name: "INBOX".into(),
+                uidvalidity: 1000,
+                messages: vec![(1, sizes.0), (2, sizes.1), (3, sizes.2)],
+            },
+            receipt::Folder {
+                name: "Receipts".into(),
+                uidvalidity: 1000,
+                messages: vec![(1, sizes.3)],
+            },
+        ],
+    };
+    mutate_receipt(&mut r);
+    r.write(&job.receipt_path()).unwrap();
+    Case { dir, fake, job }
+}
+
+fn plan_phrase(c: &Case, mode: Mode) -> String {
+    empty::plan(&c.job, mode, quick(), receipt::now())
+        .unwrap()
+        .phrase
+}
+
+fn write_verbs(c: &Case) -> Vec<String> {
+    c.fake
+        .verbs()
+        .into_iter()
+        .filter(|v| {
+            [
+                "UID STORE",
+                "UID EXPUNGE",
+                "UID COPY",
+                "EXPUNGE",
+                "STORE",
+                "COPY",
+                "APPEND",
+                "SELECT",
+            ]
+            .contains(&v.as_str())
+        })
+        .collect()
+}
+
+fn uids(c: &Case, folder: &str) -> Vec<u64> {
+    c.fake
+        .folder(folder)
+        .messages
+        .iter()
+        .map(|m| m.uid)
+        .collect()
+}
+
+#[test]
+fn without_the_phrase_the_plan_is_shown_and_nothing_changes() {
+    let c = case(|_| {}, |_| {});
+    let mut out = Vec::new();
+    let done = empty::run(&c.job, Mode::Delete, None, quick(), &mut out).unwrap();
+    assert!(done.is_none());
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("total to remove: 4") && text.contains("--confirm"),
+        "{text}"
+    );
+    assert!(
+        text.contains("delete at once 4 messages from user"),
+        "{text}"
+    );
+    assert_eq!(
+        write_verbs(&c),
+        Vec::<String>::new(),
+        "a plan must send no command that changes or selects for writing"
+    );
+    assert_eq!(uids(&c, "INBOX"), [1, 2, 3, 4]);
+}
+
+#[test]
+fn a_wrong_phrase_is_refused_and_changes_nothing() {
+    let c = case(|_| {}, |_| {});
+    let err = empty::run(&c.job, Mode::Delete, Some("yes"), quick(), &mut Vec::new()).unwrap_err();
+    assert!(matches!(err, Error::Refused(_)), "{err}");
+    assert_eq!(write_verbs(&c), Vec::<String>::new());
+    // The phrase of the other way does not carry this one out.
+    let other = plan_phrase(&c, Mode::Trash);
+    assert!(empty::run(&c.job, Mode::Delete, Some(&other), quick(), &mut Vec::new()).is_err());
+    assert_eq!(uids(&c, "INBOX"), [1, 2, 3, 4]);
+}
+
+#[test]
+fn deleting_removes_exactly_the_proven_uids_and_never_sends_a_plain_expunge() {
+    let c = case(|_| {}, |_| {});
+    let phrase = plan_phrase(&c, Mode::Delete);
+    let done = empty::run(
+        &c.job,
+        Mode::Delete,
+        Some(&phrase),
+        quick(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(done.unwrap().removed, 4);
+    assert_eq!(
+        uids(&c, "INBOX"),
+        [4],
+        "the message that arrived after verification stays"
+    );
+    assert_eq!(uids(&c, "Receipts"), Vec::<u64>::new());
+    let verbs = c.fake.verbs();
+    assert!(
+        !verbs
+            .iter()
+            .any(|v| v == "EXPUNGE" || v == "STORE" || v == "COPY"),
+        "only UID forms are used: {verbs:?}"
+    );
+    assert!(verbs.iter().any(|v| v == "UID EXPUNGE") && verbs.iter().any(|v| v == "UID STORE"));
+
+    // A second call finds nothing left to do.
+    let mut out = Vec::new();
+    let again = empty::run(&c.job, Mode::Delete, None, quick(), &mut out).unwrap();
+    assert_eq!(again.unwrap().removed, 0);
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("nothing to remove")
+    );
+}
+
+#[test]
+fn moving_to_trash_copies_first_and_then_removes() {
+    let c = case(|_| {}, |_| {});
+    let phrase = plan_phrase(&c, Mode::Trash);
+    assert!(
+        phrase.starts_with("move to the Trash folder 4 messages"),
+        "{phrase}"
+    );
+    let done = empty::run(&c.job, Mode::Trash, Some(&phrase), quick(), &mut Vec::new()).unwrap();
+    assert_eq!(done.unwrap().removed, 4);
+    assert_eq!(uids(&c, "INBOX"), [4]);
+    assert_eq!(
+        c.fake.folder("Trash").messages.len(),
+        4,
+        "every removed message is in the Trash folder"
+    );
+    let verbs = c.fake.verbs();
+    let first_copy = verbs.iter().position(|v| v == "UID COPY").unwrap();
+    let first_store = verbs.iter().position(|v| v == "UID STORE").unwrap();
+    assert!(
+        first_copy < first_store,
+        "the copy comes before anything is flagged: {verbs:?}"
+    );
+}
+
+#[test]
+fn moving_to_trash_needs_a_job_that_skips_the_trash_role() {
+    let mut c = case(|_| {}, |_| {});
+    c.job.source.skip_roles.clear();
+    let err = empty::plan(&c.job, Mode::Trash, quick(), receipt::now()).unwrap_err();
+    assert!(
+        matches!(err, Error::Refused(_)) && err.to_string().contains("skips the trash role"),
+        "{err}"
+    );
+    assert!(empty::plan(&c.job, Mode::Delete, quick(), receipt::now()).is_ok());
+}
+
+#[test]
+fn a_refused_copy_leaves_the_source_whole() {
+    let c = case(|s| s.refuse_copy = true, |_| {});
+    let phrase = plan_phrase(&c, Mode::Trash);
+    let err = empty::run(&c.job, Mode::Trash, Some(&phrase), quick(), &mut Vec::new()).unwrap_err();
+    assert!(matches!(err, Error::Source(_)), "{err}");
+    assert_eq!(uids(&c, "INBOX"), [1, 2, 3, 4]);
+    assert!(
+        !c.fake
+            .verbs()
+            .iter()
+            .any(|v| v == "UID STORE" || v == "UID EXPUNGE")
+    );
+}
+
+#[test]
+fn a_message_that_changed_or_is_gone_is_left_alone_or_skipped() {
+    let c = case(
+        |s| {
+            // UID 2 was replaced by a message of another size; UID 3 is gone.
+            let inbox = s.folders.iter_mut().find(|f| f.name == "INBOX").unwrap();
+            inbox
+                .messages
+                .iter_mut()
+                .find(|m| m.uid == 2)
+                .unwrap()
+                .raw
+                .extend_from_slice(b"more");
+            inbox.messages.retain(|m| m.uid != 3);
+        },
+        |_| {},
+    );
+    let mut out = Vec::new();
+    let phrase = plan_phrase(&c, Mode::Delete);
+    empty::run(&c.job, Mode::Delete, Some(&phrase), quick(), &mut out).unwrap();
+    assert_eq!(uids(&c, "INBOX"), [2, 4], "the changed message stays");
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("1 already gone") && text.contains("1 changed since verification"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_renumbered_folder_stops_everything_before_any_change() {
+    let c = case(
+        |s| {
+            s.folders
+                .iter_mut()
+                .find(|f| f.name == "Receipts")
+                .unwrap()
+                .uidvalidity = 2000
+        },
+        |_| {},
+    );
+    let err = empty::plan(&c.job, Mode::Delete, quick(), receipt::now()).unwrap_err();
+    assert!(
+        matches!(err, Error::Refused(_)) && err.to_string().contains("renumbered"),
+        "{err}"
+    );
+    assert_eq!(write_verbs(&c), Vec::<String>::new());
+}
+
+#[test]
+fn a_stale_foreign_or_missing_receipt_is_refused() {
+    let stale = case(|_| {}, |r| r.created = receipt::now() - 48 * 3600);
+    let err = empty::plan(&stale.job, Mode::Delete, quick(), receipt::now()).unwrap_err();
+    assert!(
+        matches!(err, Error::Refused(_)) && err.to_string().contains("hours old"),
+        "{err}"
+    );
+
+    let foreign = case(|_| {}, |r| r.target.who = "somebody else".into());
+    let err = empty::plan(&foreign.job, Mode::Delete, quick(), receipt::now()).unwrap_err();
+    assert!(err.to_string().contains("another job"), "{err}");
+
+    let none = case(|_| {}, |_| {});
+    std::fs::remove_file(none.job.receipt_path()).unwrap();
+    let err = empty::plan(&none.job, Mode::Delete, quick(), receipt::now()).unwrap_err();
+    assert!(err.to_string().contains("verify"), "{err}");
+}
+
+#[test]
+fn a_server_that_cannot_remove_exact_uids_or_is_gmail_is_refused() {
+    let plain = case(|s| s.no_uidplus = true, |_| {});
+    let err = empty::plan(&plain.job, Mode::Delete, quick(), receipt::now()).unwrap_err();
+    assert!(err.to_string().contains("UIDPLUS"), "{err}");
+
+    let gmail = case(|s| s.gmail = true, |_| {});
+    let err = empty::plan(&gmail.job, Mode::Delete, quick(), receipt::now()).unwrap_err();
+    assert!(err.to_string().contains("Gmail"), "{err}");
+}
+
+#[test]
+fn the_command_needs_an_explicit_way_and_only_shows_the_plan_without_the_phrase() {
+    let c = case(|_| {}, |_| {});
+    let job_file = c.dir.write(
+        "job.toml",
+        format!(
+            "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\nskip_roles = [\"trash\"]\n\n[target]\nurl = \"https://mail.example.net\"\nuser = \"admin\"\npassword = \"file:{}\"\naccount = \"person\"\n\n[archive]\npath = \"{}\"\n",
+            c.fake.url(),
+            c.dir.path().join("source.pw").display(),
+            c.dir.path().join("target.pw").display(),
+            c.dir.path().join("archive.sqlite").display()
+        ),
+    );
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_cmli"))
+            .arg("empty")
+            .arg("--job")
+            .arg(&job_file)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let without_mode = run(&[]);
+    assert_eq!(
+        without_mode.status.code(),
+        Some(2),
+        "a missing way is a usage error"
+    );
+    assert!(
+        c.fake.verbs().is_empty(),
+        "nothing may happen without a way"
+    );
+
+    let shown = run(&["--mode", "delete"]);
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    assert!(String::from_utf8_lossy(&shown.stdout).contains("--confirm"));
+    assert_eq!(uids(&c, "INBOX"), [1, 2, 3, 4]);
+
+    let phrase = plan_phrase(&c, Mode::Delete);
+    let carried = run(&["--mode", "delete", "--confirm", &phrase]);
+    assert!(
+        carried.status.success(),
+        "{}",
+        String::from_utf8_lossy(&carried.stderr)
+    );
+    assert!(String::from_utf8_lossy(&carried.stdout).contains("removed 4 messages"));
+    assert_eq!(uids(&c, "INBOX"), [4]);
+}

@@ -40,6 +40,10 @@ pub struct State {
     /// Every command verb received, in order (`UID STORE` counts as `UID STORE`).
     pub verbs: Vec<String>,
     pub next_uid: u64,
+    /// Offer no UIDPLUS.
+    pub no_uidplus: bool,
+    /// Refuse `UID COPY` for good (not a transient answer).
+    pub refuse_copy: bool,
 }
 
 pub struct Fake {
@@ -194,9 +198,10 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
         match verb.as_str() {
             "CAPABILITY" => {
                 let gm = if st.gmail { " X-GM-EXT-1" } else { "" };
+                let plus = if st.no_uidplus { "" } else { " UIDPLUS" };
                 say!(
                     out,
-                    "* CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR UIDPLUS{gm}\r\n{tag} OK done\r\n"
+                    "* CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR{plus}{gm}\r\n{tag} OK done\r\n"
                 );
             }
             "LOGIN" => {
@@ -352,6 +357,9 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                             });
                         }
                         say!(out, "{tag} OK done\r\n");
+                    }
+                    "COPY" if st.refuse_copy => {
+                        say!(out, "{tag} NO [CANNOT] the copy is refused\r\n");
                     }
                     "COPY" => {
                         let dest = args.trim().trim_matches('"').to_owned();

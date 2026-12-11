@@ -15,7 +15,7 @@ around it that makes a mailbox move safe to run once and safe to repeat:
 | `survey` | Reads the source without touching it and reports what an import would bring: messages, bytes, unread, folders or labels, messages without a `Message-ID`, repeated ids, messages over the target's size limit. Headers and sizes only, no bodies, no writes. | available |
 | `run` | Drives the import (source into a local archive) and the export (archive into the target account) for one job. A rerun converges instead of duplicating; `--dry-run` plans without writing to the target. | available |
 | `verify` | Compares the source listing, the engine's archive and the target, message by message, and writes a receipt when everything is proven. | available |
-| `empty` | Removes from the source exactly the messages the receipt proves are in the target. Never part of any default flow. | planned |
+| `empty` | Removes from an IMAP source exactly the messages the receipt proves are in the target. Never part of any default flow; changes nothing unless given the confirmation phrase it prints. | available |
 
 ## Sources
 
@@ -88,10 +88,31 @@ Not covered: the bytes of the source messages are not downloaded a second time, 
 and archive rests on size, Message-ID and the engine's own read. `target.tls_pin` is for the engine only;
 verification needs a target with an ordinary certificate.
 
+## What `empty` does
+
+`cmli empty --job job.toml --mode trash|delete` is the only command that changes the source. The way the mail
+leaves is chosen on every call; there is no default. Without `--confirm` it only shows the plan and prints the
+phrase that carries it out. The phrase names the count, the way, the login and the receipt, so a confirmation
+cannot be reused for another plan, and a source that changed since the plan was shown is refused.
+
+* it needs the receipt from `verify`: not older than a day (`receipt.max_age_hours`), made for this very job,
+  and every folder in it must still have the UIDVALIDITY it recorded (a renumbered folder means the UIDs name
+  other messages, so nothing at all is done);
+* only the receipt's UIDs are touched, and only those whose size is still the one that was proven;
+* `trash` copies into the source's Trash folder first and removes from the folder only after the copy was
+  accepted; `delete` removes at once;
+* removal is `UID STORE` plus `UID EXPUNGE` on exact UIDs. A plain `EXPUNGE` is never sent, and a server without
+  UIDPLUS is refused;
+* after the removal the folder is read again and must no longer hold those UIDs;
+* a Gmail source is refused: its delete semantics differ from plain IMAP and have not been proven against it;
+  a Takeout or Maildir tree is never touched.
+
+Forwarding of new mail from the old address is a setting of the old provider, not of this tool.
+
 ## Safety properties
 
 * The source is read-only except in `empty`, and `empty` is a separate command
-  that needs a fresh receipt and a typed confirmation. It deletes exact UIDs
+  that needs a fresh receipt and a typed confirmation. It removes exact UIDs
   only; a bare `EXPUNGE` is never sent.
 * cmli sets no rate limit and no thread cap of its own. A provider that cuts a
   session off (Gmail does, once a daily bandwidth budget is spent) ends the
