@@ -1,20 +1,24 @@
 // SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 
-//! The dry run: read the source without writing anything anywhere and report what an import would carry.
-//! Bodies are never downloaded; an IMAP source is asked for headers and sizes only, so the survey costs
-//! almost none of a provider's download allowance.
+//! The survey: read the source without writing anything to it and report what an import would carry.
+//! Message bodies are never downloaded; an IMAP source is asked for sizes and a handful of header lines
+//! only. What the survey learns about every message goes into the inventory (see [`crate::inventory`]),
+//! and the totals below are read back from it, so a survey that was interrupted and continued reports the
+//! same as one that ran through.
 
 use crate::error::{Error, Result};
-use crate::imap::{self, Connection, Folder, Role};
+use crate::imap::{self, Connection, Folder, Role, Traffic};
+use crate::inventory::{FolderInfo, Rec, Store};
 use crate::job::{Job, Limits, Source, SourceKind};
-use crate::{maildir, mbox};
+use crate::{dates, headers, maildir, mbox, utf7};
 use regex::Regex;
+use rusqlite::params;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
+use std::time::Instant;
 
 #[derive(Debug, Default, Serialize, Clone, PartialEq, Eq)]
 pub struct FolderStat {
@@ -44,61 +48,29 @@ pub struct Totals {
     pub mailboxes_to_create: u64,
 }
 
+/// What this run cost the source: the bytes that crossed the connection, the commands sent, the time taken.
+#[derive(Debug, Default, Serialize, Clone, PartialEq, Eq)]
+pub struct Transfer {
+    pub received_bytes: u64,
+    pub sent_bytes: u64,
+    pub commands: u64,
+    pub seconds: u64,
+}
+
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 pub struct Survey {
     pub source: String,
     /// How messages are enumerated: `folders`, or `all-mail` for Gmail (labels are metadata of one message).
     pub enumeration: String,
     pub folders: Vec<FolderStat>,
-    /// Takeout only: label name to message count.
+    /// Label name to message count (Takeout, and Gmail over IMAP).
     pub labels: BTreeMap<String, u64>,
     pub totals: Totals,
+    /// Network use of this run (IMAP sources only).
+    pub transfer: Option<Transfer>,
+    /// The inventory file the facts were kept in; none when the job names no path and they were not kept.
+    pub inventory: Option<String>,
     pub notes: Vec<String>,
-}
-
-/// Counts the messages of one folder as they pass by.
-struct Acc {
-    stat: FolderStat,
-    seen_ids: HashSet<u64>,
-    max_size: Option<u64>,
-}
-
-impl Acc {
-    fn new(name: &str, role: Option<Role>, max_size: Option<u64>) -> Acc {
-        Acc {
-            stat: FolderStat {
-                name: name.to_owned(),
-                role: role.map(|r| r.name().to_owned()),
-                ..FolderStat::default()
-            },
-            seen_ids: HashSet::new(),
-            max_size,
-        }
-    }
-
-    /// `message_id` is the header; `key` tells repeats apart (the server's own message id when it has one, else the header).
-    fn add(&mut self, size: u64, seen: bool, message_id: Option<&str>, key: Option<&str>) {
-        let s = &mut self.stat;
-        s.messages += 1;
-        s.bytes += size;
-        s.largest = s.largest.max(size);
-        if !seen {
-            s.unseen += 1;
-        }
-        if self.max_size.is_some_and(|m| size > m) {
-            s.over_size_limit += 1;
-        }
-        if message_id.is_none() {
-            s.without_message_id += 1;
-        }
-        if let Some(key) = key {
-            let mut h = DefaultHasher::new();
-            key.hash(&mut h);
-            if !self.seen_ids.insert(h.finish()) {
-                s.repeated_message_id += 1;
-            }
-        }
-    }
 }
 
 pub fn run(job: &Job) -> Result<Survey> {
@@ -111,13 +83,46 @@ pub fn run(job: &Job) -> Result<Survey> {
     )
 }
 
+/// What names a source in an inventory file, so a file is never continued with another source's mail.
+fn identity(s: &Source) -> String {
+    match s.kind {
+        SourceKind::Imap => format!(
+            "imap:{}:{}:{}",
+            s.url.as_deref().unwrap_or_default(),
+            s.user.as_deref().unwrap_or_default(),
+            s.act_as.as_deref().unwrap_or_default()
+        ),
+        SourceKind::Takeout => format!(
+            "takeout:{}",
+            s.path.as_deref().unwrap_or(Path::new("")).display()
+        ),
+        SourceKind::Maildir => format!(
+            "maildir:{}",
+            s.path.as_deref().unwrap_or(Path::new("")).display()
+        ),
+    }
+}
+
 /// The same with the connection's patience set by the caller (a test waits milliseconds, not seconds).
 pub fn run_with(job: &Job, opts: imap::Options) -> Result<Survey> {
-    let mut survey = match job.source.kind {
-        SourceKind::Imap => survey_imap(&job.source, &job.limits, opts)?,
-        SourceKind::Takeout => survey_takeout(&job.source, &job.limits)?,
-        SourceKind::Maildir => survey_maildir(&job.source, &job.limits)?,
+    let mut store = Store::open(job.inventory.path.as_deref(), &identity(&job.source))?;
+    let (mut survey, visited) = match job.source.kind {
+        SourceKind::Imap => survey_imap(&job.source, &mut store, opts)?,
+        SourceKind::Takeout => survey_takeout(&job.source, &mut store)?,
+        SourceKind::Maildir => survey_maildir(&job.source, &mut store)?,
     };
+    store.finish_pass()?;
+    survey.folders = folder_stats(&store, &visited, job.limits.max_message_size)?;
+    if survey.enumeration == "all-mail" || survey.source == "takeout" {
+        survey.labels = label_counts(&store, &visited)?;
+    }
+    survey.inventory = job.inventory.path.as_ref().map(|p| p.display().to_string());
+    if survey.inventory.is_none() {
+        survey.notes.push(
+            "the job names no [inventory] path: what was read is not kept, so a report or a later run starts from nothing"
+                .into(),
+        );
+    }
     finish(&mut survey, &job.limits);
     Ok(survey)
 }
@@ -181,6 +186,84 @@ fn depth(name: &str) -> u64 {
     name.split(['/', '.']).filter(|p| !p.is_empty()).count() as u64
 }
 
+/// The counts of every folder this pass visited, read back from the inventory. A Gmail label folder holds no
+/// messages of its own; its count is the number of messages carrying the label.
+fn folder_stats(store: &Store, visited: &[i64], max_size: Option<u64>) -> Result<Vec<FolderStat>> {
+    let db = store.db();
+    let limit = max_size.map_or(i64::MAX, |m| m as i64);
+    let mut out = Vec::new();
+    for id in visited {
+        let (mut stat, label): (FolderStat, Option<String>) = db
+            .query_row(
+                "SELECT f.name, f.role, f.left_out, f.uidvalidity, f.read, f.label,
+                        COUNT(m.id), COALESCE(SUM(m.size), 0), COALESCE(SUM(m.seen = 0), 0),
+                        COALESCE(SUM(m.message_id IS NULL), 0),
+                        COUNT(COALESCE(m.gm_msgid, m.message_id)) - COUNT(DISTINCT COALESCE(m.gm_msgid, m.message_id)),
+                        COALESCE(SUM(m.size > ?2), 0), COALESCE(MAX(m.size), 0)
+                 FROM folders f LEFT JOIN messages m ON m.folder = f.id WHERE f.id = ?1",
+                params![id, limit],
+                |r| {
+                    let left_out: Option<String> = r.get(2)?;
+                    let read: bool = r.get(4)?;
+                    Ok((
+                        FolderStat {
+                            name: utf7::decode(&r.get::<_, String>(0)?),
+                            role: r.get(1)?,
+                            imported: left_out.is_none(),
+                            left_out_because: left_out,
+                            uidvalidity: read.then(|| r.get::<_, i64>(3).unwrap_or(0) as u64),
+                            messages: r.get::<_, i64>(6)? as u64,
+                            bytes: r.get::<_, i64>(7)? as u64,
+                            unseen: r.get::<_, i64>(8)? as u64,
+                            without_message_id: r.get::<_, i64>(9)? as u64,
+                            repeated_message_id: r.get::<_, i64>(10)? as u64,
+                            over_size_limit: r.get::<_, i64>(11)? as u64,
+                            largest: r.get::<_, i64>(12)? as u64,
+                        },
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .map_err(|e| Error::Io(format!("the inventory: {e}")))?;
+        if let Some(label) = label {
+            let (n, bytes, unseen): (i64, i64, i64) = db
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(m.size), 0), COALESCE(SUM(m.seen = 0), 0)
+                     FROM labels l JOIN messages m ON m.id = l.message WHERE l.label = ?1",
+                    [&label],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(|e| Error::Io(format!("the inventory: {e}")))?;
+            stat.messages = n as u64;
+            stat.bytes = bytes as u64;
+            stat.unseen = unseen as u64;
+        }
+        out.push(stat);
+    }
+    Ok(out)
+}
+
+/// Label name to the number of messages carrying it, over the folders this pass visited.
+fn label_counts(store: &Store, visited: &[i64]) -> Result<BTreeMap<String, u64>> {
+    let db = store.db();
+    let mut counts = BTreeMap::new();
+    let mut statement = db
+        .prepare(
+            "SELECT l.label, COUNT(*) FROM labels l JOIN messages m ON m.id = l.message
+             WHERE m.folder = ?1 GROUP BY l.label",
+        )
+        .map_err(|e| Error::Io(format!("the inventory: {e}")))?;
+    for id in visited {
+        let rows = statement
+            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| Error::Io(format!("the inventory: {e}")))?;
+        for row in rows.flatten() {
+            *counts.entry(row.0).or_default() += row.1 as u64;
+        }
+    }
+    Ok(counts)
+}
+
 struct Filters {
     include: Vec<Regex>,
     exclude: Vec<Regex>,
@@ -222,7 +305,21 @@ impl Filters {
     }
 }
 
-fn survey_imap(source: &Source, limits: &Limits, opts: imap::Options) -> Result<Survey> {
+/// True when a message the owner wrote: it sits in a sent folder or carries the sent label, and is no draft.
+fn written_by_owner(in_sent_folder: bool, labels: &[String]) -> bool {
+    let has = |name: &str| {
+        labels
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(name) || l.eq_ignore_ascii_case(&format!("\\{name}")))
+    };
+    in_sent_folder || (has("Sent") && !has("Draft") && !has("Drafts"))
+}
+
+fn survey_imap(
+    source: &Source,
+    store: &mut Store,
+    opts: imap::Options,
+) -> Result<(Survey, Vec<i64>)> {
     let (url, user, password) = (
         source.url.as_deref().unwrap_or_default(),
         source.user.as_deref().unwrap_or_default(),
@@ -231,11 +328,39 @@ fn survey_imap(source: &Source, limits: &Limits, opts: imap::Options) -> Result<
     let password = password
         .ok_or_else(|| Error::Config("source.password is required".into()))?
         .resolve()?;
+    let started = Instant::now();
     let mut conn = Connection::connect(url, opts)?;
     conn.login(user, source.act_as.as_deref(), &password)?;
-    let result = imap_folders(&mut conn, source, limits);
+    let result = imap_folders(&mut conn, source, store);
+    let traffic = conn.traffic();
     conn.logout();
-    result
+    let (visited, all_mail) = result?;
+    let mut survey = Survey {
+        source: "imap".into(),
+        enumeration: if all_mail { "all-mail" } else { "folders" }.into(),
+        folders: Vec::new(),
+        labels: BTreeMap::new(),
+        totals: Totals::default(),
+        transfer: Some(transfer(traffic, started)),
+        inventory: None,
+        notes: Vec::new(),
+    };
+    if all_mail {
+        survey.notes.push(
+            "Gmail: one message under several labels is read once, through All Mail, and filed under every label it has; label folders show membership only"
+                .into(),
+        );
+    }
+    Ok((survey, visited))
+}
+
+fn transfer(t: Traffic, started: Instant) -> Transfer {
+    Transfer {
+        received_bytes: t.received,
+        sent_bytes: t.sent,
+        commands: t.commands,
+        seconds: started.elapsed().as_secs(),
+    }
 }
 
 /// Which folders of an IMAP source an import reads, and why the others are left out.
@@ -248,6 +373,20 @@ pub struct Plan {
 pub struct Planned {
     pub folder: Folder,
     pub why_not: Option<String>,
+    /// Gmail: the label this folder stands for. Its messages are read through All Mail, not here.
+    pub label: Option<String>,
+}
+
+/// The Gmail label a label folder shows: the system labels have fixed names, the others are the folder's own.
+fn label_of(f: &Folder) -> String {
+    match f.role {
+        Some(Role::Inbox) => "\\Inbox".into(),
+        Some(Role::Sent) => "\\Sent".into(),
+        Some(Role::Drafts) => "\\Draft".into(),
+        Some(Role::Important) => "\\Important".into(),
+        Some(Role::Flagged) => "\\Starred".into(),
+        _ => utf7::decode(&f.name),
+    }
 }
 
 pub fn plan_imap(conn: &mut Connection, source: &Source) -> Result<Plan> {
@@ -260,48 +399,82 @@ pub fn plan_imap(conn: &mut Connection, source: &Source) -> Result<Plan> {
     let mut folders = Vec::new();
     for f in listed.into_iter().filter(|f| f.selectable()) {
         let mut why_not = filters.verdict(&f.name, f.role);
-        if why_not.is_none()
-            && all_mail
-            && !matches!(f.role, Some(Role::All | Role::Junk | Role::Trash))
-        {
-            why_not = Some("a label: its messages are read through All Mail".into());
+        let mut label = None;
+        if all_mail && !matches!(f.role, Some(Role::All | Role::Junk | Role::Trash)) {
+            label = Some(label_of(&f));
+            if why_not.is_none() {
+                why_not = Some("a label: its messages are read through All Mail".into());
+            }
         }
-        folders.push(Planned { folder: f, why_not });
+        folders.push(Planned {
+            folder: f,
+            why_not,
+            label,
+        });
     }
     Ok(Plan { folders, all_mail })
 }
 
-pub fn imap_folders(conn: &mut Connection, source: &Source, limits: &Limits) -> Result<Survey> {
+/// Reads every folder of the plan into the inventory, continuing where an earlier run stopped.
+/// Returns the folder ids this pass visited and whether Gmail's All Mail enumeration was used.
+fn imap_folders(
+    conn: &mut Connection,
+    source: &Source,
+    store: &mut Store,
+) -> Result<(Vec<i64>, bool)> {
     let plan = plan_imap(conn, source)?;
     let all_mail = plan.all_mail;
-    let mut notes = Vec::new();
-    let mut folders = Vec::new();
-    for Planned { folder: f, why_not } in plan.folders {
+    let mut visited = Vec::new();
+    for Planned {
+        folder: f,
+        why_not,
+        label,
+    } in plan.folders
+    {
+        let info = FolderInfo {
+            name: f.name.clone(),
+            role: f.role.map(|r| r.name().to_owned()),
+            read: label.is_none(),
+            left_out: why_not,
+            label: label.clone(),
+            sent: f.role == Some(Role::Sent),
+        };
+        if label.is_some() {
+            let state = store.begin_folder(&info, 0, 0, true)?;
+            store.finish_folder(state.id)?;
+            visited.push(state.id);
+            continue;
+        }
         let selected = conn.examine(&f.name)?;
-        let mut acc = Acc::new(&f.name, f.role, limits.max_message_size);
-        acc.stat.uidvalidity = Some(selected.uidvalidity);
-        acc.stat.imported = why_not.is_none();
-        acc.stat.left_out_because = why_not;
-        conn.listing(selected.exists, &mut |m| {
-            let key = m.gm_msgid.as_deref().or(m.message_id.as_deref());
-            acc.add(m.size, m.seen(), m.message_id.as_deref(), key);
+        let state = store.begin_folder(&info, selected.uidvalidity, selected.exists, true)?;
+        visited.push(state.id);
+        conn.inventory(selected.exists, state.last_uid, &mut |chunk| {
+            let recs: Vec<Rec> = chunk
+                .into_iter()
+                .map(|m| {
+                    let labels: Vec<String> = m.labels.iter().map(|l| utf7::decode(l)).collect();
+                    Rec {
+                        uid: m.uid,
+                        size: m.size,
+                        received: m
+                            .internal_date
+                            .as_deref()
+                            .and_then(dates::parse_internaldate),
+                        seen: m.seen(),
+                        flags: m.flags.join(" "),
+                        gm_msgid: m.gm_msgid,
+                        thread: m.thread,
+                        sent: written_by_owner(info.sent, &labels),
+                        labels,
+                        header: m.header,
+                    }
+                })
+                .collect();
+            store.add_chunk(state.id, &recs)
         })?;
-        folders.push(acc.stat);
+        store.finish_folder(state.id)?;
     }
-    if all_mail {
-        notes.push(
-            "Gmail: one message under several labels is read once, through All Mail, and filed under every label it has; label folders show membership only"
-                .into(),
-        );
-    }
-    Ok(Survey {
-        source: "imap".into(),
-        enumeration: if all_mail { "all-mail" } else { "folders" }.into(),
-        folders,
-        labels: BTreeMap::new(),
-        totals: Totals::default(),
-        notes,
-    })
+    Ok((visited, all_mail))
 }
 
 pub fn walk_tree(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
@@ -323,13 +496,12 @@ fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn survey_takeout(source: &Source, limits: &Limits) -> Result<Survey> {
+fn survey_takeout(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64>)> {
     let root = source.path.as_deref().unwrap_or(Path::new("."));
     let mut files = Vec::new();
     walk(root, &mut files)?;
     let filters = Filters::new(source)?;
-    let mut folders = Vec::new();
-    let mut labels: BTreeMap<String, u64> = BTreeMap::new();
+    let mut visited = Vec::new();
     let mut notes = Vec::new();
     let mut other = 0u64;
     for path in files {
@@ -349,74 +521,114 @@ fn survey_takeout(source: &Source, limits: &Limits) -> Result<Survey> {
             .unwrap_or(&path)
             .to_string_lossy()
             .into_owned();
-        let mut acc = Acc::new(&name, None, limits.max_message_size);
+        let info = FolderInfo {
+            name: name.clone(),
+            read: true,
+            left_out: filters.verdict(&name, None),
+            ..FolderInfo::default()
+        };
+        let state = store.begin_folder(&info, 0, 0, false)?;
+        visited.push(state.id);
         let file = fs::File::open(&path)?;
+        let mut recs: Vec<Rec> = Vec::new();
+        let mut ordinal = 0u64;
         mbox::scan(std::io::BufReader::new(file), &mut |m| {
-            acc.add(
-                m.size,
-                !m.labels.iter().any(|l| l == "Unread"),
-                m.message_id.as_deref(),
-                m.message_id.as_deref(),
-            );
-            for l in &m.labels {
-                *labels.entry(l.clone()).or_default() += 1;
-            }
+            ordinal += 1;
+            let sent = written_by_owner(false, &m.labels);
+            recs.push(Rec {
+                uid: ordinal,
+                size: m.size,
+                seen: !m.labels.iter().any(|l| l == "Unread"),
+                thread: headers::values(&m.header, "x-gm-thrid").into_iter().next(),
+                sent,
+                labels: m.labels,
+                header: m.header,
+                ..Rec::default()
+            });
         })?;
-        let why_not = filters.verdict(&name, None);
-        acc.stat.imported = why_not.is_none();
-        acc.stat.left_out_because = why_not;
-        folders.push(acc.stat);
+        for chunk in recs.chunks(500) {
+            store.add_chunk(state.id, chunk)?;
+        }
+        store.finish_folder(state.id)?;
     }
     if other > 0 {
         notes.push(format!("{other} calendar or contact files are in the tree; this tool imports mail only and leaves them"));
     }
-    if folders.is_empty() {
+    if visited.is_empty() {
         notes.push("no .mbox file was found under the path".into());
     }
-    Ok(Survey {
-        source: "takeout".into(),
-        enumeration: "mbox files".into(),
-        folders,
-        labels,
-        totals: Totals::default(),
-        notes,
-    })
+    Ok((
+        Survey {
+            source: "takeout".into(),
+            enumeration: "mbox files".into(),
+            folders: Vec::new(),
+            labels: BTreeMap::new(),
+            totals: Totals::default(),
+            transfer: None,
+            inventory: None,
+            notes,
+        },
+        visited,
+    ))
 }
 
-fn survey_maildir(source: &Source, limits: &Limits) -> Result<Survey> {
+fn survey_maildir(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64>)> {
     let root = source.path.as_deref().unwrap_or(Path::new("."));
     let filters = Filters::new(source)?;
-    let mut folders = Vec::new();
+    let mut visited = Vec::new();
     for f in maildir::folders(root)? {
-        let role = (f.name == "INBOX").then_some(Role::Inbox);
-        let mut acc = Acc::new(&f.name, role, limits.max_message_size);
+        let role = if f.name == "INBOX" {
+            Some(Role::Inbox)
+        } else {
+            Role::from_name(&f.name)
+        };
+        let info = FolderInfo {
+            name: f.name.clone(),
+            role: role.map(|r| r.name().to_owned()),
+            read: true,
+            left_out: filters.verdict(&f.name, role),
+            sent: role == Some(Role::Sent),
+            ..FolderInfo::default()
+        };
+        let state = store.begin_folder(&info, 0, 0, false)?;
+        visited.push(state.id);
+        let mut recs: Vec<Rec> = Vec::new();
+        let mut ordinal = 0u64;
         maildir::messages(&f.path, &mut |m| {
-            acc.add(
-                m.size,
-                m.seen,
-                m.message_id.as_deref(),
-                m.message_id.as_deref(),
-            )
+            ordinal += 1;
+            recs.push(Rec {
+                uid: ordinal,
+                size: m.size,
+                seen: m.seen,
+                sent: info.sent,
+                header: m.header,
+                ..Rec::default()
+            });
         })?;
-        let why_not = filters.verdict(&f.name, role);
-        acc.stat.imported = why_not.is_none();
-        acc.stat.left_out_because = why_not;
-        folders.push(acc.stat);
+        for chunk in recs.chunks(500) {
+            store.add_chunk(state.id, chunk)?;
+        }
+        store.finish_folder(state.id)?;
     }
     let mut notes = Vec::new();
-    if folders.is_empty() {
+    if visited.is_empty() {
         notes.push(
             "no Maildir folder (a directory with cur or new) was found under the path".into(),
         );
     }
-    Ok(Survey {
-        source: "maildir".into(),
-        enumeration: "folders".into(),
-        folders,
-        labels: BTreeMap::new(),
-        totals: Totals::default(),
-        notes,
-    })
+    Ok((
+        Survey {
+            source: "maildir".into(),
+            enumeration: "folders".into(),
+            folders: Vec::new(),
+            labels: BTreeMap::new(),
+            totals: Totals::default(),
+            transfer: None,
+            inventory: None,
+            notes,
+        },
+        visited,
+    ))
 }
 
 /// A size for people: binary units, one decimal.
@@ -504,6 +716,20 @@ pub fn render(s: &Survey) -> String {
             f.left_out_because.as_deref().unwrap_or_default()
         ));
     }
+    if let Some(x) = &s.transfer {
+        out.push_str(&format!(
+            "\nthis run read {} from the source in {} commands over {} s (and sent {})\n",
+            human(x.received_bytes),
+            x.commands,
+            x.seconds,
+            human(x.sent_bytes)
+        ));
+    }
+    if let Some(path) = &s.inventory {
+        out.push_str(&format!(
+            "inventory kept in {path}; read it with `cmli report`\n"
+        ));
+    }
     for n in &s.notes {
         out.push_str(&format!("note: {n}\n"));
     }
@@ -556,26 +782,6 @@ mod tests {
         assert_eq!(human(1023), "1023 B");
         assert_eq!(human(1536), "1.5 KiB");
         assert_eq!(human(26_214_400), "25.0 MiB");
-    }
-
-    #[test]
-    fn the_accumulator_counts_unread_repeated_and_oversize_messages() {
-        let mut a = Acc::new("INBOX", Some(Role::Inbox), Some(100));
-        a.add(10, true, Some("a"), Some("a"));
-        a.add(200, false, Some("b"), Some("b"));
-        a.add(20, false, Some("a"), Some("a"));
-        a.add(5, true, None, None);
-        let s = a.stat;
-        assert_eq!((s.messages, s.bytes, s.unseen), (4, 235, 2));
-        assert_eq!(
-            (
-                s.repeated_message_id,
-                s.without_message_id,
-                s.over_size_limit,
-                s.largest
-            ),
-            (1, 1, 1, 200)
-        );
     }
 
     #[test]

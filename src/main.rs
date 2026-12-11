@@ -6,6 +6,7 @@ use cmli::empty;
 use cmli::engine;
 use cmli::error::{Result, exit};
 use cmli::job::Job;
+use cmli::report;
 use cmli::survey;
 use cmli::verify;
 use std::path::PathBuf;
@@ -38,6 +39,22 @@ enum Command {
         #[arg(long, short, env = "CMLI_JOB")]
         job: PathBuf,
         /// Print the survey as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what the inventory of a survey says about the old mailbox: who writes, to which addresses,
+    /// how much is mail from lists or machines, whom the owner wrote to. Reads the local file only.
+    Report {
+        /// The job file (its `[inventory]` path names the file).
+        #[arg(long, short, env = "CMLI_JOB", conflicts_with = "store")]
+        job: Option<PathBuf>,
+        /// The inventory file itself, when no job file is at hand.
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// How many rows each top table holds.
+        #[arg(long, default_value_t = report::DEFAULT_TOP)]
+        top: usize,
+        /// Print the report as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -99,6 +116,37 @@ fn dispatch(cli: Cli) -> Result<()> {
                 );
             } else {
                 print!("{}", survey::render(&s));
+            }
+            Ok(())
+        }
+        Command::Report {
+            job,
+            store,
+            top,
+            json,
+        } => {
+            let path = match (store, job) {
+                (Some(path), _) => path,
+                (None, Some(job)) => Job::load(&job)?.inventory.path.ok_or_else(|| {
+                    cmli::error::Error::Config(
+                        "the job file has no [inventory] path: name one, or pass --store".into(),
+                    )
+                })?,
+                (None, None) => {
+                    return Err(cmli::error::Error::Config(
+                        "give the job file (--job) or the inventory file (--store)".into(),
+                    ));
+                }
+            };
+            let r = report::from_file(&path, top)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&r)
+                        .map_err(|e| cmli::error::Error::Io(e.to_string()))?
+                );
+            } else {
+                print!("{}", report::render(&r));
             }
             Ok(())
         }

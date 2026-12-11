@@ -268,13 +268,9 @@ pub fn list_imap(job: &Job, opts: imap::Options) -> Result<Vec<SourceMsg>> {
 /// Asks the target for the content hash and mailboxes of every message that could be one of the
 /// archive's: a message of another size cannot be, so only the others are hashed.
 pub fn read_target(job: &Job, archive: &Archive) -> Result<Vec<TargetItem>> {
-    let password = job.target.password.resolve()?;
-    let client = Client::connect(
-        &job.target.url,
-        &job.target.user,
-        &password,
-        &job.target.account,
-    )?;
+    let target = job.target()?;
+    let password = target.password.resolve()?;
+    let client = Client::connect(&target.url, &target.user, &password, &target.account)?;
     let mailboxes = client.mailboxes()?;
     let by_id: HashMap<&str, &TargetMailbox> =
         mailboxes.iter().map(|m| (m.id.as_str(), m)).collect();
@@ -302,19 +298,20 @@ pub fn read_target(job: &Job, archive: &Archive) -> Result<Vec<TargetItem>> {
     Ok(items)
 }
 
-pub fn receipt_path(job: &Job) -> std::path::PathBuf {
+pub fn receipt_path(job: &Job) -> Result<std::path::PathBuf> {
     job.receipt_path()
 }
 
 /// Verifies the job. On success an IMAP source gets a receipt; on any problem a stale receipt is removed.
 pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
-    if job.target.tls_pin.is_some() {
+    let target = job.target()?;
+    if target.tls_pin.is_some() {
         return Err(Error::Config(
             "verify reaches the target with ordinary certificate checks; target.tls_pin is for the copy engine only".into(),
         ));
     }
-    let archive = Archive::open(&job.archive.path)?;
-    let path = receipt_path(job);
+    let archive = Archive::open(&job.archive()?.path)?;
+    let path = receipt_path(job)?;
     let mut report;
     let mut folders: Vec<receipt::Folder> = Vec::new();
     match job.source.kind {
@@ -350,8 +347,8 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
                 who: job.source.user.clone().unwrap_or_default(),
             },
             target: receipt::Place {
-                url: job.target.url.clone(),
-                who: job.target.account.clone(),
+                url: target.url.clone(),
+                who: target.account.clone(),
             },
             folders,
         };

@@ -12,7 +12,8 @@ around it that makes a mailbox move safe to run once and safe to repeat:
 
 | Piece | What it does | Status |
 |---|---|---|
-| `survey` | Reads the source without touching it and reports what an import would bring: messages, bytes, unread, folders or labels, messages without a `Message-ID`, repeated ids, messages over the target's size limit. Headers and sizes only, no bodies, no writes. | available |
+| `survey` | Reads the source without touching it and reports what an import would bring: messages, bytes, unread, folders or labels, messages without a `Message-ID`, repeated ids, messages over the target's size limit. Headers and sizes only, no bodies, no writes. What it learns about every message goes into a local inventory file. It continues where an interrupted run stopped. | available |
+| `report` | Reads the inventory file (no network) and prints tables: who writes, to which addresses (plus parts included), how much is mail from lists or machines, whom the owner ever wrote to, per year and per label. | available |
 | `run` | Drives the import (source into a local archive) and the export (archive into the target account) for one job. A rerun converges instead of duplicating; `--dry-run` plans without writing to the target. | available |
 | `verify` | Compares the source listing, the engine's archive and the target, message by message, and writes a receipt when everything is proven. | available |
 | `empty` | Removes from an IMAP source exactly the messages the receipt proves are in the target. Never part of any default flow; changes nothing unless given the confirmation phrase it prints. | available |
@@ -48,10 +49,38 @@ account = "person"
 [archive]
 path = "/var/tmp/cmli/person.sqlite"
 
+[inventory]                       # where the survey keeps what it learns about every message
+path = "/var/tmp/cmli/person.inventory.sqlite"
+
 [limits]                          # copied from the target server's declaration
 max_message_size = 26214400
 max_mailboxes = 250
 ```
+
+`[target]` and `[archive]` are needed by `run`, `verify` and `empty` only; a job that is used for the survey
+and the report needs `[source]` and `[inventory]`.
+
+## What `survey` keeps and `report` shows
+
+The survey reads, for every message, the size, the flags, the date the mail arrived and a fixed set of header
+lines: `Message-ID`, `In-Reply-To`, `Date`, `From`, `To`, `Cc`, `Bcc`, `Delivered-To`, `X-Original-To`,
+`Envelope-To`, `List-Id`, `List-Unsubscribe`, `Precedence` and `Auto-Submitted`. Gmail adds its conversation id
+and its labels. The body of a message is never asked for. Over IMAP the headers are fetched with `BODY.PEEK`,
+in chunks of 500 messages, one connection, and every chunk is stored before the next is asked for.
+
+What is stored is the sender, the recipients with their plus parts split off, the dates, the sizes, the
+labels, whether the message names a list, an unsubscribe link, bulk mailing or an automatic sender, and the
+conversation it belongs to. The file also records which messages the owner wrote (a sent folder, or Gmail's
+sent label) and from that, which addresses the owner wrote to and which conversations the owner took part in.
+The file holds the addresses of the owner's correspondents: it is private data and stays on the machine.
+
+* A survey that stops (the provider's bandwidth wall ends it with status 75) continues where it stopped on the
+  next run: a folder is resumed after the highest uid already stored, found by a short bisection, and a folder
+  whose UIDVALIDITY changed is read again from the start.
+* An inventory file belongs to one source. A job that names another account or tree is refused.
+* `report --job job.toml` (or `report --store file`) prints the tables from the file alone; `--top N` sets
+  the length of the top tables (200 by default) and `--json` prints the same as data.
+* The survey prints what the run cost the source: bytes read, commands sent, seconds.
 
 ## What `run` does and does not do
 

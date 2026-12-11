@@ -13,6 +13,8 @@ pub struct MaildirMsg {
     pub size: u64,
     pub seen: bool,
     pub message_id: Option<String>,
+    /// The first bytes of the file: the header lines, never the body's end.
+    pub header: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +79,7 @@ pub fn messages(folder: &Path, each: &mut dyn FnMut(MaildirMsg)) -> std::io::Res
                 size,
                 seen: flags(&name).contains('S'),
                 message_id: headers::message_id(&head),
+                header: head,
             });
         }
     }

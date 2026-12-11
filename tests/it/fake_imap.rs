@@ -16,6 +16,29 @@ pub struct FakeMsg {
     pub flags: Vec<String>,
     pub raw: Vec<u8>,
     pub gm_msgid: u64,
+    /// Gmail's labels as the server writes them (`\\Inbox`, `Receipts`).
+    pub labels: Vec<String>,
+    /// Gmail's conversation id.
+    pub thread: u64,
+    /// `18-Mar-2024 12:00:00 +0000` unless set.
+    pub internal_date: String,
+}
+
+impl FakeMsg {
+    pub fn labels(mut self, labels: &[&str]) -> FakeMsg {
+        self.labels = labels.iter().map(|l| (*l).into()).collect();
+        self
+    }
+
+    pub fn thread(mut self, thread: u64) -> FakeMsg {
+        self.thread = thread;
+        self
+    }
+
+    pub fn dated(mut self, internal_date: &str) -> FakeMsg {
+        self.internal_date = internal_date.into();
+        self
+    }
 }
 
 #[derive(Clone)]
@@ -37,6 +60,8 @@ pub struct State {
     /// Refuse the first n FETCH commands with a transient answer, then behave.
     pub transient_fetches: u32,
     pub fetches: u32,
+    /// The text of every FETCH command, to prove what a run asked for.
+    pub fetch_log: Vec<String>,
     /// Every command verb received, in order (`UID STORE` counts as `UID STORE`).
     pub verbs: Vec<String>,
     pub next_uid: u64,
@@ -78,6 +103,16 @@ impl Fake {
             .clone()
     }
 
+    /// The text of every FETCH the server received.
+    #[allow(dead_code)]
+    pub fn fetch_log(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fetch_log
+            .clone()
+    }
+
     #[allow(dead_code)]
     pub fn folder(&self, name: &str) -> FakeFolder {
         self.state
@@ -106,6 +141,9 @@ pub fn msg(uid: u64, flags: &[&str], raw: Vec<u8>) -> FakeMsg {
         flags: flags.iter().map(|f| (*f).into()).collect(),
         raw,
         gm_msgid: 9_000_000 + uid,
+        labels: Vec::new(),
+        thread: 7_000_000 + uid,
+        internal_date: "18-Mar-2024 12:00:00 +0000".into(),
     }
 }
 
@@ -118,11 +156,25 @@ fn header_block(raw: &[u8]) -> Vec<u8> {
     raw[..end].to_vec()
 }
 
-fn message_id_header(raw: &[u8]) -> Vec<u8> {
+/// The header lines named in `fields` (lowercase), folded lines kept whole, closed by the blank line.
+fn wanted_headers(raw: &[u8], fields: &[String]) -> Vec<u8> {
     let text = String::from_utf8_lossy(&header_block(raw)).into_owned();
     let mut out = String::new();
+    let mut keep = false;
     for line in text.split("\r\n") {
-        if line.to_ascii_lowercase().starts_with("message-id:") {
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if keep {
+                out.push_str(line);
+                out.push_str("\r\n");
+            }
+            continue;
+        }
+        let name = line.split(':').next().unwrap_or("").to_ascii_lowercase();
+        keep = fields.contains(&name);
+        if keep {
             out.push_str(line);
             out.push_str("\r\n");
         }
@@ -285,6 +337,17 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                     continue;
                 }
                 let gm = st.gmail;
+                st.fetch_log.push(rest.clone());
+                let fields: Vec<String> = rest
+                    .split_once("HEADER.FIELDS (")
+                    .and_then(|(_, tail)| tail.split_once(')'))
+                    .map(|(list, _)| list.split(' ').map(|f| f.to_ascii_lowercase()).collect())
+                    .unwrap_or_else(|| vec!["message-id".into()]);
+                let list_text = rest
+                    .split_once("HEADER.FIELDS (")
+                    .and_then(|(_, tail)| tail.split_once(')'))
+                    .map(|(list, _)| list.to_owned())
+                    .unwrap_or_else(|| "MESSAGE-ID".into());
                 let range = rest.split(' ').next().unwrap_or("1:1");
                 let (a, b) = range.split_once(':').unwrap_or((range, range));
                 let (a, b): (usize, usize) = (a.parse().unwrap_or(1), b.parse().unwrap_or(1));
@@ -296,17 +359,33 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                         if seq < a || seq > b {
                             continue;
                         }
-                        let hdr = message_id_header(&m.raw);
+                        let hdr = wanted_headers(&m.raw, &fields);
                         let gm_part = if gm {
-                            format!(" X-GM-MSGID {}", m.gm_msgid)
+                            let labels = m
+                                .labels
+                                .iter()
+                                .map(|l| {
+                                    if l.starts_with('\\') {
+                                        l.clone()
+                                    } else {
+                                        format!("\"{l}\"")
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            format!(
+                                " X-GM-MSGID {} X-GM-THRID {} X-GM-LABELS ({labels})",
+                                m.gm_msgid, m.thread
+                            )
                         } else {
                             String::new()
                         };
                         say!(
                             out,
-                            "* {seq} FETCH (UID {} FLAGS ({}) INTERNALDATE \"18-Mar-2024 12:00:00 +0000\" RFC822.SIZE {}{gm_part} BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\r\n",
+                            "* {seq} FETCH (UID {} FLAGS ({}) INTERNALDATE \"{}\" RFC822.SIZE {}{gm_part} BODY[HEADER.FIELDS ({list_text})] {{{}}}\r\n",
                             m.uid,
                             m.flags.join(" "),
+                            m.internal_date,
                             m.raw.len(),
                             hdr.len()
                         );

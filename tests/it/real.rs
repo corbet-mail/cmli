@@ -4,7 +4,7 @@
 //! The whole run with the real engine against a throwaway Stalwart server.
 
 use crate::stalwart::{Account, Server, Tools, tools};
-use crate::support::{TempDir, message};
+use crate::support::{TempDir, mail, message};
 use std::collections::BTreeMap;
 use std::process::Output;
 
@@ -439,4 +439,113 @@ fourth
     );
     assert!(report["receipt"].is_null());
     assert!(!dir.path().join("archive.sqlite.receipt.json").exists());
+}
+
+#[test]
+fn a_real_server_gives_an_inventory_that_knows_the_sent_folder_and_the_plus_addresses() {
+    let Some(tools) =
+        tools("a_real_server_gives_an_inventory_that_knows_the_sent_folder_and_the_plus_addresses")
+    else {
+        return;
+    };
+    let server = Server::start(&tools);
+    let old = server.old();
+    let dir = TempDir::new("real-inventory");
+    let received = |id: &str, from: &str, to: &str, extra: &[(&str, &str)]| {
+        let mut h = vec![("Message-ID", id), ("From", from), ("To", to)];
+        h.extend_from_slice(extra);
+        mail(&h, "body")
+    };
+    server.append(
+        &old,
+        "INBOX",
+        "\\Seen",
+        "15-Jan-2020 10:00:00 +0000",
+        &received(
+            "<r1@old.example>",
+            "Pal <pal@example.net>",
+            "me@example.org",
+            &[],
+        ),
+    );
+    for (i, date) in [
+        "01-May-2021 10:00:00 +0000",
+        "01-Jun-2021 10:00:00 +0000",
+        "01-Jul-2022 10:00:00 +0000",
+    ]
+    .iter()
+    .enumerate()
+    {
+        server.append(
+            &old,
+            "INBOX",
+            "",
+            date,
+            &received(
+                &format!("<n{i}@old.example>"),
+                "news@shop.example.com",
+                "me+shop@example.org",
+                &[
+                    ("List-Id", "<shop.example.com>"),
+                    ("List-Unsubscribe", "<mailto:u@shop.example.com>"),
+                    ("Precedence", "bulk"),
+                ],
+            ),
+        );
+    }
+    server.append(
+        &old,
+        "Sent Items",
+        "\\Seen",
+        "16-Jan-2020 10:00:00 +0000",
+        &received(
+            "<o1@old.example>",
+            "me@example.org",
+            "Pal <pal@example.net>",
+            &[("In-Reply-To", "<r1@old.example>")],
+        ),
+    );
+    let secret = dir.write("old.pw", &old.password);
+    let job = dir.write(
+        "job.toml",
+        format!(
+            "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\nallow_cleartext = true\n\n[inventory]\npath = \"{}\"\n",
+            server.imap_url(),
+            old.user,
+            secret.display(),
+            dir.path().join("inventory.sqlite").display()
+        ),
+    );
+    let out = cmli(&["survey"], &job);
+    assert!(out.status.success(), "{}", show(&out));
+    assert!(show(&out).contains("inventory kept in"), "{}", show(&out));
+
+    let out = cmli(&["report", "--json"], &job);
+    assert!(out.status.success(), "{}", show(&out));
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["totals"]["messages"], 5);
+    assert_eq!(
+        r["totals"]["sent"], 1,
+        "the folder named Sent Items is the sent folder"
+    );
+    let shop = &r["senders"][0];
+    assert_eq!(shop["name"], "news@shop.example.com");
+    assert_eq!(shop["messages"], 3);
+    assert_eq!(shop["with_unsubscribe"], 3);
+    assert_eq!(shop["first"], "2021-05-01");
+    assert_eq!(shop["last"], "2022-07-01");
+    let pal = r["senders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "pal@example.net")
+        .unwrap();
+    assert_eq!(pal["he_wrote"], true);
+    assert_eq!(
+        pal["in_his_conversations"], 0,
+        "no conversation ids on a plain server; the reply header links only sent mail"
+    );
+    assert_eq!(r["plus_addresses"][0]["address"], "me+shop@example.org");
+    assert_eq!(r["plus_addresses"][0]["tag"], "shop");
+    assert_eq!(r["plus_addresses"][0]["messages"], 3);
 }

@@ -109,15 +109,16 @@ fn load_receipt(job: &Job, now: u64) -> Result<Receipt> {
             "only an IMAP source is emptied; a Takeout or Maildir tree is never touched".into(),
         ));
     }
-    let r = Receipt::read(&job.receipt_path())?;
+    let target = job.target()?;
+    let r = Receipt::read(&job.receipt_path()?)?;
     let (url, user) = (
         job.source.url.clone().unwrap_or_default(),
         job.source.user.clone().unwrap_or_default(),
     );
     if r.source.url != url
         || r.source.who != user
-        || r.target.url != job.target.url
-        || r.target.who != job.target.account
+        || r.target.url != target.url
+        || r.target.who != target.account
     {
         return Err(Error::Refused(
             "the receipt belongs to another job: run verify again".into(),

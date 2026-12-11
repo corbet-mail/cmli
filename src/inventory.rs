@@ -1,0 +1,683 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! The inventory: one local SQLite file that holds, for every message of an old mailbox, the facts a sorter
+//! decides on and nothing of the message's body: who sent it, to which of our addresses (plus part included),
+//! when, how big, under which labels, in which conversation, whether it looks like a list or an automatic
+//! message, and whether the owner ever wrote to that sender.
+//!
+//! The survey fills it from the source (headers only, never the body), `report` reads it back, and a sorter's
+//! dry run can be replayed from it without the network. A run that was interrupted continues where it stopped.
+//! The file holds the addresses of the owner's correspondents: it is private data and stays on the machine.
+
+use crate::dates;
+use crate::error::{Error, Result};
+use crate::headers;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::Path;
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS meta(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS folders(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  role TEXT,
+  uidvalidity INTEGER NOT NULL DEFAULT 0,
+  last_uid INTEGER NOT NULL DEFAULT 0,
+  exists_count INTEGER NOT NULL DEFAULT 0,
+  done INTEGER NOT NULL DEFAULT 0,
+  read INTEGER NOT NULL DEFAULT 1,
+  left_out TEXT,
+  label TEXT,
+  sent INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY,
+  folder INTEGER NOT NULL REFERENCES folders(id),
+  uid INTEGER NOT NULL,
+  size INTEGER NOT NULL,
+  received INTEGER,
+  year INTEGER,
+  seen INTEGER NOT NULL,
+  flags TEXT NOT NULL DEFAULT '',
+  message_id TEXT,
+  in_reply_to TEXT,
+  gm_msgid TEXT,
+  thread TEXT,
+  from_addr TEXT,
+  from_domain TEXT,
+  from_group TEXT,
+  list_id TEXT,
+  list_unsub INTEGER NOT NULL DEFAULT 0,
+  precedence TEXT,
+  auto_submitted TEXT,
+  bulk INTEGER NOT NULL DEFAULT 0,
+  auto INTEGER NOT NULL DEFAULT 0,
+  sent INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(folder, uid)
+);
+CREATE INDEX IF NOT EXISTS messages_from ON messages(from_addr);
+CREATE INDEX IF NOT EXISTS messages_group ON messages(from_group);
+CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread);
+CREATE INDEX IF NOT EXISTS messages_reply ON messages(in_reply_to);
+
+CREATE TABLE IF NOT EXISTS recipients(
+  message INTEGER NOT NULL,
+  field TEXT NOT NULL,
+  address TEXT NOT NULL,
+  base TEXT NOT NULL,
+  tag TEXT,
+  grp TEXT NOT NULL,
+  PRIMARY KEY(message, field, address)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS recipients_address ON recipients(address);
+
+CREATE TABLE IF NOT EXISTS labels(
+  message INTEGER NOT NULL,
+  label TEXT NOT NULL,
+  PRIMARY KEY(message, label)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS labels_label ON labels(label);
+
+-- The addresses the owner sent from.
+CREATE VIEW IF NOT EXISTS own_addresses AS
+  SELECT DISTINCT from_addr AS address FROM messages WHERE sent = 1 AND from_addr IS NOT NULL;
+
+-- The addresses the owner wrote to (not counting the owner's own).
+CREATE VIEW IF NOT EXISTS written_to AS
+  SELECT DISTINCT r.address AS address
+  FROM recipients r JOIN messages m ON m.id = r.message
+  WHERE m.sent = 1 AND r.field IN ('to', 'cc', 'bcc')
+    AND r.address NOT IN (SELECT address FROM own_addresses);
+
+-- The registrable domains the owner wrote to.
+CREATE VIEW IF NOT EXISTS written_groups AS
+  SELECT DISTINCT r.grp AS grp
+  FROM recipients r JOIN messages m ON m.id = r.message
+  WHERE m.sent = 1 AND r.field IN ('to', 'cc', 'bcc')
+    AND r.address NOT IN (SELECT address FROM own_addresses);
+
+-- Conversations the owner took part in, and messages the owner answered or was answered in.
+CREATE VIEW IF NOT EXISTS his_threads AS
+  SELECT DISTINCT thread AS thread FROM messages WHERE sent = 1 AND thread IS NOT NULL;
+CREATE VIEW IF NOT EXISTS his_message_ids AS
+  SELECT DISTINCT message_id AS message_id FROM messages WHERE sent = 1 AND message_id IS NOT NULL;
+";
+
+/// The header lines the inventory reads, as one block, for sources that hold whole messages.
+pub const FIELDS: &[&str] = &[
+    "message-id",
+    "in-reply-to",
+    "date",
+    "from",
+    "to",
+    "cc",
+    "bcc",
+    "delivered-to",
+    "x-original-to",
+    "envelope-to",
+    "list-id",
+    "list-unsubscribe",
+    "precedence",
+    "auto-submitted",
+];
+
+/// The recipient fields that are kept, in the words the store uses.
+const RECIPIENT_FIELDS: &[&str] = &[
+    "to",
+    "cc",
+    "bcc",
+    "delivered-to",
+    "x-original-to",
+    "envelope-to",
+];
+
+/// One message as a source gives it to the inventory.
+#[derive(Debug, Clone, Default)]
+pub struct Rec {
+    /// The server's uid, or the position in the file or folder for a local source.
+    pub uid: u64,
+    pub size: u64,
+    /// The date the mail arrived (seconds since 1970), when the source knows it.
+    pub received: Option<i64>,
+    pub seen: bool,
+    pub flags: String,
+    pub gm_msgid: Option<String>,
+    pub thread: Option<String>,
+    /// Labels as text (already decoded).
+    pub labels: Vec<String>,
+    /// The raw header lines; only the fields in [`FIELDS`] are looked at.
+    pub header: Vec<u8>,
+    /// The owner wrote this message (it is in a sent folder or carries the sent label).
+    pub sent: bool,
+}
+
+/// What the header says, reduced to what the sorter decides on.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    pub message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub date: Option<i64>,
+    pub from: Vec<String>,
+    /// `(field, address)` for every recipient field kept.
+    pub recipients: Vec<(&'static str, String)>,
+    pub list_id: Option<String>,
+    pub list_unsub: bool,
+    pub precedence: Option<String>,
+    pub auto_submitted: Option<String>,
+}
+
+fn angle(value: &str) -> String {
+    match (value.find('<'), value.rfind('>')) {
+        (Some(a), Some(b)) if a < b => value[a + 1..b].trim().to_owned(),
+        _ => value.trim().to_owned(),
+    }
+}
+
+impl Facts {
+    pub fn from_header(block: &[u8]) -> Facts {
+        let first = |name: &str| headers::values(block, name).into_iter().next();
+        let mut facts = Facts {
+            message_id: headers::message_id(block),
+            in_reply_to: first("in-reply-to")
+                .map(|v| angle(&v))
+                .filter(|v| !v.is_empty()),
+            date: first("date").and_then(|d| dates::parse_rfc2822(&d)),
+            list_id: first("list-id")
+                .map(|v| angle(&v))
+                .filter(|v| !v.is_empty()),
+            list_unsub: !headers::values(block, "list-unsubscribe").is_empty(),
+            precedence: first("precedence").map(|v| v.to_ascii_lowercase()),
+            auto_submitted: first("auto-submitted").map(|v| v.to_ascii_lowercase()),
+            ..Facts::default()
+        };
+        facts.from = headers::values(block, "from")
+            .iter()
+            .flat_map(|v| headers::addresses(v))
+            .collect();
+        for field in RECIPIENT_FIELDS {
+            for value in headers::values(block, field) {
+                for address in headers::addresses(&value) {
+                    if !facts.recipients.contains(&(*field, address.clone())) {
+                        facts.recipients.push((field, address));
+                    }
+                }
+            }
+        }
+        facts
+    }
+
+    /// Mail that says it was sent in bulk (`Precedence: bulk|list|junk`).
+    pub fn bulk(&self) -> bool {
+        matches!(self.precedence.as_deref(), Some("bulk" | "list" | "junk"))
+    }
+
+    /// Mail that says a machine wrote it (`Auto-Submitted` other than `no`).
+    pub fn auto(&self) -> bool {
+        self.auto_submitted
+            .as_deref()
+            .is_some_and(|v| !v.starts_with("no"))
+    }
+}
+
+/// What the inventory needs to know about a folder before its messages arrive.
+#[derive(Debug, Clone, Default)]
+pub struct FolderInfo {
+    /// The name as the source gives it (an IMAP folder name stays exactly as the server wrote it).
+    pub name: String,
+    pub role: Option<String>,
+    /// Messages are read from this folder (false for a Gmail label, whose messages are read through All Mail).
+    pub read: bool,
+    /// Why the import leaves the folder out, when it does.
+    pub left_out: Option<String>,
+    /// The label a not-read folder stands for.
+    pub label: Option<String>,
+    /// Everything in the folder was written by the owner.
+    pub sent: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FolderState {
+    pub id: i64,
+    /// The highest uid already in the inventory (0 for a folder not seen before or one that was renumbered).
+    pub last_uid: u64,
+}
+
+pub struct Store {
+    db: Connection,
+    in_memory: bool,
+}
+
+fn sql(e: rusqlite::Error) -> Error {
+    Error::Io(format!("the inventory: {e}"))
+}
+
+impl Store {
+    /// Opens (or creates) the inventory at `path`, or a private in-memory one when there is no path.
+    /// An existing file must belong to the same source: `identity` names it (never a secret).
+    pub fn open(path: Option<&Path>, identity: &str) -> Result<Store> {
+        let db = match path {
+            Some(p) => Connection::open(p).map_err(sql)?,
+            None => Connection::open_in_memory().map_err(sql)?,
+        };
+        let in_memory = path.is_none();
+        if !in_memory {
+            // A reader (the report) may look while a survey is still writing.
+            let _: String = db
+                .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+                .map_err(sql)?;
+        }
+        db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF;")
+            .map_err(sql)?;
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(sql)?;
+        if version != 0 && version != SCHEMA_VERSION {
+            return Err(Error::Refused(format!(
+                "the inventory file has schema {version}; this tool writes schema {SCHEMA_VERSION}"
+            )));
+        }
+        db.execute_batch(SCHEMA).map_err(sql)?;
+        db.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+            .map_err(sql)?;
+        let store = Store { db, in_memory };
+        match store.meta("identity")? {
+            Some(have) if have != identity => {
+                return Err(Error::Refused(
+                    "the inventory file belongs to another source; use another file, or move this one away".into(),
+                ));
+            }
+            Some(_) => {}
+            None => store.set_meta("identity", identity)?,
+        }
+        if store.meta("created")?.is_none() {
+            store.set_meta("created", &now().to_string())?;
+        }
+        Ok(store)
+    }
+
+    /// Opens an existing inventory for reading only.
+    pub fn open_existing(path: &Path) -> Result<Store> {
+        if !path.is_file() {
+            return Err(Error::Config(format!(
+                "there is no inventory at {}; run the survey with an [inventory] path first",
+                path.display()
+            )));
+        }
+        let db = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(sql)?;
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(sql)?;
+        if version != SCHEMA_VERSION {
+            return Err(Error::Refused(format!(
+                "the file at {} is not an inventory this tool reads (schema {version})",
+                path.display()
+            )));
+        }
+        Ok(Store {
+            db,
+            in_memory: false,
+        })
+    }
+
+    pub fn is_in_memory(&self) -> bool {
+        self.in_memory
+    }
+
+    pub fn db(&self) -> &Connection {
+        &self.db
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        self.db
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+            .map_err(sql)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.db
+            .execute(
+                "INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(sql)?;
+        Ok(())
+    }
+
+    /// Registers a folder before its messages are read. With `resume` a folder that was read before with the
+    /// same `uidvalidity` keeps what it has and says where to go on; otherwise it starts empty.
+    pub fn begin_folder(
+        &mut self,
+        info: &FolderInfo,
+        uidvalidity: u64,
+        exists: u64,
+        resume: bool,
+    ) -> Result<FolderState> {
+        let tx = self.db.transaction().map_err(sql)?;
+        let known: Option<(i64, i64, i64)> = tx
+            .query_row(
+                "SELECT id, uidvalidity, last_uid FROM folders WHERE name = ?1",
+                [&info.name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(sql)?;
+        let (id, last_uid) = match known {
+            Some((id, validity, last)) if resume && validity as u64 == uidvalidity => (id, last),
+            Some((id, _, _)) => {
+                clear_folder(&tx, id)?;
+                (id, 0)
+            }
+            None => {
+                tx.execute("INSERT INTO folders(name) VALUES(?1)", [&info.name])
+                    .map_err(sql)?;
+                (tx.last_insert_rowid(), 0)
+            }
+        };
+        tx.execute(
+            "UPDATE folders SET role = ?2, uidvalidity = ?3, last_uid = ?4, exists_count = ?5, done = 0, read = ?6, left_out = ?7, label = ?8, sent = ?9 WHERE id = ?1",
+            params![
+                id,
+                info.role,
+                uidvalidity as i64,
+                last_uid,
+                exists as i64,
+                info.read,
+                info.left_out,
+                info.label,
+                info.sent
+            ],
+        )
+        .map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        Ok(FolderState {
+            id,
+            last_uid: last_uid as u64,
+        })
+    }
+
+    /// Stores a chunk of messages and moves the folder's resume point past them, in one transaction:
+    /// an interruption leaves either all of the chunk or none of it.
+    pub fn add_chunk(&mut self, folder: i64, recs: &[Rec]) -> Result<()> {
+        let tx = self.db.transaction().map_err(sql)?;
+        let mut highest = 0u64;
+        {
+            let mut message = tx
+                .prepare_cached(
+                    "INSERT INTO messages(folder, uid, size, received, year, seen, flags, message_id, in_reply_to, gm_msgid, thread, from_addr, from_domain, from_group, list_id, list_unsub, precedence, auto_submitted, bulk, auto, sent) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                )
+                .map_err(sql)?;
+            let mut recipient = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO recipients(message, field, address, base, tag, grp) VALUES(?1,?2,?3,?4,?5,?6)",
+                )
+                .map_err(sql)?;
+            let mut label = tx
+                .prepare_cached("INSERT OR IGNORE INTO labels(message, label) VALUES(?1,?2)")
+                .map_err(sql)?;
+            for rec in recs {
+                highest = highest.max(rec.uid);
+                // A message stored before (the same uid) is replaced with its detail rows.
+                let old: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM messages WHERE folder = ?1 AND uid = ?2",
+                        params![folder, rec.uid as i64],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sql)?;
+                if let Some(old) = old {
+                    for statement in [
+                        "DELETE FROM recipients WHERE message = ?1",
+                        "DELETE FROM labels WHERE message = ?1",
+                        "DELETE FROM messages WHERE id = ?1",
+                    ] {
+                        tx.execute(statement, [old]).map_err(sql)?;
+                    }
+                }
+                let facts = Facts::from_header(&rec.header);
+                let received = rec.received.or(facts.date);
+                let from = facts.from.first().cloned();
+                let from_domain = from.as_deref().map(|a| headers::domain(a).to_owned());
+                let from_group = from_domain.as_deref().map(headers::registrable);
+                message
+                    .execute(params![
+                        folder,
+                        rec.uid as i64,
+                        rec.size as i64,
+                        received,
+                        received.map(dates::year),
+                        rec.seen,
+                        rec.flags,
+                        facts.message_id,
+                        facts.in_reply_to,
+                        rec.gm_msgid,
+                        rec.thread,
+                        from,
+                        from_domain,
+                        from_group,
+                        facts.list_id,
+                        facts.list_unsub,
+                        facts.precedence,
+                        facts.auto_submitted,
+                        facts.bulk(),
+                        facts.auto(),
+                        rec.sent
+                    ])
+                    .map_err(sql)?;
+                let id = tx.last_insert_rowid();
+                for (field, address) in &facts.recipients {
+                    let (base, tag) = headers::split_plus(address);
+                    let grp = headers::registrable(headers::domain(address));
+                    recipient
+                        .execute(params![id, field, address, base, tag, grp])
+                        .map_err(sql)?;
+                }
+                for l in &rec.labels {
+                    label.execute(params![id, l]).map_err(sql)?;
+                }
+            }
+        }
+        tx.execute(
+            "UPDATE folders SET last_uid = MAX(last_uid, ?2) WHERE id = ?1",
+            params![folder, highest as i64],
+        )
+        .map_err(sql)?;
+        tx.commit().map_err(sql)
+    }
+
+    pub fn finish_folder(&self, folder: i64) -> Result<()> {
+        self.db
+            .execute("UPDATE folders SET done = 1 WHERE id = ?1", [folder])
+            .map_err(sql)?;
+        Ok(())
+    }
+
+    /// Notes that a pass over the source ended, and when.
+    pub fn finish_pass(&self) -> Result<()> {
+        self.set_meta("updated", &now().to_string())
+    }
+}
+
+fn clear_folder(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
+    for statement in [
+        "DELETE FROM recipients WHERE message IN (SELECT id FROM messages WHERE folder = ?1)",
+        "DELETE FROM labels WHERE message IN (SELECT id FROM messages WHERE folder = ?1)",
+        "DELETE FROM messages WHERE folder = ?1",
+    ] {
+        tx.execute(statement, [id]).map_err(sql)?;
+    }
+    Ok(())
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEADER: &[u8] = b"Message-ID: <m1@example.org>\r\nIn-Reply-To: <m0@example.org>\r\nDate: Mon, 18 Mar 2024 12:00:00 +0000\r\nFrom: \"Shop\" <News@Shop.Example.com>\r\nTo: me+shop@example.org, other@example.org\r\nCc: cc@example.net\r\nDelivered-To: me@example.org\r\nList-Id: <news.shop.example.com>\r\nList-Unsubscribe: <mailto:u@shop.example.com>\r\nPrecedence: Bulk\r\nAuto-Submitted: auto-generated\r\n\r\n";
+
+    #[test]
+    fn the_header_is_reduced_to_the_facts_a_sorter_decides_on() {
+        let f = Facts::from_header(HEADER);
+        assert_eq!(f.message_id.as_deref(), Some("m1@example.org"));
+        assert_eq!(f.in_reply_to.as_deref(), Some("m0@example.org"));
+        assert_eq!(f.from, ["news@shop.example.com"]);
+        assert!(f.recipients.contains(&("to", "me+shop@example.org".into())));
+        assert!(f.recipients.contains(&("cc", "cc@example.net".into())));
+        assert!(
+            f.recipients
+                .contains(&("delivered-to", "me@example.org".into()))
+        );
+        assert_eq!(f.list_id.as_deref(), Some("news.shop.example.com"));
+        assert!(f.list_unsub && f.bulk() && f.auto());
+        assert_eq!(dates::day(f.date.unwrap()), "2024-03-18");
+    }
+
+    #[test]
+    fn a_plain_message_is_neither_bulk_nor_automatic() {
+        let f = Facts::from_header(
+            b"From: a@example.org\r\nPrecedence: first-class\r\nAuto-Submitted: no\r\n\r\n",
+        );
+        assert!(!f.bulk() && !f.auto() && !f.list_unsub);
+        assert_eq!(f.list_id, None);
+    }
+
+    fn info(name: &str) -> FolderInfo {
+        FolderInfo {
+            name: name.into(),
+            read: true,
+            ..FolderInfo::default()
+        }
+    }
+
+    fn rec(uid: u64, sent: bool) -> Rec {
+        Rec {
+            uid,
+            size: 100,
+            received: Some(1_700_000_000),
+            header: HEADER.to_vec(),
+            sent,
+            labels: vec!["\\Inbox".into()],
+            ..Rec::default()
+        }
+    }
+
+    #[test]
+    fn a_folder_resumes_after_its_last_uid_and_starts_over_when_it_was_renumbered() {
+        let mut s = Store::open(None, "x").unwrap();
+        let st = s.begin_folder(&info("INBOX"), 7, 2, true).unwrap();
+        assert_eq!(st.last_uid, 0);
+        s.add_chunk(st.id, &[rec(1, false), rec(2, false)]).unwrap();
+        let again = s.begin_folder(&info("INBOX"), 7, 3, true).unwrap();
+        assert_eq!((again.id, again.last_uid), (st.id, 2));
+        let renumbered = s.begin_folder(&info("INBOX"), 8, 3, true).unwrap();
+        assert_eq!(renumbered.last_uid, 0);
+        let n: i64 = s
+            .db()
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "the old numbering means nothing under a new one");
+        let labels: i64 = s
+            .db()
+            .query_row("SELECT COUNT(*) FROM labels", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(labels, 0);
+    }
+
+    #[test]
+    fn a_folder_read_without_resume_is_rebuilt_and_a_stored_row_is_replaced_not_doubled() {
+        let mut s = Store::open(None, "x").unwrap();
+        let st = s.begin_folder(&info("F"), 0, 1, false).unwrap();
+        s.add_chunk(st.id, &[rec(1, false)]).unwrap();
+        s.add_chunk(st.id, &[rec(1, false)]).unwrap();
+        let (m, r): (i64, i64) = s
+            .db()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM messages), (SELECT COUNT(*) FROM recipients)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(m, 1);
+        assert_eq!(r, 4, "to x2, cc, delivered-to");
+        let st = s.begin_folder(&info("F"), 0, 1, false).unwrap();
+        assert_eq!(st.last_uid, 0);
+    }
+
+    #[test]
+    fn recipients_keep_the_plus_part_apart() {
+        let mut s = Store::open(None, "x").unwrap();
+        let st = s.begin_folder(&info("F"), 0, 1, false).unwrap();
+        s.add_chunk(st.id, &[rec(1, false)]).unwrap();
+        let (base, tag): (String, Option<String>) = s
+            .db()
+            .query_row(
+                "SELECT base, tag FROM recipients WHERE address = 'me+shop@example.org'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (base.as_str(), tag.as_deref()),
+            ("me@example.org", Some("shop"))
+        );
+    }
+
+    #[test]
+    fn the_owners_sent_mail_tells_whom_he_wrote_to_but_not_himself() {
+        let mut s = Store::open(None, "x").unwrap();
+        let st = s.begin_folder(&info("Sent"), 0, 1, false).unwrap();
+        let mut mine = rec(1, true);
+        mine.header = b"From: me@example.org\r\nTo: friend@example.net, me@example.org\r\nMessage-ID: <s1@example.org>\r\n\r\n".to_vec();
+        s.add_chunk(st.id, &[mine]).unwrap();
+        let wrote: Vec<String> = s
+            .db()
+            .prepare("SELECT address FROM written_to ORDER BY address")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(wrote, ["friend@example.net"]);
+        let own: Vec<String> = s
+            .db()
+            .prepare("SELECT address FROM own_addresses")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(own, ["me@example.org"]);
+    }
+
+    #[test]
+    fn a_file_belongs_to_one_source() {
+        let dir = std::env::temp_dir().join(format!("cmli-inv-{}-id", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("inventory.sqlite");
+        drop(Store::open(Some(&path), "imap:one").unwrap());
+        assert!(Store::open(Some(&path), "imap:one").is_ok());
+        let err = Store::open(Some(&path), "imap:two").err().unwrap();
+        assert!(matches!(err, Error::Refused(_)), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

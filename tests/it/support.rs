@@ -54,3 +54,13 @@ impl Drop for TempDir {
 pub fn message(id: &str, subject: &str, body: &str) -> Vec<u8> {
     format!("Message-ID: <{id}>\r\nFrom: a@example.org\r\nTo: b@example.org\r\nSubject: {subject}\r\nDate: Mon, 18 Mar 2024 12:00:00 +0000\r\n\r\n{body}\r\n").into_bytes()
 }
+
+/// A raw message with exactly the headers given, in order, and a short body.
+pub fn mail(headers: &[(&str, &str)], body: &str) -> Vec<u8> {
+    let mut out = String::new();
+    for (name, value) in headers {
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str(&format!("\r\n{body}\r\n"));
+    out.into_bytes()
+}

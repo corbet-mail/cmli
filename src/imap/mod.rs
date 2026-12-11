@@ -6,4 +6,4 @@
 pub mod client;
 pub mod wire;
 
-pub use client::{Connection, Folder, Msg, Options, Role, Selected};
+pub use client::{Connection, Folder, Msg, Options, Role, Selected, Traffic};

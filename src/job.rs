@@ -13,8 +13,12 @@ use std::path::{Path, PathBuf};
 #[serde(deny_unknown_fields)]
 pub struct Job {
     pub source: Source,
-    pub target: Target,
-    pub archive: Archive,
+    /// Needed by `run`, `verify` and `empty`; the survey and the report do without it.
+    pub target: Option<Target>,
+    /// Needed by `run`, `verify` and `empty`.
+    pub archive: Option<Archive>,
+    #[serde(default)]
+    pub inventory: Inventory,
     #[serde(default)]
     pub engine: Engine,
     #[serde(default)]
@@ -71,6 +75,15 @@ pub struct Target {
     pub account: String,
     /// Accept this SHA-256 fingerprint for a self-signed certificate (a throwaway server).
     pub tls_pin: Option<String>,
+}
+
+/// Where the survey keeps what it learns about every message, so that a report or a sorter's dry run can be
+/// replayed without the network and an interrupted survey can go on. Without a path the survey keeps it in
+/// memory only and says so.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inventory {
+    pub path: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,7 +213,10 @@ impl Job {
                 ))
             })?;
         }
-        if !self.target.url.starts_with("https://") && !self.target.url.starts_with("http://") {
+        if let Some(t) = &self.target
+            && !t.url.starts_with("https://")
+            && !t.url.starts_with("http://")
+        {
             return Err(Error::Config(
                 "target.url must start with https:// or http://".into(),
             ));
@@ -208,13 +224,27 @@ impl Job {
         Ok(())
     }
 
-    pub fn receipt_path(&self) -> PathBuf {
+    /// The `[target]` table, for the commands that write to or read from the target.
+    pub fn target(&self) -> Result<&Target> {
+        self.target.as_ref().ok_or_else(|| {
+            Error::Config("this command needs a [target] table in the job file".into())
+        })
+    }
+
+    /// The `[archive]` table, for the commands that work with the engine's file.
+    pub fn archive(&self) -> Result<&Archive> {
+        self.archive.as_ref().ok_or_else(|| {
+            Error::Config("this command needs an [archive] table in the job file".into())
+        })
+    }
+
+    pub fn receipt_path(&self) -> Result<PathBuf> {
         match &self.receipt.path {
-            Some(path) => path.clone(),
+            Some(path) => Ok(path.clone()),
             None => {
-                let mut name = self.archive.path.as_os_str().to_owned();
+                let mut name = self.archive()?.path.as_os_str().to_owned();
                 name.push(".receipt.json");
-                PathBuf::from(name)
+                Ok(PathBuf::from(name))
             }
         }
     }
@@ -248,7 +278,7 @@ path = "/var/tmp/old.sqlite"
         assert_eq!(job.source.kind, SourceKind::Imap);
         assert_eq!(job.engine.program, "vandelay");
         assert_eq!(
-            job.receipt_path(),
+            job.receipt_path().unwrap(),
             PathBuf::from("/var/tmp/old.sqlite.receipt.json")
         );
     }
@@ -259,6 +289,18 @@ path = "/var/tmp/old.sqlite"
         let err = Job::parse(&text, "test").unwrap_err().to_string();
         assert!(!err.contains("hunter2"), "{err}");
         assert!(err.contains("line 6"), "{err}");
+    }
+
+    #[test]
+    fn a_survey_job_needs_neither_target_nor_archive() {
+        let text = "[source]\nkind = \"imap\"\nurl = \"imaps://imap.example.org\"\nuser = \"a\"\npassword = \"file:/dev/shm/x\"\n\n[inventory]\npath = \"/var/tmp/inv.sqlite\"\n";
+        let job = Job::parse(text, "test").unwrap();
+        assert_eq!(
+            job.inventory.path,
+            Some(PathBuf::from("/var/tmp/inv.sqlite"))
+        );
+        assert!(job.target().is_err() && job.archive().is_err());
+        assert!(job.receipt_path().is_err());
     }
 
     #[test]

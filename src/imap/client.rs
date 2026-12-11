@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 enum Stream {
@@ -42,6 +43,49 @@ impl Write for Stream {
             Stream::Plain(s) => s.flush(),
             Stream::Tls(s) => s.flush(),
         }
+    }
+}
+
+/// Bytes and commands that passed over one connection, counted where the protocol is spoken (inside TLS).
+#[derive(Default)]
+struct Counters {
+    received: AtomicU64,
+    sent: AtomicU64,
+    commands: AtomicU64,
+}
+
+/// What a connection has cost so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Traffic {
+    pub received: u64,
+    pub sent: u64,
+    pub commands: u64,
+}
+
+struct Counted {
+    inner: Stream,
+    counters: Arc<Counters>,
+}
+
+impl Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.counters
+            .received
+            .fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+impl Write for Counted {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.counters.sent.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -235,7 +279,8 @@ impl Role {
         }
     }
 
-    fn from_name(name: &str) -> Option<Role> {
+    /// The role a folder name suggests (`Sent Items`, `Deleted Messages`), for sources that do not declare roles.
+    pub fn from_name(name: &str) -> Option<Role> {
         let leaf = name
             .rsplit(['/', '.'])
             .next()
@@ -313,6 +358,12 @@ pub struct Msg {
     pub message_id: Option<String>,
     /// Gmail's stable message id (`X-GM-MSGID`), when the server has the extension.
     pub gm_msgid: Option<String>,
+    /// Gmail's conversation id (`X-GM-THRID`).
+    pub thread: Option<String>,
+    /// Gmail's labels (`X-GM-LABELS`) as the server writes them (modified UTF-7).
+    pub labels: Vec<String>,
+    /// The header lines that were asked for, raw.
+    pub header: Vec<u8>,
 }
 
 impl Msg {
@@ -322,7 +373,8 @@ impl Msg {
 }
 
 pub struct Connection {
-    r: BufReader<Stream>,
+    r: BufReader<Counted>,
+    counters: Arc<Counters>,
     next_tag: u32,
     pub caps: BTreeSet<String>,
     opts: Options,
@@ -341,8 +393,13 @@ impl Connection {
         } else {
             Stream::Plain(tcp)
         };
+        let counters = Arc::new(Counters::default());
         let mut conn = Connection {
-            r: BufReader::new(stream),
+            r: BufReader::new(Counted {
+                inner: stream,
+                counters: Arc::clone(&counters),
+            }),
+            counters,
             next_tag: 1,
             caps: BTreeSet::new(),
             opts,
@@ -365,10 +422,13 @@ impl Connection {
                 // As the copy engine does with `imap://` and its own permission for the clear: no upgrade is attempted.
             } else if conn.caps.contains("STARTTLS") {
                 conn.run_ok("STARTTLS")?;
-                let Stream::Plain(tcp) = conn.r.into_inner() else {
+                let Stream::Plain(tcp) = conn.r.into_inner().inner else {
                     unreachable!("STARTTLS starts from a plain stream")
                 };
-                conn.r = BufReader::new(start_tls(&ep.host, tcp)?);
+                conn.r = BufReader::new(Counted {
+                    inner: start_tls(&ep.host, tcp)?,
+                    counters: Arc::clone(&conn.counters),
+                });
                 conn.refresh_capabilities()?;
             } else {
                 return Err(Error::Refused(format!(
@@ -393,6 +453,15 @@ impl Connection {
             })
             .collect();
         Ok(())
+    }
+
+    /// What this connection has transferred so far.
+    pub fn traffic(&self) -> Traffic {
+        Traffic {
+            received: self.counters.received.load(Ordering::Relaxed),
+            sent: self.counters.sent.load(Ordering::Relaxed),
+            commands: self.counters.commands.load(Ordering::Relaxed),
+        }
     }
 
     pub fn is_gmail(&self) -> bool {
@@ -450,6 +519,7 @@ impl Connection {
     pub fn run(&mut self, command: &str, continuation: Option<&str>) -> Result<Reply> {
         let tag = format!("c{}", self.next_tag);
         self.next_tag += 1;
+        self.counters.commands.fetch_add(1, Ordering::Relaxed);
         let line = format!("{tag} {command}\r\n");
         self.r
             .get_mut()
@@ -632,6 +702,76 @@ impl Connection {
         Ok(())
     }
 
+    /// The uid of the message at a sequence number, one tiny command.
+    fn uid_at(&mut self, seq: u64) -> Result<u64> {
+        let reply = self.run_ok(&format!("FETCH {seq} (UID)"))?;
+        reply
+            .data
+            .iter()
+            .filter(|d| d.len() == 3 && d[1].is_atom("FETCH"))
+            .filter_map(|d| d[2].list())
+            .map(parse_fetch)
+            .map(|m| m.uid)
+            .find(|u| *u > 0)
+            .ok_or_else(|| Error::Source(format!("the server gave no uid for message {seq}")))
+    }
+
+    /// The sequence number of the first message whose uid is above `uid`, or `exists + 1` when there is none.
+    /// Uids rise with sequence numbers, so a bisection finds it in a few small commands wherever mail has
+    /// been removed since the last visit.
+    pub fn first_seq_after(&mut self, exists: u64, uid: u64) -> Result<u64> {
+        if uid == 0 {
+            return Ok(1);
+        }
+        let (mut lo, mut hi) = (1, exists + 1);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.uid_at(mid)? > uid {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Ok(lo)
+    }
+
+    /// Reads, without opening any body, what an inventory needs of every message above `after_uid`: uid, size,
+    /// flags, date, and the address and list headers, plus Gmail's ids and labels where the server has them.
+    /// `each` gets the messages a command at a time and may refuse to go on.
+    pub fn inventory(
+        &mut self,
+        exists: u64,
+        after_uid: u64,
+        each: &mut dyn FnMut(Vec<Msg>) -> Result<()>,
+    ) -> Result<()> {
+        const CHUNK: u64 = 500;
+        const FIELDS: &str = "MESSAGE-ID IN-REPLY-TO DATE FROM TO CC BCC DELIVERED-TO X-ORIGINAL-TO ENVELOPE-TO LIST-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED";
+        let gm = if self.is_gmail() {
+            " X-GM-MSGID X-GM-THRID X-GM-LABELS"
+        } else {
+            ""
+        };
+        let mut from = self.first_seq_after(exists, after_uid)?;
+        while from <= exists {
+            let to = (from + CHUNK - 1).min(exists);
+            let reply = self.run_ok(&format!(
+                "FETCH {from}:{to} (UID FLAGS INTERNALDATE RFC822.SIZE{gm} BODY.PEEK[HEADER.FIELDS ({FIELDS})])"
+            ))?;
+            let mut chunk: Vec<Msg> = reply
+                .data
+                .iter()
+                .filter(|d| d.len() == 3 && d[1].is_atom("FETCH"))
+                .filter_map(|d| d[2].list())
+                .map(parse_fetch)
+                .filter(|m| m.uid > after_uid)
+                .collect();
+            chunk.sort_by_key(|m| m.uid);
+            each(chunk)?;
+            from = to + 1;
+        }
+        Ok(())
+    }
+
     /// Marks messages `\Deleted` by uid. Only the uids given are touched.
     pub fn uid_store_deleted(&mut self, uids: &str) -> Result<()> {
         self.run_ok(&format!("UID STORE {uids} +FLAGS.SILENT (\\Deleted)"))
@@ -674,9 +814,17 @@ fn parse_fetch(items: &[Value]) -> Msg {
             }
             "INTERNALDATE" => msg.internal_date = value.string(),
             "X-GM-MSGID" => msg.gm_msgid = value.string(),
+            "X-GM-THRID" => msg.thread = value.string(),
+            "X-GM-LABELS" => {
+                msg.labels = value
+                    .list()
+                    .map(|l| l.iter().filter_map(|v| v.string()).collect())
+                    .unwrap_or_default()
+            }
             k if k.starts_with("BODY[HEADER.FIELDS") => {
                 if let Some(bytes) = value.bytes() {
                     msg.message_id = headers::message_id(bytes);
+                    msg.header = bytes.to_vec();
                 }
             }
             _ => {}

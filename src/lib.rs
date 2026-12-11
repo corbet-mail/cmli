@@ -12,16 +12,20 @@
 #![forbid(unsafe_code)]
 
 pub mod archive;
+pub mod dates;
 pub mod empty;
 pub mod engine;
 pub mod error;
 pub mod headers;
 pub mod imap;
+pub mod inventory;
 pub mod jmap;
 pub mod job;
 pub mod maildir;
 pub mod mbox;
 pub mod receipt;
+pub mod report;
 pub mod secret;
 pub mod survey;
+pub mod utf7;
 pub mod verify;

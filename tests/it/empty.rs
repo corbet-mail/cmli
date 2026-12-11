@@ -111,7 +111,7 @@ fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut 
         ],
     };
     mutate_receipt(&mut r);
-    r.write(&job.receipt_path()).unwrap();
+    r.write(&job.receipt_path().unwrap()).unwrap();
     Case { dir, fake, job }
 }
 
@@ -338,7 +338,7 @@ fn a_stale_foreign_or_missing_receipt_is_refused() {
     assert!(err.to_string().contains("another job"), "{err}");
 
     let none = case(|_| {}, |_| {});
-    std::fs::remove_file(none.job.receipt_path()).unwrap();
+    std::fs::remove_file(none.job.receipt_path().unwrap()).unwrap();
     let err = empty::plan(&none.job, Mode::Delete, quick(), receipt::now()).unwrap_err();
     assert!(err.to_string().contains("verify"), "{err}");
 }

@@ -164,7 +164,7 @@ fn a_problem_the_run_can_see_in_advance_fails_before_anything_starts() {
     let program = stand_in(&dir, "exit 0");
 
     let mut no_folder = job(&dir, &program);
-    no_folder.archive.path = dir.path().join("missing").join("archive.sqlite");
+    no_folder.archive.as_mut().unwrap().path = dir.path().join("missing").join("archive.sqlite");
     let err = engine::run(&no_folder, &RunOptions::default(), &mut Vec::new()).unwrap_err();
     assert!(
         matches!(err, Error::Config(_)) && err.to_string().contains("folder for the archive"),
@@ -172,7 +172,8 @@ fn a_problem_the_run_can_see_in_advance_fails_before_anything_starts() {
     );
 
     let mut no_secret = job(&dir, &program);
-    no_secret.target.password = cmli::secret::SecretRef::File(dir.path().join("absent.pw"));
+    no_secret.target.as_mut().unwrap().password =
+        cmli::secret::SecretRef::File(dir.path().join("absent.pw"));
     let err = engine::run(&no_secret, &RunOptions::default(), &mut Vec::new()).unwrap_err();
     assert!(matches!(err, Error::Config(_)), "{err}");
 
@@ -190,7 +191,7 @@ fn the_command_runs_the_job_and_does_not_pass_on_its_own_credentials() {
             "[source]\nkind = \"takeout\"\npath = \"{}\"\n\n[target]\nurl = \"https://mail.example.net\"\nuser = \"admin%person\"\npassword = \"{}\"\naccount = \"person\"\n\n[archive]\npath = \"{}\"\n\n[engine]\nprogram = \"{}\"\n",
             dir.path().join("takeout").display(),
             format_args!("file:{}", dir.path().join("target.pw").display()),
-            j.archive.path.display(),
+            j.archive.as_ref().unwrap().path.display(),
             program.display()
         ),
     );

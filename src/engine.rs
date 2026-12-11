@@ -138,7 +138,7 @@ pub fn import_invocation(job: &Job, dry_run: bool) -> Result<Invocation> {
     if s.kind != SourceKind::Imap {
         args.push(required(&s.path, "source.path")?);
     }
-    args.push(job.archive.path.clone().into());
+    args.push(job.archive()?.path.clone().into());
     Ok(Invocation {
         step: Step::Import,
         program: job.engine.program.clone(),
@@ -149,7 +149,7 @@ pub fn import_invocation(job: &Job, dry_run: bool) -> Result<Invocation> {
 
 /// The export step: mail only, nothing pruned, no flag rewriting on mail the target already has.
 pub fn export_invocation(job: &Job, dry_run: bool) -> Result<Invocation> {
-    let t = &job.target;
+    let t = job.target()?;
     let mut args: Vec<OsString> = Vec::new();
     push(&mut args, &["export", "--url"]);
     args.push((&t.url).into());
@@ -165,7 +165,7 @@ pub fn export_invocation(job: &Job, dry_run: bool) -> Result<Invocation> {
     if dry_run {
         push(&mut args, &["--dry-run"]);
     }
-    args.push(job.archive.path.clone().into());
+    args.push(job.archive()?.path.clone().into());
     Ok(Invocation {
         step: Step::Export,
         program: job.engine.program.clone(),
@@ -359,7 +359,7 @@ pub fn run(job: &Job, opts: &RunOptions, out: &mut dyn Write) -> Result<RunRepor
         .collect();
     let mut report = RunReport::default();
     // The engine creates an empty archive file even for a dry run, so what counts is whether one was there before.
-    let archive_existed = job.archive.path.exists();
+    let archive_existed = job.archive()?.path.exists();
 
     let _ = writeln!(out, "import: {}", import.display());
     judge(&import, &execute(&import, &secrets, out)?)?;
@@ -380,7 +380,7 @@ pub fn run(job: &Job, opts: &RunOptions, out: &mut dyn Write) -> Result<RunRepor
 }
 
 fn preflight(job: &Job) -> Result<()> {
-    let archive = &job.archive.path;
+    let archive = &job.archive()?.path;
     let parent = archive
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -436,7 +436,7 @@ mod tests {
             "kind = \"imap\"\nurl = \"imaps://imap.example.org\"\nuser = \"person@example.org\"\npassword = \"file:{}\"\nskip_roles = [\"junk\", \"trash\"]\nexclude = [\"^Old\"]",
             source_pw.display()
         ));
-        j.target.password = crate::secret::SecretRef::File(target_pw);
+        j.target.as_mut().unwrap().password = crate::secret::SecretRef::File(target_pw);
         (j, Scratch(dir))
     }
 
@@ -496,7 +496,7 @@ mod tests {
     #[test]
     fn a_dry_run_and_a_pinned_certificate_reach_the_engine() {
         let (mut j, _scratch) = imap_job();
-        j.target.tls_pin = Some("ab:cd".into());
+        j.target.as_mut().unwrap().tls_pin = Some("ab:cd".into());
         let args = export_invocation(&j, true).unwrap().args_lossy();
         assert!(args.iter().any(|a| a == "--dry-run"));
         assert!(args.windows(2).any(|w| w == ["--tls-pin", "ab:cd"]));

@@ -17,6 +17,8 @@ pub struct MboxMsg {
     pub message_id: Option<String>,
     /// Takeout's `X-Gmail-Labels`, split.
     pub labels: Vec<String>,
+    /// The raw header lines (up to a generous bound); the body is never kept.
+    pub header: Vec<u8>,
 }
 
 /// A `From ` separator line: `From <sender> <weekday> <month> <day> <hh:mm:ss> ...`.
@@ -86,6 +88,7 @@ fn finish(current: Option<(MboxMsg, Vec<u8>, bool)>) -> Option<MboxMsg> {
         .first()
         .map(|v| headers::gmail_labels(v))
         .unwrap_or_default();
+    msg.header = header;
     Some(msg)
 }
 
