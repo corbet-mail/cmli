@@ -244,6 +244,44 @@ impl Server {
         command("a4", b"LOGOUT\r\n", false);
     }
 
+    /// Deletes the first message of a folder, to make the target lack something the source has.
+    pub fn delete_first(&self, who: &Account, folder: &str) {
+        self.imap_session(
+            who,
+            &[
+                format!("SELECT \"{folder}\"\r\n"),
+                "STORE 1 +FLAGS (\\Deleted)\r\n".to_owned(),
+                "EXPUNGE\r\n".to_owned(),
+            ],
+        );
+    }
+
+    /// Sends commands on one session and checks that each is answered `OK`.
+    fn imap_session(&self, who: &Account, commands: &[String]) {
+        let stream = TcpStream::connect(("127.0.0.1", self.imap)).expect("connect to IMAP");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut w = stream.try_clone().unwrap();
+        let mut r = BufReader::new(stream);
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        let login = format!("LOGIN \"{}\" \"{}\"\r\n", who.user, who.password);
+        for (i, command) in std::iter::once(&login).chain(commands).enumerate() {
+            let tag = format!("s{i}");
+            w.write_all(format!("{tag} {command}").as_bytes()).unwrap();
+            loop {
+                line.clear();
+                r.read_line(&mut line).unwrap();
+                if let Some(rest) = line.strip_prefix(&format!("{tag} ")) {
+                    assert!(rest.starts_with("OK"), "IMAP {command:?} refused: {line}");
+                    break;
+                }
+            }
+        }
+        w.write_all(b"z LOGOUT\r\n").unwrap();
+    }
+
     /// Delivers a message by SMTP, as mail from outside arrives (delivery runs the account's filing rules).
     pub fn deliver(&self, from: &str, to: &str, raw: &[u8]) {
         let stream = TcpStream::connect(("127.0.0.1", self.smtp)).expect("connect to SMTP");

@@ -242,6 +242,45 @@ fn an_imap_source_arrives_whole_unfiltered_and_a_rerun_adds_nothing() {
     assert_eq!(count_of(&target, "INBOX"), 4, "{target:?}");
     assert_eq!(count_of(&target, "Receipts"), 2);
     assert_eq!(count_of(&target, "Filed"), 1);
+
+    // Verification: three readings agree, and a receipt names exactly what was proven.
+    let receipt_path = dir.path().join("archive.sqlite.receipt.json");
+    let verified = cmli(&["verify", "--json"], &job);
+    assert!(
+        verified.status.success(),
+        "{}\n{}",
+        show(&verified),
+        server.log_tail()
+    );
+    let report: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(
+        (report["expected"].as_u64(), report["verified"].as_u64()),
+        (Some(6), Some(6)),
+        "{report}"
+    );
+    let receipt = cmli::receipt::Receipt::read(&receipt_path).unwrap();
+    assert_eq!(receipt.total(), 6);
+    let names: Vec<&str> = receipt.folders.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["INBOX", "Receipts"],
+        "the skipped folder is not in the receipt"
+    );
+
+    // The target loses a message: verification must say so, exit with the mismatch status, and
+    // remove the receipt so that nothing can be emptied on the strength of an old proof.
+    server.delete_first(&new, "Receipts");
+    let failed = cmli(&["verify"], &job);
+    assert_eq!(failed.status.code(), Some(3), "{}", show(&failed));
+    assert!(
+        show(&failed).contains("not at the target"),
+        "{}",
+        show(&failed)
+    );
+    assert!(
+        !receipt_path.exists(),
+        "a failed verification must leave no receipt"
+    );
 }
 
 #[test]
@@ -331,4 +370,19 @@ fourth
             .as_deref()
             .is_some_and(|d| d.contains("2020"))
     }));
+
+    // A tree can be verified too (every message arrived), but it is never emptied, so it leaves no receipt.
+    let verified = cmli(&["verify", "--json"], &job);
+    assert!(verified.status.success(), "{}", show(&verified));
+    let report: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(
+        (
+            report["expected"].as_u64(),
+            report["not_at_target"].as_u64()
+        ),
+        (Some(4), Some(0)),
+        "{report}"
+    );
+    assert!(report["receipt"].is_null());
+    assert!(!dir.path().join("archive.sqlite.receipt.json").exists());
 }

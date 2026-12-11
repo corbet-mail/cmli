@@ -6,6 +6,7 @@ use cmli::engine;
 use cmli::error::{Result, exit};
 use cmli::job::Job;
 use cmli::survey;
+use cmli::verify;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -28,6 +29,16 @@ enum Command {
         #[arg(long, short, env = "CMLI_JOB")]
         job: PathBuf,
         /// Print the survey as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check that every message the import should have brought is at the target, byte for byte,
+    /// and write the receipt that `empty` needs. Reads the source and the target; writes only the receipt.
+    Verify {
+        /// The job file.
+        #[arg(long, short, env = "CMLI_JOB")]
+        job: PathBuf,
+        /// Print the report as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -68,6 +79,30 @@ fn dispatch(cli: Cli) -> Result<()> {
                 print!("{}", survey::render(&s));
             }
             Ok(())
+        }
+        Command::Verify { job, json } => {
+            let job = Job::load(&job)?;
+            let opts = cmli::imap::Options {
+                allow_cleartext: job.source.allow_cleartext,
+                ..cmli::imap::Options::default()
+            };
+            let report = verify::run(&job, opts)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| cmli::error::Error::Io(e.to_string()))?
+                );
+            } else {
+                print!("{}", verify::render(&report));
+            }
+            if report.ok() {
+                Ok(())
+            } else {
+                Err(cmli::error::Error::Mismatch(
+                    "the target does not hold everything the source does".into(),
+                ))
+            }
         }
         Command::Run { job, dry_run } => {
             let job = Job::load(&job)?;

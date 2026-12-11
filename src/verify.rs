@@ -1,0 +1,683 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! Verification: is every message the import should have brought at the target, byte for byte?
+//!
+//! Three independent readings are compared. The source is listed again (headers and sizes, no
+//! bodies). The archive is read and every stored message hashed here, not trusted from the engine's
+//! bookkeeping. The target is asked for the SHA-256 of every candidate message. A source message is
+//! proven only when its archived copy has the source's size and Message-ID and the target holds a
+//! message with the archived copy's hash.
+
+use crate::archive::{Archive, ImapKey};
+use crate::error::{Error, Result};
+use crate::imap::{self, Connection};
+use crate::jmap::{Client, TargetMailbox};
+use crate::job::{Job, SourceKind};
+use crate::receipt::{self, Receipt};
+use crate::survey;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// One message of the source, as listed.
+#[derive(Debug, Clone)]
+pub struct SourceMsg {
+    pub folder: String,
+    pub uidvalidity: u64,
+    pub uid: u64,
+    pub size: u64,
+    pub message_id: Option<String>,
+    /// Flagged `\Deleted` at the source: the engine does not import these.
+    pub deleted: bool,
+}
+
+/// One message at the target: its content hash and the mailboxes it is in (as role or path keys).
+#[derive(Debug, Clone)]
+pub struct TargetItem {
+    pub sha256: [u8; 32],
+    pub mailboxes: BTreeSet<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Report {
+    pub source: String,
+    /// Messages the import should have brought.
+    pub expected: u64,
+    /// Proven to be at the target.
+    pub verified: u64,
+    /// Flagged deleted at the source and so not imported by design.
+    pub ignored_deleted: u64,
+    pub not_in_archive: u64,
+    pub differs_from_archive: u64,
+    pub not_at_target: u64,
+    pub refused_by_target: u64,
+    /// At the target, but not in the mailbox the archive names (not blocking: the content is safe).
+    pub placement_differs: u64,
+    pub archive_emails: u64,
+    pub target_emails: u64,
+    /// The first problems, in words.
+    pub problems: Vec<String>,
+    pub receipt: Option<String>,
+}
+
+impl Report {
+    pub fn ok(&self) -> bool {
+        self.expected == self.verified && self.problems.is_empty()
+    }
+}
+
+const SAMPLE: usize = 20;
+
+fn note(r: &mut Report, text: String) {
+    if r.problems.len() < SAMPLE {
+        r.problems.push(text);
+    }
+}
+
+/// The key a mailbox has when archive and target are compared: its role, else its path.
+pub fn mailbox_key(role: Option<&str>, path: &str) -> String {
+    match role {
+        Some(r) => format!("role:{r}"),
+        None => format!("path:{path}"),
+    }
+}
+
+fn target_path(all: &HashMap<&str, &TargetMailbox>, id: &str) -> String {
+    let mut parts = Vec::new();
+    let mut at = Some(id);
+    let mut guard = 0;
+    while let Some(i) = at {
+        let Some(m) = all.get(i) else { break };
+        parts.push(m.name.clone());
+        at = m.parent.as_deref();
+        guard += 1;
+        if guard > 64 {
+            break;
+        }
+    }
+    parts.reverse();
+    parts.join("/")
+}
+
+/// The core comparison: pure, so that it is tested without a server. Returns the report and the
+/// proven `(folder, uidvalidity, uid, size)` list.
+pub fn compare(
+    source: &[SourceMsg],
+    archive: &Archive,
+    target: &[TargetItem],
+) -> (Report, Vec<(String, u64, u64, u64)>) {
+    let mut report = Report {
+        archive_emails: archive.emails.len() as u64,
+        target_emails: target.len() as u64,
+        ..Report::default()
+    };
+    let archive_keys = |local: i64| -> BTreeSet<String> {
+        archive.emails[&local]
+            .mailboxes
+            .iter()
+            .map(|m| {
+                mailbox_key(
+                    archive.mailboxes.get(m).and_then(|x| x.role.as_deref()),
+                    &archive.path(*m),
+                )
+            })
+            .collect()
+    };
+
+    // What the source says should be at the target, matched to the archive by folder, UIDVALIDITY and UID.
+    let mut mapped: Vec<(&SourceMsg, i64)> = Vec::new();
+    for m in source {
+        if m.deleted {
+            report.ignored_deleted += 1;
+            continue;
+        }
+        report.expected += 1;
+        let key: ImapKey = (m.folder.clone(), m.uidvalidity, m.uid);
+        match archive.imap.get(&key) {
+            None => {
+                report.not_in_archive += 1;
+                note(
+                    &mut report,
+                    format!("{} uid {}: not in the archive", m.folder, m.uid),
+                );
+            }
+            Some(local) if !archive.emails.contains_key(local) => {
+                report.not_in_archive += 1;
+                note(
+                    &mut report,
+                    format!(
+                        "{} uid {}: the archive has no message for it",
+                        m.folder, m.uid
+                    ),
+                );
+            }
+            Some(local) => {
+                let e = &archive.emails[local];
+                if e.size != m.size || e.message_id != m.message_id {
+                    report.differs_from_archive += 1;
+                    note(
+                        &mut report,
+                        format!(
+                            "{} uid {}: the archived copy differs (size {} against {})",
+                            m.folder, m.uid, e.size, m.size
+                        ),
+                    );
+                } else {
+                    mapped.push((m, *local));
+                }
+            }
+        }
+    }
+
+    // How many copies of each content the target must hold: as many as the busiest single mailbox needs.
+    let mut need: HashMap<[u8; 32], HashMap<String, usize>> = HashMap::new();
+    for (_, local) in &mapped {
+        let e = &archive.emails[local];
+        let keys = archive_keys(*local);
+        let slot = need.entry(e.sha256).or_default();
+        if keys.is_empty() {
+            *slot.entry(String::new()).or_default() += 1;
+        }
+        for k in keys {
+            *slot.entry(k).or_default() += 1;
+        }
+    }
+    let mut have: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut by_digest: HashMap<[u8; 32], Vec<&TargetItem>> = HashMap::new();
+    for t in target {
+        *have.entry(t.sha256).or_default() += 1;
+        by_digest.entry(t.sha256).or_default().push(t);
+    }
+    let refused: HashSet<i64> = archive.refused.iter().map(|r| r.local_id).collect();
+
+    let mut proven = Vec::new();
+    for (m, local) in mapped {
+        let e = &archive.emails[&local];
+        let required = need[&e.sha256].values().copied().max().unwrap_or(1).max(1);
+        if have.get(&e.sha256).copied().unwrap_or(0) < required {
+            if refused.contains(&local) {
+                report.refused_by_target += 1;
+                let why = archive
+                    .refused
+                    .iter()
+                    .find(|r| r.local_id == local)
+                    .map_or("", |r| r.reason.as_str());
+                note(
+                    &mut report,
+                    format!("{} uid {}: the target refused it ({why})", m.folder, m.uid),
+                );
+            } else {
+                report.not_at_target += 1;
+                note(
+                    &mut report,
+                    format!("{} uid {}: not at the target", m.folder, m.uid),
+                );
+            }
+            continue;
+        }
+        let keys = archive_keys(local);
+        if !keys.is_empty()
+            && !by_digest[&e.sha256]
+                .iter()
+                .any(|t| keys.is_subset(&t.mailboxes))
+        {
+            report.placement_differs += 1;
+        }
+        report.verified += 1;
+        proven.push((m.folder.clone(), m.uidvalidity, m.uid, m.size));
+    }
+    (report, proven)
+}
+
+/// Lists the source's messages the import reads, with their folder identity.
+pub fn list_imap(job: &Job, opts: imap::Options) -> Result<Vec<SourceMsg>> {
+    let s = &job.source;
+    let password = s
+        .password
+        .as_ref()
+        .ok_or_else(|| Error::Config("source.password is required".into()))?
+        .resolve()?;
+    let mut conn = Connection::connect(s.url.as_deref().unwrap_or_default(), opts)?;
+    conn.login(
+        s.user.as_deref().unwrap_or_default(),
+        s.act_as.as_deref(),
+        &password,
+    )?;
+    let result = (|| {
+        let plan = survey::plan_imap(&mut conn, s)?;
+        let mut out = Vec::new();
+        for p in plan.folders.into_iter().filter(|p| p.why_not.is_none()) {
+            let sel = conn.examine(&p.folder.name)?;
+            conn.listing(sel.exists, &mut |m| {
+                out.push(SourceMsg {
+                    folder: p.folder.name.clone(),
+                    uidvalidity: sel.uidvalidity,
+                    uid: m.uid,
+                    size: m.size,
+                    message_id: m.message_id.clone(),
+                    deleted: m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")),
+                });
+            })?;
+        }
+        Ok(out)
+    })();
+    conn.logout();
+    result
+}
+
+/// Asks the target for the content hash and mailboxes of every message that could be one of the
+/// archive's: a message of another size cannot be, so only the others are hashed.
+pub fn read_target(job: &Job, archive: &Archive) -> Result<Vec<TargetItem>> {
+    let password = job.target.password.resolve()?;
+    let client = Client::connect(
+        &job.target.url,
+        &job.target.user,
+        &password,
+        &job.target.account,
+    )?;
+    let mailboxes = client.mailboxes()?;
+    let by_id: HashMap<&str, &TargetMailbox> =
+        mailboxes.iter().map(|m| (m.id.as_str(), m)).collect();
+    let sizes: HashSet<u64> = archive.emails.values().map(|e| e.size).collect();
+    let candidates: Vec<_> = client
+        .emails()?
+        .into_iter()
+        .filter(|e| sizes.contains(&e.size))
+        .collect();
+    let ids: Vec<String> = candidates.iter().map(|e| e.blob_id.clone()).collect();
+    let digests = client.digests(&ids)?;
+    let items = candidates
+        .into_iter()
+        .filter_map(|e| {
+            let sha256 = *digests.get(&e.blob_id)?;
+            let mailboxes = e
+                .mailboxes
+                .iter()
+                .filter_map(|id| by_id.get(id.as_str()))
+                .map(|m| mailbox_key(m.role.as_deref(), &target_path(&by_id, &m.id)))
+                .collect();
+            Some(TargetItem { sha256, mailboxes })
+        })
+        .collect();
+    Ok(items)
+}
+
+pub fn receipt_path(job: &Job) -> std::path::PathBuf {
+    job.receipt_path()
+}
+
+/// Verifies the job. On success an IMAP source gets a receipt; on any problem a stale receipt is removed.
+pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
+    if job.target.tls_pin.is_some() {
+        return Err(Error::Config(
+            "verify reaches the target with ordinary certificate checks; target.tls_pin is for the copy engine only".into(),
+        ));
+    }
+    let archive = Archive::open(&job.archive.path)?;
+    let path = receipt_path(job);
+    let mut report;
+    let mut folders: Vec<receipt::Folder> = Vec::new();
+    match job.source.kind {
+        SourceKind::Imap => {
+            let source = list_imap(job, opts)?;
+            let target = read_target(job, &archive)?;
+            let (r, proven) = compare(&source, &archive, &target);
+            report = r;
+            report.source = "imap".into();
+            let mut by_folder: BTreeMap<(String, u64), Vec<(u64, u64)>> = BTreeMap::new();
+            for (f, v, uid, size) in proven {
+                by_folder.entry((f, v)).or_default().push((uid, size));
+            }
+            for ((name, uidvalidity), mut messages) in by_folder {
+                messages.sort_unstable();
+                folders.push(receipt::Folder {
+                    name,
+                    uidvalidity,
+                    messages,
+                });
+            }
+        }
+        SourceKind::Takeout | SourceKind::Maildir => {
+            report = verify_local(job, &archive)?;
+        }
+    }
+    if report.ok() && job.source.kind == SourceKind::Imap {
+        let receipt = Receipt {
+            version: receipt::VERSION,
+            created: receipt::now(),
+            source: receipt::Place {
+                url: job.source.url.clone().unwrap_or_default(),
+                who: job.source.user.clone().unwrap_or_default(),
+            },
+            target: receipt::Place {
+                url: job.target.url.clone(),
+                who: job.target.account.clone(),
+            },
+            folders,
+        };
+        receipt.write(&path)?;
+        report.receipt = Some(path.display().to_string());
+    } else {
+        Receipt::discard(&path);
+    }
+    Ok(report)
+}
+
+/// A takeout or maildir source: every message the tree holds is in the archive (by Message-ID and
+/// count) and every archived message is at the target. These sources are never emptied, so there is no receipt.
+fn verify_local(job: &Job, archive: &Archive) -> Result<Report> {
+    let mut source_ids: Vec<Option<String>> = Vec::new();
+    match job.source.kind {
+        SourceKind::Takeout => {
+            let root = job
+                .source
+                .path
+                .as_deref()
+                .unwrap_or(std::path::Path::new("."));
+            let mut files = Vec::new();
+            survey::walk_tree(root, &mut files)?;
+            for p in files.iter().filter(|p| {
+                p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mbox"))
+            }) {
+                let f = std::fs::File::open(p)?;
+                crate::mbox::scan(std::io::BufReader::new(f), &mut |m| {
+                    source_ids.push(m.message_id.clone())
+                })?;
+            }
+        }
+        _ => {
+            let root = job
+                .source
+                .path
+                .as_deref()
+                .unwrap_or(std::path::Path::new("."));
+            for f in crate::maildir::folders(root)? {
+                crate::maildir::messages(&f.path, &mut |m| source_ids.push(m.message_id.clone()))?;
+            }
+        }
+    }
+    let target = read_target(job, archive)?;
+    let mut report = Report {
+        source: format!("{:?}", job.source.kind).to_lowercase(),
+        expected: source_ids.len() as u64,
+        archive_emails: archive.emails.len() as u64,
+        target_emails: target.len() as u64,
+        ..Report::default()
+    };
+    let mut archived: HashMap<Option<String>, i64> = HashMap::new();
+    for e in archive.emails.values() {
+        *archived.entry(e.message_id.clone()).or_default() += 1;
+    }
+    for id in &source_ids {
+        match archived.get_mut(id) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => {
+                report.not_in_archive += 1;
+                note(
+                    &mut report,
+                    format!("a message with Message-ID {id:?} is not in the archive"),
+                );
+            }
+        }
+    }
+    let at_target: HashSet<[u8; 32]> = target.iter().map(|t| t.sha256).collect();
+    for e in archive.emails.values() {
+        if !at_target.contains(&e.sha256) {
+            report.not_at_target += 1;
+            note(
+                &mut report,
+                "an archived message is not at the target".into(),
+            );
+        }
+    }
+    report.verified = report
+        .expected
+        .saturating_sub(report.not_in_archive + report.not_at_target.min(report.expected));
+    Ok(report)
+}
+
+pub fn render(r: &Report) -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    let _ = writeln!(s, "source: {}", r.source);
+    let _ = writeln!(s, "expected at the target: {}", r.expected);
+    let _ = writeln!(s, "proven at the target:   {}", r.verified);
+    for (n, label) in [
+        (
+            r.ignored_deleted,
+            "flagged deleted at the source (not imported by design)",
+        ),
+        (r.not_in_archive, "not in the archive"),
+        (
+            r.differs_from_archive,
+            "archived copy differs from the source",
+        ),
+        (r.not_at_target, "not at the target"),
+        (r.refused_by_target, "refused by the target"),
+        (
+            r.placement_differs,
+            "at the target, in a different mailbox than the archive names",
+        ),
+    ] {
+        if n > 0 {
+            let _ = writeln!(s, "  {n}: {label}");
+        }
+    }
+    for p in &r.problems {
+        let _ = writeln!(s, "  - {p}");
+    }
+    match (&r.receipt, r.ok()) {
+        (Some(p), _) => {
+            let _ = writeln!(s, "verified: receipt written to {p}");
+        }
+        (None, true) => {
+            let _ = writeln!(
+                s,
+                "verified (no receipt: only an IMAP source can be emptied)"
+            );
+        }
+        (None, false) => {
+            let _ = writeln!(
+                s,
+                "NOT verified: no receipt, and any older receipt was removed"
+            );
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::{Email, Mailbox, Refused};
+
+    fn sha(b: u8) -> [u8; 32] {
+        [b; 32]
+    }
+
+    /// An archive with INBOX (role inbox) and Receipts, and emails `(local, size, sha, message id, mailboxes)`.
+    fn archive(
+        emails: &[(i64, u64, u8, Option<&str>, &[i64])],
+        imap: &[(&str, u64, u64, i64)],
+    ) -> Archive {
+        let mut a = Archive::default();
+        a.mailboxes.insert(
+            1,
+            Mailbox {
+                name: "INBOX".into(),
+                parent: None,
+                role: Some("inbox".into()),
+            },
+        );
+        a.mailboxes.insert(
+            2,
+            Mailbox {
+                name: "Receipts".into(),
+                parent: None,
+                role: None,
+            },
+        );
+        for (id, size, h, mid, boxes) in emails {
+            a.emails.insert(
+                *id,
+                Email {
+                    size: *size,
+                    sha256: sha(*h),
+                    message_id: mid.map(str::to_owned),
+                    mailboxes: boxes.to_vec(),
+                },
+            );
+        }
+        for (f, v, u, l) in imap {
+            a.imap.insert((f.to_string(), *v, *u), *l);
+        }
+        a
+    }
+
+    fn src(folder: &str, uid: u64, size: u64, mid: Option<&str>) -> SourceMsg {
+        SourceMsg {
+            folder: folder.into(),
+            uidvalidity: 7,
+            uid,
+            size,
+            message_id: mid.map(str::to_owned),
+            deleted: false,
+        }
+    }
+
+    fn item(h: u8, boxes: &[&str]) -> TargetItem {
+        TargetItem {
+            sha256: sha(h),
+            mailboxes: boxes.iter().map(|b| (*b).to_owned()).collect(),
+        }
+    }
+
+    const INBOX: &str = "role:inbox";
+    const RECEIPTS: &str = "path:Receipts";
+
+    #[test]
+    fn everything_in_place_is_proven() {
+        let a = archive(
+            &[(1, 10, 1, Some("a"), &[1]), (2, 20, 2, None, &[2])],
+            &[("INBOX", 7, 1, 1), ("Receipts", 7, 4, 2)],
+        );
+        let s = [src("INBOX", 1, 10, Some("a")), src("Receipts", 4, 20, None)];
+        let (r, proven) = compare(
+            &s,
+            &a,
+            &[item(1, &[INBOX]), item(2, &[RECEIPTS]), item(9, &[INBOX])],
+        );
+        assert!(r.ok(), "{r:?}");
+        assert_eq!((r.expected, r.verified, r.placement_differs), (2, 2, 0));
+        assert_eq!(proven.len(), 2);
+    }
+
+    #[test]
+    fn a_message_the_target_lacks_is_not_proven() {
+        let a = archive(&[(1, 10, 1, Some("a"), &[1])], &[("INBOX", 7, 1, 1)]);
+        let (r, proven) = compare(&[src("INBOX", 1, 10, Some("a"))], &a, &[item(2, &[INBOX])]);
+        assert!(!r.ok());
+        assert_eq!((r.not_at_target, r.verified), (1, 0));
+        assert!(proven.is_empty());
+    }
+
+    #[test]
+    fn a_message_the_archive_lacks_or_holds_differently_is_not_proven() {
+        let a = archive(&[(1, 10, 1, Some("a"), &[1])], &[("INBOX", 7, 1, 1)]);
+        let t = [item(1, &[INBOX])];
+        let (r, _) = compare(&[src("INBOX", 2, 10, Some("a"))], &a, &t);
+        assert_eq!(r.not_in_archive, 1);
+        let (r, _) = compare(&[src("INBOX", 1, 11, Some("a"))], &a, &t);
+        assert_eq!(r.differs_from_archive, 1, "another size");
+        let (r, _) = compare(&[src("INBOX", 1, 10, Some("other"))], &a, &t);
+        assert_eq!(r.differs_from_archive, 1, "another Message-ID");
+        let mut other_validity = src("INBOX", 1, 10, Some("a"));
+        other_validity.uidvalidity = 8;
+        let (r, _) = compare(&[other_validity], &a, &t);
+        assert_eq!(
+            r.not_in_archive, 1,
+            "the folder was renumbered: the UID means another message"
+        );
+    }
+
+    #[test]
+    fn mail_flagged_deleted_at_the_source_is_not_expected() {
+        let a = archive(&[], &[]);
+        let mut gone = src("INBOX", 1, 10, None);
+        gone.deleted = true;
+        let (r, _) = compare(&[gone], &a, &[]);
+        assert!(r.ok(), "{r:?}");
+        assert_eq!((r.expected, r.ignored_deleted), (0, 1));
+    }
+
+    #[test]
+    fn two_copies_in_one_folder_need_two_copies_at_the_target() {
+        let a = archive(
+            &[(1, 10, 1, Some("a"), &[1]), (2, 10, 1, Some("a"), &[1])],
+            &[("INBOX", 7, 1, 1), ("INBOX", 7, 2, 2)],
+        );
+        let s = [
+            src("INBOX", 1, 10, Some("a")),
+            src("INBOX", 2, 10, Some("a")),
+        ];
+        let (r, _) = compare(&s, &a, &[item(1, &[INBOX])]);
+        assert_eq!(
+            r.not_at_target, 2,
+            "one copy at the target cannot stand for two"
+        );
+        let (r, _) = compare(&s, &a, &[item(1, &[INBOX]), item(1, &[INBOX])]);
+        assert!(r.ok(), "{r:?}");
+    }
+
+    #[test]
+    fn one_message_in_two_mailboxes_may_be_one_message_at_the_target() {
+        let a = archive(
+            &[(1, 10, 1, Some("a"), &[1]), (2, 10, 1, Some("a"), &[2])],
+            &[("INBOX", 7, 1, 1), ("Receipts", 7, 5, 2)],
+        );
+        let s = [
+            src("INBOX", 1, 10, Some("a")),
+            src("Receipts", 5, 10, Some("a")),
+        ];
+        let (r, _) = compare(&s, &a, &[item(1, &[INBOX, RECEIPTS])]);
+        assert!(r.ok(), "{r:?}");
+        assert_eq!(r.placement_differs, 0);
+    }
+
+    #[test]
+    fn content_in_the_wrong_mailbox_is_proven_but_reported() {
+        let a = archive(&[(1, 10, 1, Some("a"), &[2])], &[("Receipts", 7, 1, 1)]);
+        let (r, proven) = compare(
+            &[src("Receipts", 1, 10, Some("a"))],
+            &a,
+            &[item(1, &[INBOX])],
+        );
+        assert!(r.ok(), "{r:?}");
+        assert_eq!((r.verified, r.placement_differs), (1, 1));
+        assert_eq!(proven.len(), 1);
+    }
+
+    #[test]
+    fn a_message_the_target_refused_says_so() {
+        let mut a = archive(&[(1, 30_000_000, 1, None, &[1])], &[("INBOX", 7, 1, 1)]);
+        a.refused.push(Refused {
+            local_id: 1,
+            reason: "overSize".into(),
+        });
+        let (r, _) = compare(&[src("INBOX", 1, 30_000_000, None)], &a, &[]);
+        assert_eq!((r.refused_by_target, r.not_at_target), (1, 0));
+        assert!(r.problems[0].contains("overSize"), "{:?}", r.problems);
+    }
+
+    #[test]
+    fn the_report_names_its_problems_in_words() {
+        let a = archive(&[], &[]);
+        let (r, _) = compare(&[src("INBOX", 1, 10, None)], &a, &[]);
+        let text = render(&r);
+        assert!(
+            text.contains("not in the archive") && text.contains("NOT verified"),
+            "{text}"
+        );
+    }
+}

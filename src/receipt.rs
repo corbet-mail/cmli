@@ -1,0 +1,142 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! The receipt: what `verify` proved, in a form `empty` can rely on. Written only when everything
+//! the import should have brought is proven to be at the target.
+
+use crate::error::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub version: u32,
+    /// Seconds since the epoch.
+    pub created: u64,
+    pub source: Place,
+    pub target: Place,
+    pub folders: Vec<Folder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    pub url: String,
+    /// The login for a source, the account name for a target.
+    pub who: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    pub name: String,
+    pub uidvalidity: u64,
+    /// `[uid, size]` of every message proven to be at the target.
+    pub messages: Vec<(u64, u64)>,
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl Receipt {
+    pub fn total(&self) -> u64 {
+        self.folders.iter().map(|f| f.messages.len() as u64).sum()
+    }
+
+    pub fn write(&self, path: &Path) -> Result<()> {
+        let text = serde_json::to_string(self).map_err(|e| Error::Io(e.to_string()))?;
+        // Written whole or not at all: a half-written receipt must never be readable.
+        let part = path.with_extension("part");
+        std::fs::write(&part, text)
+            .and_then(|()| std::fs::rename(&part, path))
+            .map_err(|e| {
+                Error::Io(format!(
+                    "the receipt could not be written to {}: {e}",
+                    path.display()
+                ))
+            })
+    }
+
+    pub fn read(path: &Path) -> Result<Receipt> {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            Error::Refused(format!(
+                "there is no usable receipt at {}: {e}; run verify first",
+                path.display()
+            ))
+        })?;
+        let r: Receipt = serde_json::from_str(&text).map_err(|e| {
+            Error::Refused(format!(
+                "the receipt at {} is unreadable: {e}",
+                path.display()
+            ))
+        })?;
+        if r.version != VERSION {
+            return Err(Error::Refused(format!(
+                "the receipt has version {}, this tool reads {VERSION}",
+                r.version
+            )));
+        }
+        Ok(r)
+    }
+
+    /// Removes a receipt that no longer describes the truth. Only a file this tool wrote is touched.
+    pub fn discard(path: &Path) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Receipt {
+        Receipt {
+            version: VERSION,
+            created: 1,
+            source: Place {
+                url: "imaps://imap.example.org".into(),
+                who: "person".into(),
+            },
+            target: Place {
+                url: "https://mail.example.net".into(),
+                who: "person".into(),
+            },
+            folders: vec![Folder {
+                name: "INBOX".into(),
+                uidvalidity: 7,
+                messages: vec![(1, 100), (2, 200)],
+            }],
+        }
+    }
+
+    #[test]
+    fn a_receipt_survives_a_round_trip_and_counts_its_messages() {
+        let dir = std::env::temp_dir().join(format!("cmli-receipt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("r.json");
+        let r = sample();
+        r.write(&path).unwrap();
+        assert_eq!(Receipt::read(&path).unwrap(), r);
+        assert_eq!(r.total(), 2);
+        Receipt::discard(&path);
+        assert!(Receipt::read(&path).is_err());
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn a_receipt_of_another_version_is_refused() {
+        let dir = std::env::temp_dir().join(format!("cmli-receipt-v-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("r.json");
+        let mut r = sample();
+        r.version = 99;
+        r.write(&path).unwrap();
+        assert!(matches!(Receipt::read(&path), Err(Error::Refused(_))));
+        Receipt::discard(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+}

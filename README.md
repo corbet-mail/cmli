@@ -14,7 +14,7 @@ around it that makes a mailbox move safe to run once and safe to repeat:
 |---|---|---|
 | `survey` | Reads the source without touching it and reports what an import would bring: messages, bytes, unread, folders or labels, messages without a `Message-ID`, repeated ids, messages over the target's size limit. Headers and sizes only, no bodies, no writes. | available |
 | `run` | Drives the import (source into a local archive) and the export (archive into the target account) for one job. A rerun converges instead of duplicating; `--dry-run` plans without writing to the target. | available |
-| `verify` | Compares the source listing, the engine's archive and the target, message by message, and writes a receipt. | planned |
+| `verify` | Compares the source listing, the engine's archive and the target, message by message, and writes a receipt when everything is proven. | available |
 | `empty` | Removes from the source exactly the messages the receipt proves are in the target. Never part of any default flow. | planned |
 
 ## Sources
@@ -63,6 +63,30 @@ max_mailboxes = 250
   folder is a decision for the person whose mail it is.
 * A dry run still lets the engine create an empty archive file; it copies no mail into it and writes nothing to the target.
 * The archive is a full local copy of the source mail, kept until the owner removes it. It is not a backup.
+
+## What `verify` proves
+
+Three independent readings are compared. The source is listed again (headers and sizes; no bodies are
+downloaded). The archive is read and every stored message is hashed by cmli itself, not taken from the
+engine's bookkeeping. The target is asked for the SHA-256 of each message that could match (the server
+computes it: JMAP Blob Management, RFC 9404; no message is downloaded).
+
+A source message counts as proven when
+
+* the archive holds a copy for exactly that folder, UIDVALIDITY and UID, with the same size and the same
+  Message-ID as the source listing, and
+* the target holds a message with the archived copy's SHA-256, in as many copies as the busiest single
+  mailbox needs (two identical messages in one folder need two at the target).
+
+A message at the target in another mailbox than the archive names is still proven (its content is safe) and
+is reported as a placement difference. Mail flagged `\Deleted` at the source is not imported and not expected.
+Anything not proven is listed, the command exits with status 3, and any older receipt is removed. On success
+an IMAP source gets a receipt: the proven UIDs of each folder with their sizes. A Takeout or Maildir source
+is verified by Message-ID and count and gets no receipt, because it is never emptied.
+
+Not covered: the bytes of the source messages are not downloaded a second time, so the link between source
+and archive rests on size, Message-ID and the engine's own read. `target.tls_pin` is for the engine only;
+verification needs a target with an ordinary certificate.
 
 ## Safety properties
 

@@ -11,12 +11,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod archive;
 pub mod engine;
 pub mod error;
 pub mod headers;
 pub mod imap;
+pub mod jmap;
 pub mod job;
 pub mod maildir;
 pub mod mbox;
+pub mod receipt;
 pub mod secret;
 pub mod survey;
+pub mod verify;

@@ -411,9 +411,23 @@ mod tests {
         Job::parse(&text, "test").unwrap()
     }
 
-    fn imap_job() -> Job {
+    /// A scratch directory that removes itself.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn imap_job() -> (Job, Scratch) {
         // References to files with content, so that the secrets can be read.
-        let dir = std::env::temp_dir().join(format!("cmli-engine-unit-{}", std::process::id()));
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cmli-engine-unit-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let (source_pw, target_pw) = (dir.join("source.pw"), dir.join("target.pw"));
         std::fs::write(&source_pw, "source-secret\n").unwrap();
@@ -423,12 +437,12 @@ mod tests {
             source_pw.display()
         ));
         j.target.password = crate::secret::SecretRef::File(target_pw);
-        j
+        (j, Scratch(dir))
     }
 
     #[test]
     fn the_import_names_the_source_and_never_carries_the_password() {
-        let j = imap_job();
+        let (j, _scratch) = imap_job();
         let inv = import_invocation(&j, false).unwrap();
         let args = inv.args_lossy();
         assert_eq!(&args[..2], ["import", "imap"]);
@@ -454,7 +468,7 @@ mod tests {
 
     #[test]
     fn the_export_is_mail_only_and_never_prunes() {
-        let j = imap_job();
+        let (j, _scratch) = imap_job();
         let inv = export_invocation(&j, false).unwrap();
         let args = inv.args_lossy();
         assert_eq!(args[0], "export");
@@ -481,7 +495,7 @@ mod tests {
 
     #[test]
     fn a_dry_run_and_a_pinned_certificate_reach_the_engine() {
-        let mut j = imap_job();
+        let (mut j, _scratch) = imap_job();
         j.target.tls_pin = Some("ab:cd".into());
         let args = export_invocation(&j, true).unwrap().args_lossy();
         assert!(args.iter().any(|a| a == "--dry-run"));

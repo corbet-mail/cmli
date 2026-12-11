@@ -238,16 +238,27 @@ fn survey_imap(source: &Source, limits: &Limits, opts: imap::Options) -> Result<
     result
 }
 
-pub fn imap_folders(conn: &mut Connection, source: &Source, limits: &Limits) -> Result<Survey> {
+/// Which folders of an IMAP source an import reads, and why the others are left out.
+pub struct Plan {
+    pub folders: Vec<Planned>,
+    /// Gmail: every message is read once, through All Mail, and its labels are kept.
+    pub all_mail: bool,
+}
+
+pub struct Planned {
+    pub folder: Folder,
+    pub why_not: Option<String>,
+}
+
+pub fn plan_imap(conn: &mut Connection, source: &Source) -> Result<Plan> {
     let filters = Filters::new(source)?;
     let listed: Vec<Folder> = conn.list()?;
     let all_mail = conn.is_gmail()
         && listed
             .iter()
             .any(|f| f.selectable() && f.role == Some(Role::All));
-    let mut notes = Vec::new();
     let mut folders = Vec::new();
-    for f in listed.iter().filter(|f| f.selectable()) {
+    for f in listed.into_iter().filter(|f| f.selectable()) {
         let mut why_not = filters.verdict(&f.name, f.role);
         if why_not.is_none()
             && all_mail
@@ -255,6 +266,17 @@ pub fn imap_folders(conn: &mut Connection, source: &Source, limits: &Limits) -> 
         {
             why_not = Some("a label: its messages are read through All Mail".into());
         }
+        folders.push(Planned { folder: f, why_not });
+    }
+    Ok(Plan { folders, all_mail })
+}
+
+pub fn imap_folders(conn: &mut Connection, source: &Source, limits: &Limits) -> Result<Survey> {
+    let plan = plan_imap(conn, source)?;
+    let all_mail = plan.all_mail;
+    let mut notes = Vec::new();
+    let mut folders = Vec::new();
+    for Planned { folder: f, why_not } in plan.folders {
         let selected = conn.examine(&f.name)?;
         let mut acc = Acc::new(&f.name, f.role, limits.max_message_size);
         acc.stat.uidvalidity = Some(selected.uidvalidity);
@@ -280,6 +302,10 @@ pub fn imap_folders(conn: &mut Connection, source: &Source, limits: &Limits) -> 
         totals: Totals::default(),
         notes,
     })
+}
+
+pub fn walk_tree(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+    walk(dir, out)
 }
 
 fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
