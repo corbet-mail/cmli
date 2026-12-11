@@ -7,6 +7,7 @@ use cmli::engine;
 use cmli::error::{Result, exit};
 use cmli::job::Job;
 use cmli::report;
+use cmli::sorting;
 use cmli::survey;
 use cmli::verify;
 use std::path::PathBuf;
@@ -55,6 +56,20 @@ enum Command {
         #[arg(long, default_value_t = report::DEFAULT_TOP)]
         top: usize,
         /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Decide, for every message of the inventory, where the owner's sorting table sends it (an address and so
+    /// a folder, a special folder, left where it is, or review). Reads the local inventory only; with
+    /// `--dry-run` nothing is written, without it the outcomes are recorded in the inventory.
+    Sort {
+        /// The job file (its `[inventory]` and `[sorting]` tables are used).
+        #[arg(long, short, env = "CMLI_JOB")]
+        job: PathBuf,
+        /// Show what the table would do and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -147,6 +162,28 @@ fn dispatch(cli: Cli) -> Result<()> {
                 );
             } else {
                 print!("{}", report::render(&r));
+            }
+            Ok(())
+        }
+        Command::Sort { job, dry_run, json } => {
+            let job = Job::load(&job)?;
+            let sorting_job = job.sorting()?;
+            let table = sorting::Table::load(&sorting_job.table, &sorting_job.addresses)?;
+            let r = if dry_run {
+                let store = cmli::inventory::Store::open_existing(job.inventory_path()?)?;
+                sorting::dry_run(&store, &table, &job.limits)?
+            } else {
+                let mut store = cmli::inventory::Store::open_existing_rw(job.inventory_path()?)?;
+                sorting::record(&mut store, &table, &job.limits)?
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&r)
+                        .map_err(|e| cmli::error::Error::Io(e.to_string()))?
+                );
+            } else {
+                print!("{}", sorting::render(&r));
             }
             Ok(())
         }

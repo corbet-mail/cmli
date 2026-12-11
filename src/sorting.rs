@@ -1,0 +1,1199 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! The sorter: the owner's table decides, for every message of an old mailbox, where it goes in the new
+//! postal system (an address, whose plus part is a folder), or that it is not kept. The decision is made on
+//! the facts of the inventory alone, so a dry run needs no network, and every message gets one recorded
+//! outcome: nothing is dropped without a trace.
+//!
+//! The rules are declared data (TOML), tried top to bottom; the first row whose conditions all hold takes the
+//! message. There is no learning and no model in it: the same table and the same inventory give the same outcomes.
+
+use crate::dates;
+use crate::error::{Error, Result};
+use crate::inventory::Store;
+use crate::job::Limits;
+use crate::survey::{human, table};
+use crate::utf7;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+
+/// The special folders a row may name; the target's own folder of that role takes the mail.
+pub const ROLES: &[&str] = &["sent", "drafts", "archive", "trash", "junk"];
+
+/// Folder names a plus part may not take: the target files its own special folders under these names, so a
+/// plus folder of the same name would be the same folder.
+const RESERVED: &[&str] = &[
+    "inbox",
+    "sent",
+    "sent items",
+    "sent mail",
+    "drafts",
+    "archive",
+    "trash",
+    "deleted items",
+    "junk",
+    "junk mail",
+    "spam",
+];
+
+/// One value or a list of them, as the table writes conditions.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Many {
+    One(String),
+    Some(Vec<String>),
+}
+
+impl Many {
+    fn list(self) -> Vec<String> {
+        match self {
+            Many::One(s) => vec![s],
+            Many::Some(v) => v,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTable {
+    version: u32,
+    unmatched: Option<String>,
+    #[serde(default, rename = "row")]
+    rows: Vec<RawRow>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRow {
+    name: String,
+    #[serde(default)]
+    when: RawWhen,
+    to: Option<String>,
+    role: Option<String>,
+    leave: Option<bool>,
+    review: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWhen {
+    from: Option<Many>,
+    recipient: Option<Many>,
+    plus: Option<Many>,
+    from_domain: Option<Many>,
+    folder: Option<Many>,
+    label: Option<Many>,
+    list_id: Option<Many>,
+    list: Option<bool>,
+    list_unsubscribe: Option<bool>,
+    bulk: Option<bool>,
+    auto: Option<bool>,
+    sent: Option<bool>,
+    seen: Option<bool>,
+    he_wrote: Option<bool>,
+    in_his_conversation: Option<bool>,
+    before: Option<String>,
+    after: Option<String>,
+    larger_than: Option<u64>,
+}
+
+/// What a row does with the messages it takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dest {
+    /// An address of the target account: its plus part is a top-level folder, none means the inbox.
+    To {
+        address: String,
+        tag: Option<String>,
+    },
+    /// The target's special folder of this role.
+    Role(String),
+    /// Not kept: nothing is downloaded and nothing is written.
+    Leave,
+    /// Undecided: nothing is imported until the owner decides.
+    Review,
+}
+
+impl Dest {
+    fn kind(&self) -> &'static str {
+        match self {
+            Dest::To { .. } => "to",
+            Dest::Role(_) => "role",
+            Dest::Leave => "leave",
+            Dest::Review => "review",
+        }
+    }
+
+    /// The text the owner reads: the address, the role, or the word.
+    fn target(&self) -> String {
+        match self {
+            Dest::To { address, .. } => address.clone(),
+            Dest::Role(r) => r.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// The folder the mail ends up in, when it is kept.
+    fn folder(&self) -> Option<String> {
+        match self {
+            Dest::To { tag: Some(t), .. } => Some(t.clone()),
+            Dest::To { tag: None, .. } => Some("INBOX".into()),
+            Dest::Role(r) => Some(r.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn is_kept(&self) -> bool {
+        matches!(self, Dest::To { .. } | Dest::Role(_))
+    }
+}
+
+#[derive(Debug, Default)]
+struct Conditions {
+    from: Vec<String>,
+    recipient: Vec<String>,
+    plus: Vec<String>,
+    from_domain: Vec<String>,
+    folder: Vec<String>,
+    label: Vec<String>,
+    list_id: Vec<String>,
+    list: Option<bool>,
+    list_unsubscribe: Option<bool>,
+    bulk: Option<bool>,
+    auto: Option<bool>,
+    sent: Option<bool>,
+    seen: Option<bool>,
+    he_wrote: Option<bool>,
+    in_his_conversation: Option<bool>,
+    before: Option<i64>,
+    after: Option<i64>,
+    larger_than: Option<u64>,
+}
+
+#[derive(Debug)]
+pub struct Row {
+    pub name: String,
+    cond: Conditions,
+    pub dest: Dest,
+}
+
+#[derive(Debug)]
+pub struct Table {
+    pub rows: Vec<Row>,
+    /// What a message no row takes becomes: `review` or `leave`.
+    pub unmatched: Dest,
+    /// SHA-256 of the table's text: an outcome belongs to exactly one table.
+    pub hash: String,
+}
+
+/// `*` matches any run of characters, `?` one character; case is ignored. No other character is special.
+pub fn glob(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut mark) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn day(value: &str, what: &str, row: &str) -> Result<i64> {
+    let bad = || {
+        Error::Config(format!(
+            "row `{row}`: `{what}` must be a date written YYYY-MM-DD"
+        ))
+    };
+    let mut parts = value.split('-');
+    let (y, m, d) = (
+        parts.next().and_then(|v| v.parse::<i64>().ok()),
+        parts.next().and_then(|v| v.parse::<i64>().ok()),
+        parts.next().and_then(|v| v.parse::<i64>().ok()),
+    );
+    match (y, m, d, parts.next()) {
+        (Some(y), Some(m), Some(d), None)
+            if (1970..=2200).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) =>
+        {
+            Ok(dates::days_from_civil(y, m, d) * 86_400)
+        }
+        _ => Err(bad()),
+    }
+}
+
+impl Table {
+    /// Reads and checks a table. `addresses` are the addresses that name the target account.
+    /// A parse error names the line and the problem and never quotes the text.
+    pub fn load(path: &std::path::Path, addresses: &[String]) -> Result<Table> {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            Error::Config(format!(
+                "cannot read the sorting table {}: {e}",
+                path.display()
+            ))
+        })?;
+        Table::parse(&text, addresses)
+    }
+
+    pub fn parse(text: &str, addresses: &[String]) -> Result<Table> {
+        let raw: RawTable = toml::from_str(text).map_err(|e| {
+            let line = e.span().map_or(0, |s| {
+                text[..s.start.min(text.len())].matches('\n').count() + 1
+            });
+            Error::Config(format!(
+                "the sorting table is invalid at line {line}: {}",
+                e.message()
+            ))
+        })?;
+        if raw.version != 1 {
+            return Err(Error::Config(format!(
+                "the sorting table is version {}; this tool reads version 1",
+                raw.version
+            )));
+        }
+        let unmatched = match raw.unmatched.as_deref() {
+            None | Some("review") => Dest::Review,
+            Some("leave") => Dest::Leave,
+            Some(other) => {
+                return Err(Error::Config(format!(
+                    "`unmatched` is `{other}`; it must be `review` or `leave`"
+                )));
+            }
+        };
+        let aliases: Vec<String> = addresses.iter().map(|a| a.to_ascii_lowercase()).collect();
+        if aliases.is_empty() {
+            return Err(Error::Config(
+                "sorting.addresses names no address of the target account".into(),
+            ));
+        }
+        let mut rows = Vec::new();
+        let mut spelled: HashMap<String, String> = HashMap::new();
+        for (i, r) in raw.rows.into_iter().enumerate() {
+            let name = if r.name.trim().is_empty() {
+                return Err(Error::Config(format!("row {} has no name", i + 1)));
+            } else {
+                r.name.clone()
+            };
+            let dest = destination(&r, &name, &aliases)?;
+            if let Dest::To { tag: Some(tag), .. } = &dest {
+                if RESERVED.contains(&tag.to_lowercase().as_str()) {
+                    return Err(Error::Config(format!(
+                        "row `{name}`: the folder `{tag}` is the name of a folder the target keeps for itself; use `role` for it or choose another plus part"
+                    )));
+                }
+                match spelled.get(&tag.to_lowercase()) {
+                    Some(first) if first != tag => {
+                        return Err(Error::Config(format!(
+                            "row `{name}`: the folder `{tag}` differs only by case from `{first}`; the target treats them as one"
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        spelled.insert(tag.to_lowercase(), tag.clone());
+                    }
+                }
+            }
+            rows.push(Row {
+                cond: conditions(r.when, &name)?,
+                name,
+                dest,
+            });
+        }
+        Ok(Table {
+            rows,
+            unmatched,
+            hash: Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        })
+    }
+}
+
+fn destination(r: &RawRow, name: &str, aliases: &[String]) -> Result<Dest> {
+    let chosen = [
+        r.to.is_some(),
+        r.role.is_some(),
+        r.leave.is_some(),
+        r.review.is_some(),
+    ]
+    .iter()
+    .filter(|b| **b)
+    .count();
+    if chosen != 1 {
+        return Err(Error::Config(format!(
+            "row `{name}` must have exactly one of `to`, `role`, `leave`, `review`"
+        )));
+    }
+    if r.leave == Some(false) || r.review == Some(false) {
+        return Err(Error::Config(format!(
+            "row `{name}`: `leave` and `review` are written `= true` or left out"
+        )));
+    }
+    if r.leave == Some(true) {
+        return Ok(Dest::Leave);
+    }
+    if r.review == Some(true) {
+        return Ok(Dest::Review);
+    }
+    if let Some(role) = &r.role {
+        return if ROLES.contains(&role.as_str()) {
+            Ok(Dest::Role(role.clone()))
+        } else {
+            Err(Error::Config(format!(
+                "row `{name}`: role `{role}` is not one of {}",
+                ROLES.join(", ")
+            )))
+        };
+    }
+    let address = r.to.as_deref().unwrap_or_default().trim();
+    let Some((local, domain)) = address.rsplit_once('@') else {
+        return Err(Error::Config(format!(
+            "row `{name}`: `to` must be an address"
+        )));
+    };
+    if local.is_empty() || domain.is_empty() || address.chars().any(char::is_whitespace) {
+        return Err(Error::Config(format!(
+            "row `{name}`: `to` must be an address"
+        )));
+    }
+    let (base_local, tag) = match local.split_once('+') {
+        Some((b, t)) => (b, Some(t)),
+        None => (local, None),
+    };
+    let base = format!("{base_local}@{domain}").to_ascii_lowercase();
+    if !aliases.contains(&base) {
+        return Err(Error::Config(format!(
+            "row `{name}`: `{base}` is not an address of the target account (sorting.addresses)"
+        )));
+    }
+    if let Some(tag) = tag {
+        if tag.is_empty() {
+            return Err(Error::Config(format!(
+                "row `{name}`: the plus part of `to` is empty"
+            )));
+        }
+        if tag.contains('/') || tag.chars().any(char::is_control) || tag.chars().count() > 255 {
+            return Err(Error::Config(format!(
+                "row `{name}`: the plus part `{tag}` cannot be a folder name (no `/`, no control character, at most 255 characters)"
+            )));
+        }
+    }
+    Ok(Dest::To {
+        address: address.to_owned(),
+        tag: tag.map(str::to_owned),
+    })
+}
+
+fn conditions(w: RawWhen, row: &str) -> Result<Conditions> {
+    let many = |v: Option<Many>| -> Vec<String> {
+        v.map(Many::list)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.to_lowercase())
+            .collect()
+    };
+    let c = Conditions {
+        from: many(w.from),
+        recipient: many(w.recipient),
+        plus: many(w.plus),
+        from_domain: many(w.from_domain),
+        folder: many(w.folder),
+        label: many(w.label),
+        list_id: many(w.list_id),
+        list: w.list,
+        list_unsubscribe: w.list_unsubscribe,
+        bulk: w.bulk,
+        auto: w.auto,
+        sent: w.sent,
+        seen: w.seen,
+        he_wrote: w.he_wrote,
+        in_his_conversation: w.in_his_conversation,
+        before: w
+            .before
+            .as_deref()
+            .map(|d| day(d, "before", row))
+            .transpose()?,
+        after: w
+            .after
+            .as_deref()
+            .map(|d| day(d, "after", row))
+            .transpose()?,
+        larger_than: w.larger_than,
+    };
+    for list in [
+        &c.from,
+        &c.recipient,
+        &c.plus,
+        &c.from_domain,
+        &c.folder,
+        &c.label,
+        &c.list_id,
+    ] {
+        if list.iter().any(String::is_empty) {
+            return Err(Error::Config(format!(
+                "row `{row}`: a condition holds an empty value, which would match nothing"
+            )));
+        }
+    }
+    Ok(c)
+}
+
+/// What the sorter knows of one message; every field is a column of the inventory.
+#[derive(Debug, Default, Clone)]
+pub struct Facts {
+    pub id: i64,
+    pub folder: String,
+    pub from: Option<String>,
+    pub from_domain: Option<String>,
+    pub from_group: Option<String>,
+    pub sent: bool,
+    pub seen: bool,
+    pub list_id: Option<String>,
+    pub list_unsubscribe: bool,
+    pub bulk: bool,
+    pub auto: bool,
+    pub size: u64,
+    pub received: Option<i64>,
+    pub he_wrote: bool,
+    pub in_his_conversation: bool,
+    /// Every recipient address seen (lowercase) with its plus part.
+    pub recipients: Vec<(String, Option<String>)>,
+    pub labels: Vec<String>,
+}
+
+fn any_glob(patterns: &[String], text: &str) -> bool {
+    patterns.iter().any(|p| glob(p, text))
+}
+
+impl Conditions {
+    pub fn matches(&self, m: &Facts) -> bool {
+        let flag = |want: Option<bool>, have: bool| want.is_none_or(|w| w == have);
+        if !flag(self.list, m.list_id.is_some())
+            || !flag(self.list_unsubscribe, m.list_unsubscribe)
+            || !flag(self.bulk, m.bulk)
+            || !flag(self.auto, m.auto)
+            || !flag(self.sent, m.sent)
+            || !flag(self.seen, m.seen)
+            || !flag(self.he_wrote, m.he_wrote)
+            || !flag(self.in_his_conversation, m.in_his_conversation)
+        {
+            return false;
+        }
+        if !self.from.is_empty() && !m.from.as_deref().is_some_and(|f| any_glob(&self.from, f)) {
+            return false;
+        }
+        if !self.from_domain.is_empty()
+            && ![m.from_domain.as_deref(), m.from_group.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|d| any_glob(&self.from_domain, d))
+        {
+            return false;
+        }
+        if !self.recipient.is_empty()
+            && !m
+                .recipients
+                .iter()
+                .any(|(a, _)| any_glob(&self.recipient, a))
+        {
+            return false;
+        }
+        if !self.plus.is_empty()
+            && !m
+                .recipients
+                .iter()
+                .filter_map(|(_, t)| t.as_deref())
+                .any(|t| any_glob(&self.plus, t))
+        {
+            return false;
+        }
+        if !self.folder.is_empty() && !any_glob(&self.folder, &m.folder) {
+            return false;
+        }
+        if !self.label.is_empty() && !m.labels.iter().any(|l| any_glob(&self.label, l)) {
+            return false;
+        }
+        if !self.list_id.is_empty()
+            && !m
+                .list_id
+                .as_deref()
+                .is_some_and(|l| any_glob(&self.list_id, l))
+        {
+            return false;
+        }
+        if let Some(before) = self.before
+            && !m.received.is_some_and(|r| r < before)
+        {
+            return false;
+        }
+        if let Some(after) = self.after
+            && !m.received.is_some_and(|r| r >= after)
+        {
+            return false;
+        }
+        if let Some(n) = self.larger_than
+            && m.size <= n
+        {
+            return false;
+        }
+        true
+    }
+}
+
+impl Table {
+    /// The row that takes a message, or None when none does.
+    pub fn decide(&self, m: &Facts) -> Option<usize> {
+        self.rows.iter().position(|r| r.cond.matches(m))
+    }
+
+    fn dest(&self, row: Option<usize>) -> &Dest {
+        row.map_or(&self.unmatched, |i| &self.rows[i].dest)
+    }
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq, Default)]
+pub struct RowStat {
+    /// 1-based position in the table; 0 for the messages no row took.
+    pub row: usize,
+    pub name: String,
+    /// `to`, `role`, `leave` or `review`.
+    pub kind: String,
+    /// The address or the role; empty for `leave` and `review`.
+    pub target: String,
+    /// The folder the mail lands in (`INBOX`, a tag, a role); none when not kept.
+    pub folder: Option<String>,
+    pub messages: u64,
+    pub bytes: u64,
+    pub first: Option<String>,
+    pub last: Option<String>,
+    /// The senders with the most messages in this row.
+    pub top_senders: Vec<(String, u64)>,
+    /// How many messages the row would take if the rows above it did not exist.
+    pub alone: u64,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq, Default)]
+pub struct Totals {
+    pub messages: u64,
+    pub bytes: u64,
+    pub to_fetch_messages: u64,
+    pub to_fetch_bytes: u64,
+    pub left_messages: u64,
+    pub left_bytes: u64,
+    pub review_messages: u64,
+    pub review_bytes: u64,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+pub struct FolderPlan {
+    pub folder: String,
+    pub messages: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+pub struct SortReport {
+    pub table_hash: String,
+    /// Whether the outcomes were written to the inventory.
+    pub recorded: bool,
+    pub rows: Vec<RowStat>,
+    /// The messages no row took, with the table's `unmatched` outcome.
+    pub unmatched: RowStat,
+    pub totals: Totals,
+    /// The folders the kept mail needs: the inbox, tags (top-level folders), roles.
+    pub folders: Vec<FolderPlan>,
+    pub warnings: Vec<String>,
+}
+
+fn sql(e: rusqlite::Error) -> Error {
+    Error::Io(format!("the inventory: {e}"))
+}
+
+/// Every message of the inventory with the facts the table decides on.
+pub fn facts(store: &Store) -> Result<Vec<Facts>> {
+    let db = store.db();
+    let mut recipients: HashMap<i64, Vec<(String, Option<String>)>> = HashMap::new();
+    {
+        let mut st = db
+            .prepare("SELECT message, address, tag FROM recipients ORDER BY message")
+            .map_err(sql)?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(sql)?;
+        for (id, address, tag) in rows.flatten() {
+            recipients.entry(id).or_default().push((address, tag));
+        }
+    }
+    let mut labels: HashMap<i64, Vec<String>> = HashMap::new();
+    {
+        let mut st = db
+            .prepare("SELECT message, label FROM labels ORDER BY message")
+            .map_err(sql)?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(sql)?;
+        for (id, label) in rows.flatten() {
+            labels.entry(id).or_default().push(label);
+        }
+    }
+    let mut st = db
+        .prepare(
+            "SELECT m.id, f.name, m.from_addr, m.from_domain, m.from_group, m.sent, m.seen, m.list_id,
+                    m.list_unsub, m.bulk, m.auto, m.size, m.received,
+                    COALESCE(m.from_addr IN (SELECT address FROM written_to), 0),
+                    COALESCE(m.thread IN (SELECT thread FROM his_threads), 0)
+                      OR COALESCE(m.in_reply_to IN (SELECT message_id FROM his_message_ids), 0)
+             FROM messages m JOIN folders f ON f.id = m.folder ORDER BY m.id",
+        )
+        .map_err(sql)?;
+    let rows = st
+        .query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            Ok(Facts {
+                id,
+                folder: utf7::decode(&r.get::<_, String>(1)?),
+                from: r.get(2)?,
+                from_domain: r.get(3)?,
+                from_group: r.get(4)?,
+                sent: r.get(5)?,
+                seen: r.get(6)?,
+                list_id: r.get(7)?,
+                list_unsubscribe: r.get(8)?,
+                bulk: r.get(9)?,
+                auto: r.get(10)?,
+                size: r.get::<_, i64>(11)? as u64,
+                received: r.get(12)?,
+                he_wrote: r.get(13)?,
+                in_his_conversation: r.get(14)?,
+                recipients: Vec::new(),
+                labels: Vec::new(),
+            })
+        })
+        .map_err(sql)?;
+    let mut out = Vec::new();
+    for mut f in rows.flatten() {
+        f.recipients = recipients.remove(&f.id).unwrap_or_default();
+        f.labels = labels
+            .remove(&f.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|l| l.to_lowercase())
+            .collect();
+        out.push(f);
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct Acc {
+    messages: u64,
+    bytes: u64,
+    first: Option<i64>,
+    last: Option<i64>,
+    senders: HashMap<String, u64>,
+    alone: u64,
+}
+
+impl Acc {
+    fn add(&mut self, m: &Facts) {
+        self.messages += 1;
+        self.bytes += m.size;
+        if let Some(r) = m.received {
+            self.first = Some(self.first.map_or(r, |f| f.min(r)));
+            self.last = Some(self.last.map_or(r, |l| l.max(r)));
+        }
+        *self
+            .senders
+            .entry(m.from.clone().unwrap_or_else(|| "(no sender)".into()))
+            .or_default() += 1;
+    }
+
+    fn stat(self, row: usize, name: &str, dest: &Dest) -> RowStat {
+        let mut senders: Vec<(String, u64)> = self.senders.into_iter().collect();
+        senders.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        senders.truncate(5);
+        RowStat {
+            row,
+            name: name.to_owned(),
+            kind: dest.kind().into(),
+            target: dest.target(),
+            folder: dest.folder(),
+            messages: self.messages,
+            bytes: self.bytes,
+            first: self.first.map(dates::day),
+            last: self.last.map(dates::day),
+            top_senders: senders,
+            alone: self.alone,
+        }
+    }
+}
+
+/// The row (0-based) that took each message, by message id; none when no row did.
+pub type Decisions = Vec<(i64, Option<usize>)>;
+
+/// What the table decides, without writing anything: the report and the row that took each message.
+pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport, Decisions)> {
+    let all = facts(store)?;
+    let mut accs: Vec<Acc> = table.rows.iter().map(|_| Acc::default()).collect();
+    let mut rest = Acc::default();
+    let mut decisions: Decisions = Vec::with_capacity(all.len());
+    let mut warnings = Vec::new();
+    let mut folders: BTreeMap<String, (String, u64, u64)> = BTreeMap::new();
+    let mut oversize = 0u64;
+    for m in &all {
+        let mut taken: Option<usize> = None;
+        for (i, row) in table.rows.iter().enumerate() {
+            if row.cond.matches(m) {
+                accs[i].alone += 1;
+                taken.get_or_insert(i);
+            }
+        }
+        match taken {
+            Some(i) => accs[i].add(m),
+            None => rest.add(m),
+        }
+        decisions.push((m.id, taken));
+        let dest = table.dest(taken);
+        if let Some(folder) = dest.folder() {
+            let e = folders
+                .entry(folder.to_lowercase())
+                .or_insert((folder, 0, 0));
+            e.1 += 1;
+            e.2 += m.size;
+            if limits.max_message_size.is_some_and(|max| m.size > max) {
+                oversize += 1;
+            }
+        }
+    }
+    let mut totals = Totals::default();
+    let mut rows = Vec::new();
+    for (i, (row, acc)) in table.rows.iter().zip(accs).enumerate() {
+        if acc.messages == 0 && acc.alone == 0 {
+            warnings.push(format!("row {} `{}` matches no message", i + 1, row.name));
+        } else if acc.messages == 0 {
+            warnings.push(format!(
+                "row {} `{}` is shadowed: the {} messages it would take are taken by rows above it",
+                i + 1,
+                row.name,
+                acc.alone
+            ));
+        }
+        rows.push(acc.stat(i + 1, &row.name, &row.dest));
+    }
+    let unmatched = rest.stat(0, "no row takes these", &table.unmatched);
+    for s in rows.iter().chain(std::iter::once(&unmatched)) {
+        totals.messages += s.messages;
+        totals.bytes += s.bytes;
+        match s.kind.as_str() {
+            "to" | "role" => {
+                totals.to_fetch_messages += s.messages;
+                totals.to_fetch_bytes += s.bytes;
+            }
+            "leave" => {
+                totals.left_messages += s.messages;
+                totals.left_bytes += s.bytes;
+            }
+            _ => {
+                totals.review_messages += s.messages;
+                totals.review_bytes += s.bytes;
+            }
+        }
+    }
+    let tags: Vec<&String> = folders
+        .values()
+        .map(|(f, _, _)| f)
+        .filter(|f| f.as_str() != "INBOX" && !ROLES.contains(&f.as_str()))
+        .collect();
+    if let Some(max) = limits.max_mailboxes
+        && tags.len() as u64 > max
+    {
+        warnings.push(format!(
+            "{} folders would be created but the target allows {max}",
+            tags.len()
+        ));
+    }
+    if oversize > 0 {
+        warnings.push(format!(
+            "{oversize} kept messages are larger than the target's limit and would be refused"
+        ));
+    }
+    let unfinished: i64 = store
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM folders WHERE done = 0 AND read = 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if unfinished > 0 {
+        warnings.push(format!(
+            "{unfinished} folders were not read to the end by the survey: these counts are partial"
+        ));
+    }
+    if table.unmatched == Dest::Review && unmatched.messages > 0 {
+        warnings.push(format!(
+            "{} messages are taken by no row and wait in review: nothing is imported for them",
+            unmatched.messages
+        ));
+    }
+    let report = SortReport {
+        table_hash: table.hash.clone(),
+        recorded: false,
+        rows,
+        unmatched,
+        totals,
+        folders: {
+            // the inbox first, then the special folders, then the folders the plus parts make
+            let mut all: Vec<(String, u64, u64)> = folders.into_values().collect();
+            all.sort_by_key(|(f, _, _)| {
+                let rank = if f == "INBOX" {
+                    0
+                } else if ROLES.contains(&f.as_str()) {
+                    1
+                } else {
+                    2
+                };
+                (rank, f.to_lowercase())
+            });
+            all
+        }
+        .into_iter()
+        .map(|(folder, messages, bytes)| FolderPlan {
+            folder,
+            messages,
+            bytes,
+        })
+        .collect(),
+        warnings,
+    };
+    Ok((report, decisions))
+}
+
+/// Shows what the table would do. Nothing is written, not even to the inventory.
+pub fn dry_run(store: &Store, table: &Table, limits: &Limits) -> Result<SortReport> {
+    Ok(plan(store, table, limits)?.0)
+}
+
+/// Decides every message and records the outcomes in the inventory (replacing earlier ones) in one
+/// transaction, so a message never has two outcomes and a failed run leaves the old ones.
+pub fn record(store: &mut Store, table: &Table, limits: &Limits) -> Result<SortReport> {
+    let (mut report, decisions) = plan(store, table, limits)?;
+    let tx = store.db_mut().transaction().map_err(sql)?;
+    tx.execute("DELETE FROM outcomes", []).map_err(sql)?;
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO outcomes(message, row, kind, target, folder) VALUES(?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(sql)?;
+        for (id, taken) in &decisions {
+            let dest = table.dest(*taken);
+            insert
+                .execute(rusqlite::params![
+                    id,
+                    taken.map(|i| i as i64 + 1),
+                    dest.kind(),
+                    dest.target(),
+                    dest.folder()
+                ])
+                .map_err(sql)?;
+        }
+    }
+    for (key, value) in [
+        ("table_hash", table.hash.clone()),
+        ("sorted", now().to_string()),
+    ] {
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![key, value],
+        )
+        .map_err(sql)?;
+    }
+    tx.commit().map_err(sql)?;
+    report.recorded = true;
+    Ok(report)
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn what(s: &RowStat) -> String {
+    match s.kind.as_str() {
+        "to" => s.target.clone(),
+        "role" => format!("role {}", s.target),
+        "leave" => "leave (not kept)".into(),
+        _ => "review (nothing imported)".into(),
+    }
+}
+
+/// The dry run as tables for the operator.
+pub fn render(r: &SortReport) -> String {
+    let mut rows = vec![
+        [
+            "#", "row", "messages", "size", "first", "last", "goes to", "folder",
+        ]
+        .map(String::from)
+        .to_vec(),
+    ];
+    for s in r.rows.iter().chain(std::iter::once(&r.unmatched)) {
+        rows.push(vec![
+            if s.row == 0 {
+                "-".into()
+            } else {
+                s.row.to_string()
+            },
+            s.name.clone(),
+            s.messages.to_string(),
+            human(s.bytes),
+            s.first.clone().unwrap_or_default(),
+            s.last.clone().unwrap_or_default(),
+            what(s),
+            s.folder.clone().unwrap_or_default(),
+        ]);
+    }
+    let t = &r.totals;
+    let mut out = String::new();
+    out.push_str(if r.recorded {
+        "outcomes recorded in the inventory\n\n"
+    } else {
+        "dry run: nothing is written\n\n"
+    });
+    out.push_str(&table(&rows, &[2, 3]));
+    out.push_str(&format!(
+        "\n{} messages ({}): {} to fetch ({}), {} left ({}), {} in review ({})\n",
+        t.messages,
+        human(t.bytes),
+        t.to_fetch_messages,
+        human(t.to_fetch_bytes),
+        t.left_messages,
+        human(t.left_bytes),
+        t.review_messages,
+        human(t.review_bytes)
+    ));
+    if !r.folders.is_empty() {
+        let mut rows = vec![
+            ["folder of the target", "messages", "size"]
+                .map(String::from)
+                .to_vec(),
+        ];
+        rows.extend(
+            r.folders
+                .iter()
+                .map(|f| vec![f.folder.clone(), f.messages.to_string(), human(f.bytes)]),
+        );
+        out.push('\n');
+        out.push_str(&table(&rows, &[1, 2]));
+    }
+    let mut rows = vec![
+        ["#", "row", "most messages from"]
+            .map(String::from)
+            .to_vec(),
+    ];
+    for s in r.rows.iter().chain(std::iter::once(&r.unmatched)) {
+        if s.messages == 0 {
+            continue;
+        }
+        rows.push(vec![
+            if s.row == 0 {
+                "-".into()
+            } else {
+                s.row.to_string()
+            },
+            s.name.clone(),
+            s.top_senders
+                .iter()
+                .map(|(a, n)| format!("{a} ({n})"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ]);
+    }
+    out.push('\n');
+    out.push_str(&table(&rows, &[]));
+    for w in &r.warnings {
+        out.push_str(&format!("warning: {w}\n"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::headers;
+
+    const ME: &[&str] = &["me@example.org"];
+
+    fn addresses() -> Vec<String> {
+        ME.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn parse(text: &str) -> Result<Table> {
+        Table::parse(text, &addresses())
+    }
+
+    fn err(text: &str) -> String {
+        parse(text).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn globs_match_case_blind_with_star_and_question_mark() {
+        assert!(glob("*@shop.example.com", "News@Shop.Example.com"));
+        assert!(glob("*+shop@*", "me+shop@example.org"));
+        assert!(glob("a?c", "abc"));
+        assert!(!glob("a?c", "ac"));
+        assert!(glob("*", ""));
+        assert!(!glob("shop", "shop@x"));
+        assert!(glob("[gmail]/spam", "[Gmail]/Spam"));
+    }
+
+    #[test]
+    fn a_table_needs_exactly_one_destination_per_row() {
+        assert!(err("version = 1\n[[row]]\nname = \"x\"\n").contains("exactly one"));
+        assert!(
+            err("version = 1\n[[row]]\nname = \"x\"\nleave = true\nreview = true\n")
+                .contains("exactly one")
+        );
+        assert!(err("version = 1\n[[row]]\nname = \"x\"\nleave = false\n").contains("`= true`"));
+        assert!(parse("version = 1\n[[row]]\nname = \"x\"\nleave = true\n").is_ok());
+    }
+
+    #[test]
+    fn an_address_must_belong_to_the_target_and_give_a_usable_folder() {
+        let row = |to: &str| format!("version = 1\n[[row]]\nname = \"x\"\nto = \"{to}\"\n");
+        assert!(parse(&row("me+shop@example.org")).is_ok());
+        assert!(parse(&row("Me@Example.org")).is_ok());
+        assert!(err(&row("you+shop@example.org")).contains("not an address of the target"));
+        assert!(err(&row("me+a/b@example.org")).contains("cannot be a folder name"));
+        assert!(err(&row("me+@example.org")).contains("empty"));
+        assert!(err(&row("me+Sent@example.org")).contains("keeps for itself"));
+        assert!(err(&row("me+INBOX@example.org")).contains("keeps for itself"));
+        assert!(parse(&row("me+sentry@example.org")).is_ok());
+        assert!(err(&row("not an address")).contains("must be an address"));
+        let long = "x".repeat(256);
+        assert!(err(&row(&format!("me+{long}@example.org"))).contains("at most 255"));
+        assert!(parse(&row("me+bdsm.dating@example.org")).is_ok());
+    }
+
+    #[test]
+    fn two_folders_that_differ_only_by_case_are_refused() {
+        let text = "version = 1\n[[row]]\nname = \"a\"\nto = \"me+Shop@example.org\"\n[[row]]\nname = \"b\"\nto = \"me+shop@example.org\"\n";
+        assert!(err(text).contains("differs only by case"));
+        let same = "version = 1\n[[row]]\nname = \"a\"\nto = \"me+shop@example.org\"\n[[row]]\nname = \"b\"\nto = \"me+shop@example.org\"\n";
+        assert!(parse(same).is_ok());
+    }
+
+    #[test]
+    fn unknown_keys_roles_versions_and_dates_are_errors_that_do_not_echo_values() {
+        assert!(
+            err("version = 1\n[[row]]\nname = \"x\"\nleave = true\nwhen = { colour = 1 }\n")
+                .contains("line")
+        );
+        assert!(err("version = 2\n").contains("version 2"));
+        assert!(err("version = 1\nunmatched = \"drop\"\n").contains("`review` or `leave`"));
+        assert!(
+            err("version = 1\n[[row]]\nname = \"x\"\nrole = \"inbox\"\n").contains("not one of")
+        );
+        assert!(
+            err("version = 1\n[[row]]\nname = \"x\"\nleave = true\nwhen = { before = \"2021\" }\n")
+                .contains("YYYY-MM-DD")
+        );
+        assert!(
+            err("version = 1\n[[row]]\nname = \"x\"\nleave = true\nwhen = { from = [\"\"] }\n")
+                .contains("empty value")
+        );
+        assert!(
+            Table::parse("version = 1\n", &[])
+                .unwrap_err()
+                .to_string()
+                .contains("no address")
+        );
+    }
+
+    fn facts_of(from: &str) -> Facts {
+        Facts {
+            from: Some(from.into()),
+            from_domain: Some(from.rsplit('@').next().unwrap().into()),
+            from_group: Some(headers::registrable(from.rsplit('@').next().unwrap())),
+            size: 100,
+            received: Some(dates::parse_internaldate("18-Mar-2024 12:00:00 +0000").unwrap()),
+            ..Facts::default()
+        }
+    }
+
+    #[test]
+    fn conditions_are_and_between_keys_and_or_inside_a_list() {
+        let t = parse(
+            "version = 1\n[[row]]\nname = \"a\"\nleave = true\nwhen = { from_domain = [\"example.com\", \"example.net\"], list_unsubscribe = true, after = \"2024-01-01\", before = \"2025-01-01\", larger_than = 50 }\n",
+        )
+        .unwrap();
+        let c = &t.rows[0].cond;
+        let mut m = facts_of("news@shop.example.com");
+        m.list_unsubscribe = true;
+        assert!(c.matches(&m), "the registrable domain matches");
+        m.list_unsubscribe = false;
+        assert!(!c.matches(&m));
+        m.list_unsubscribe = true;
+        m.received = Some(dates::parse_internaldate("18-Mar-2023 12:00:00 +0000").unwrap());
+        assert!(!c.matches(&m), "too early");
+        m.received = None;
+        assert!(!c.matches(&m), "no date, no match");
+        m.received = Some(dates::parse_internaldate("18-Mar-2024 12:00:00 +0000").unwrap());
+        m.size = 50;
+        assert!(!c.matches(&m), "larger_than is strict");
+        m.size = 51;
+        assert!(c.matches(&m));
+        assert!(!c.matches(&facts_of("a@other.org")));
+    }
+
+    #[test]
+    fn recipients_plus_parts_labels_and_folders_match_the_inventory_columns() {
+        let t = parse(
+            "version = 1\n[[row]]\nname = \"a\"\nleave = true\nwhen = { recipient = \"*+shop@*\", plus = [\"shop\"], label = \"\\\\Inbox\", folder = [\"[gmail]/all mail\"] }\n",
+        )
+        .unwrap();
+        let mut m = facts_of("a@x.example");
+        m.recipients = vec![("me+shop@example.org".into(), Some("shop".into()))];
+        m.labels = vec!["\\inbox".into()];
+        m.folder = "[Gmail]/All Mail".into();
+        assert!(t.rows[0].cond.matches(&m));
+        m.recipients = vec![("me@example.org".into(), None)];
+        assert!(!t.rows[0].cond.matches(&m));
+    }
+
+    #[test]
+    fn the_first_row_that_matches_takes_the_message_and_unmatched_is_review_by_default() {
+        let t = parse(
+            "version = 1\n[[row]]\nname = \"one\"\nleave = true\nwhen = { from = \"a@x.example\" }\n[[row]]\nname = \"two\"\nreview = true\nwhen = { from = \"*@x.example\" }\n",
+        )
+        .unwrap();
+        assert_eq!(t.decide(&facts_of("a@x.example")), Some(0));
+        assert_eq!(t.decide(&facts_of("b@x.example")), Some(1));
+        assert_eq!(t.decide(&facts_of("c@y.example")), None);
+        assert_eq!(t.dest(None), &Dest::Review);
+        assert_eq!(t.hash.len(), 64);
+    }
+}

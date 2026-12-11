@@ -26,6 +26,7 @@ pub mod mbox;
 pub mod receipt;
 pub mod report;
 pub mod secret;
+pub mod sorting;
 pub mod survey;
 pub mod utf7;
 pub mod verify;

@@ -11,6 +11,7 @@ mod fake_imap;
 mod inventory;
 #[cfg(unix)]
 mod real;
+mod sorting;
 mod stalwart;
 mod support;
 mod survey;
