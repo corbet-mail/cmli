@@ -154,6 +154,33 @@ The file holds the addresses of the owner's correspondents: it is private data a
   the length of the top tables (200 by default) and `--json` prints the same as data.
 * The survey prints what the run cost the source: bytes read, commands sent, seconds.
 
+## A sorted run
+
+A job with a `[sorting]` table runs on the sorter's outcomes instead of copying the whole account:
+
+1. **Fetch.** Only the messages whose outcome is an address or a special folder are read from the source, once,
+   with `BODY.PEEK`, from folders opened read-only (`EXAMINE`), in commands of at most 200 messages or 8 MiB. Each
+   is written into the staging tree (`[archive] staging`, by default the archive's path with `.maildir`
+   added) and recorded in the inventory with its SHA-256. The run refuses a folder whose UIDVALIDITY changed since
+   the survey, and counts a kept message that the source no longer has as vanished instead of asking again.
+   A run that is stopped (the provider's wall ends it with status 75) goes on with what is missing; a file that is
+   missing or cut short is fetched again; nothing is fetched twice.
+2. **Import.** The engine reads the staging tree, a Maildir++ tree: the inbox is the tree's own `cur/`, every other
+   folder a directory `.name`. A dot inside a plus part is written `&AC4-` so that it is one folder name and not a
+   level of the hierarchy, and every name is in modified UTF-7. The special folders carry the engine's own names
+   (`Sent`, `Drafts`, `Archive`, `Trash`, `Junk`), which it maps to the target's special folders. A file is named
+   after the arrival time (the engine reads it as the message's date), the place at the source and the flags
+   (`S` read, `R` answered, `F` flagged, `D` draft, `P` forwarded); `\Deleted` is not carried over.
+3. **Export.** The engine's export into the target, as for any other run. Imported mail does not pass through the
+   target's delivery rules.
+
+`run --dry-run` shows what is left to fetch (messages, size, source folders, staging directories) and writes
+nothing, opens no connection and starts nothing. `run` refuses when the inventory holds no outcomes, when they
+were made with another version of the table, when the survey did not finish a folder, or when messages were added
+by a later survey and not sorted yet. The staging tree is never emptied by this tool; its path must not change
+between runs because the engine records it. A sorted run reads an IMAP source; Takeout and Maildir sources are
+not supported by it yet.
+
 ## What `run` does and does not do
 
 * The copy keeps each message's original date, read/unread state, flags and folder (or labels: one message

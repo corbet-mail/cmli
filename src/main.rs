@@ -237,6 +237,24 @@ fn dispatch(cli: Cli) -> Result<()> {
             for note in &report.skipped {
                 println!("skipped {note}");
             }
+            if let Some(plan) = &report.plan {
+                print!("{}", cmli::fetch::render(plan));
+            }
+            if let Some(f) = &report.fetched {
+                println!(
+                    "fetched {} messages ({} bytes) in {} seconds; {} were already in the staging tree",
+                    f.fetched, f.bytes, f.seconds, f.already
+                );
+                if let Some(t) = &f.traffic {
+                    println!(
+                        "source traffic: {} bytes received, {} bytes sent, {} commands",
+                        t.received, t.sent, t.commands
+                    );
+                }
+            }
+            for note in &report.notes {
+                println!("note: {note}");
+            }
             println!(
                 "import: {}; export: {}",
                 if report.imported { "done" } else { "not run" },

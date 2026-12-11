@@ -111,6 +111,18 @@ CREATE VIEW IF NOT EXISTS his_threads AS
 CREATE VIEW IF NOT EXISTS his_message_ids AS
   SELECT DISTINCT message_id AS message_id FROM messages WHERE sent = 1 AND message_id IS NOT NULL;
 
+-- What a sorted run has fetched: one file per message in the staging tree, kept with its digest so that the
+-- target can be checked against it. `gone` marks a message the source no longer had when it was asked for.
+CREATE TABLE IF NOT EXISTS fetched(
+  message INTEGER PRIMARY KEY,
+  state TEXT NOT NULL,
+  dir TEXT,
+  file TEXT,
+  size INTEGER,
+  sha256 TEXT,
+  uidvalidity INTEGER
+);
+
 -- The sorter's decision for every message: which table row took it and where it goes.
 CREATE TABLE IF NOT EXISTS outcomes(
   message INTEGER PRIMARY KEY,
