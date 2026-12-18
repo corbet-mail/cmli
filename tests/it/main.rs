@@ -7,6 +7,7 @@
 mod empty;
 #[cfg(unix)]
 mod engine;
+mod extract;
 mod fake_imap;
 mod fetch;
 mod inventory;

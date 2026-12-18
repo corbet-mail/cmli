@@ -16,6 +16,8 @@ around it that makes a mailbox move safe to run once and safe to repeat:
 | `report` | Reads the inventory file (no network) and prints tables: who writes, to which addresses (plus parts included), how much is mail from lists or machines, whom the owner ever wrote to, per year and per label. | available |
 | `sort` | Applies the owner's sorting table to the inventory (no network): every message gets one recorded outcome, an address of the target account (its plus part is a folder), a special folder, left where it is, or review. `--dry-run` shows the effect and writes nothing. | available |
 | `run` | Drives the import (source into a local archive) and the export (archive into the target account) for one job. A rerun converges instead of duplicating; `--dry-run` plans without writing to the target. | available |
+| `extract` | Gets the messages out of what a mail program left on disk (Apple Mail's `.emlx` files, an Outlook for Mac `.olm` archive, a tree of `.eml` files) into one `.eml` file per message, one mbox and a checksum manifest. Reads local files only. | available |
+| `dedupe` | Merges mbox files into one without repeated messages. Reads and writes local files only. | available |
 | `verify` | Compares the source listing, the engine's archive and the target, message by message, and writes a receipt when everything is proven. | available |
 | `empty` | Removes from an IMAP source exactly the messages the receipt proves are in the target. Never part of any default flow; changes nothing unless given the confirmation phrase it prints. | available |
 
@@ -139,6 +141,43 @@ the folders the kept mail needs, the senders behind each row and warnings: rows 
 behind an earlier row, the target's folder and size limits, and the messages waiting in review. Without
 `--dry-run` the same decision is recorded in the inventory, one outcome per message, together with the hash of the
 table; the next `sort` replaces the outcomes in one transaction.
+
+## Mail that is only on a disk: `extract` and `dedupe`
+
+`survey`, `sort` and `run` read a mail server or a mailbox tree. When the only copy of old mail is what a mail
+program left on a disk, `extract` turns it into plain files first:
+
+```
+cmli extract apple-mail <account-dir> --out <dir> [--domain example.org]...
+cmli extract olm        <archive.olm>  --out <dir> [--domain example.org]...
+cmli extract eml        <tree>         --out <dir> [--domain example.org]...
+cmli dedupe --out merged.mbox first.mbox second.mbox ...
+```
+
+| Kind | Reads | Notes |
+|---|---|---|
+| `apple-mail` | Every `.emlx` file below an Apple Mail account directory | The byte count line and the trailing property list are dropped; the message is written as it is. Files named `*.partial.emlx` (never fully downloaded) are skipped. The folder is the nearest `*.mbox` directory. |
+| `olm` | An Outlook for Mac `.olm` archive (a ZIP of one XML file per message) | When the XML holds the complete RFC 822 text it is taken as it is. Otherwise the message is rebuilt from the XML fields and carries the header `X-Cmli-Rebuilt: olm`, so a rebuilt message is never mistaken for an original. The field names are the ones the earlier script used; not checked against a real archive. |
+| `eml` | Every `*.eml` file below a directory | For a cache that keeps complete messages among other files (forwarded mail inside an attachment store, an export folder). |
+
+The output directory must be new or empty (a rerun into a used directory is refused) and receives:
+
+| Path | Content |
+|---|---|
+| `eml/<folder>__<name>.eml` | One file per kept message, the bytes exactly as found (never parsed and written again). Names hold letters, digits, `.`, `_`, `-`; equal names get `-2`, `-3`. |
+| `extracted.mbox` (`--mbox-name`) | The same messages in one mbox (`mboxrd` quoting), in the order found. It is a valid `takeout` source for a job. |
+| `manifest.sha256` | `sha256sum`-format lines for every `.eml` file; `sha256sum -c manifest.sha256` inside the directory checks it. |
+
+* `--domain` (repeatable, `@` optional, case-blind) keeps only messages that have an address of exactly that
+  domain in `From`, `To`, `Cc`, `Bcc`, `Reply-To`, `Sender` or `Return-Path`. Subdomains do not match.
+* An input that is not a message (a damaged file, a half-downloaded one) is named in the report, never
+  quoted; everything else is still written and the exit status is 1. `--json` prints the report as data.
+* The inputs are never changed, and nothing is sent anywhere.
+
+`dedupe` reads the mbox files in the order given and writes the first copy of every message. Two messages are
+the same when their Message-ID is the same; without a Message-ID, when sender, date, subject and the first
+2000 bytes of the body (as stored, line endings ignored) are the same. It writes a new file only (an existing
+output is refused, a failed run leaves nothing behind) and reports how many messages each input added.
 
 ## What `survey` keeps and `report` shows
 

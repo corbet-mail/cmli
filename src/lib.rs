@@ -13,9 +13,11 @@
 
 pub mod archive;
 pub mod dates;
+pub mod dedupe;
 pub mod empty;
 pub mod engine;
 pub mod error;
+pub mod extract;
 pub mod fetch;
 pub mod headers;
 pub mod imap;

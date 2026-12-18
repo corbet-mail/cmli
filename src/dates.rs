@@ -33,6 +33,29 @@ pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// A time as the `From ` line of an mbox file writes it: `Mon Mar 18 12:00:00 2024` (UTC).
+pub fn asctime(epoch: i64) -> String {
+    const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    let days = epoch.div_euclid(86_400);
+    let secs = epoch.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{} {} {d:2} {:02}:{:02}:{:02} {y}",
+        WEEKDAYS[days.rem_euclid(7) as usize],
+        MONTH_NAMES[(m - 1) as usize],
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+/// A time as a `Date:` header writes it, in UTC: `Mon, 18 Mar 2024 12:00:00 +0000`.
+pub fn rfc2822(epoch: i64) -> String {
+    let a = asctime(epoch);
+    let w: Vec<&str> = a.split_whitespace().collect();
+    format!("{}, {} {} {} {} +0000", w[0], w[2], w[1], w[4], w[3])
+}
+
 /// `2024-03-18` for a time in seconds since the epoch.
 pub fn day(epoch: i64) -> String {
     let (y, m, d) = civil_from_days(epoch.div_euclid(86_400));
@@ -42,6 +65,10 @@ pub fn day(epoch: i64) -> String {
 pub fn year(epoch: i64) -> i64 {
     civil_from_days(epoch.div_euclid(86_400)).0
 }
+
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 fn month(word: &str) -> Option<i64> {
     let lower = word.get(..3)?.to_ascii_lowercase();
@@ -153,5 +180,14 @@ mod tests {
         assert_eq!(parse_rfc2822("Mon, 18 Mar 2024 07:00:00 EST"), Some(a));
         assert_eq!(parse_rfc2822("not a date"), None);
         assert_eq!(year(a), 2024);
+    }
+
+    #[test]
+    fn times_are_written_the_way_mbox_and_mail_headers_want_them() {
+        let t = days_from_civil(2024, 3, 18) * 86_400 + 12 * 3600;
+        assert_eq!(asctime(t), "Mon Mar 18 12:00:00 2024");
+        assert_eq!(rfc2822(t), "Mon, 18 Mar 2024 12:00:00 +0000");
+        assert_eq!(asctime(0), "Thu Jan  1 00:00:00 1970");
+        assert_eq!(parse_rfc2822(&rfc2822(t)), Some(t));
     }
 }
