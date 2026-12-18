@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 
 use clap::{Parser, Subcommand};
+use cmli::dedupe;
 use cmli::empty;
 use cmli::engine;
 use cmli::error::{Result, exit};
+use cmli::extract;
 use cmli::job::Job;
 use cmli::report;
 use cmli::sorting;
@@ -32,8 +34,72 @@ enum EmptyMode {
     Delete,
 }
 
+/// What every `extract` kind takes besides its input.
+#[derive(clap::Args)]
+struct ExtractArgs {
+    /// The directory the results go into: `eml/` (one file per message), the mbox and `manifest.sha256`.
+    /// It must be new or empty.
+    #[arg(long, short)]
+    out: PathBuf,
+    /// Keep only messages with an address of this domain in an address header (From, To, Cc, Bcc, Reply-To,
+    /// Sender, Return-Path). Repeat for several domains; without it everything is kept.
+    #[arg(long = "domain")]
+    domains: Vec<String>,
+    /// The file name of the mbox inside the output directory.
+    #[arg(long, default_value = "extracted.mbox")]
+    mbox_name: String,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum ExtractKind {
+    /// Apple Mail `.emlx` files below an account directory.
+    AppleMail {
+        /// The account directory (it holds the `.mbox` directories).
+        input: PathBuf,
+        #[command(flatten)]
+        args: ExtractArgs,
+    },
+    /// An Outlook for Mac `.olm` archive.
+    Olm {
+        /// The `.olm` file.
+        input: PathBuf,
+        #[command(flatten)]
+        args: ExtractArgs,
+    },
+    /// Every `.eml` file below a directory.
+    Eml {
+        /// The directory.
+        input: PathBuf,
+        #[command(flatten)]
+        args: ExtractArgs,
+    },
+}
+
 #[derive(Subcommand)]
 enum Command {
+    /// Get the messages out of what a mail program left on disk (Apple Mail, an Outlook for Mac archive, a tree
+    /// of `.eml` files) into `.eml` files, one mbox and a checksum manifest. Nothing at the input is changed;
+    /// the mbox can be the `takeout` source of a job.
+    Extract {
+        #[command(subcommand)]
+        kind: ExtractKind,
+    },
+    /// Merge mbox files into one mbox without repeated messages (same Message-ID, or the same sender, date,
+    /// subject and start of the body). The first copy wins. The output file must not exist.
+    Dedupe {
+        /// The mbox to write.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+        /// The mbox files to read, in order.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+    },
     /// Read the source and report what an import would carry. Writes nothing anywhere.
     Survey {
         /// The job file.
@@ -120,6 +186,55 @@ fn main() -> ExitCode {
 
 fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Extract { kind } => {
+            let (input, args) = match &kind {
+                ExtractKind::AppleMail { input, args }
+                | ExtractKind::Olm { input, args }
+                | ExtractKind::Eml { input, args } => (input, args),
+            };
+            let mut sink = extract::Sink::create(
+                &args.out,
+                &extract::Options {
+                    domains: args.domains.clone(),
+                    mbox_name: args.mbox_name.clone(),
+                },
+            )?;
+            match kind {
+                ExtractKind::AppleMail { .. } => extract::apple::run(input, &mut sink)?,
+                ExtractKind::Olm { .. } => extract::olm::run(input, &mut sink)?,
+                ExtractKind::Eml { .. } => extract::eml::run(input, &mut sink)?,
+            }
+            let report = sink.finish()?;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| cmli::error::Error::Io(e.to_string()))?
+                );
+            } else {
+                print!("{}", report.render(&args.domains));
+            }
+            if report.unreadable > 0 {
+                return Err(cmli::error::Error::Io(format!(
+                    "{} inputs could not be read as messages (everything else was written)",
+                    report.unreadable
+                )));
+            }
+            Ok(())
+        }
+        Command::Dedupe { out, json, inputs } => {
+            let report = dedupe::run(&out, &inputs)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| cmli::error::Error::Io(e.to_string()))?
+                );
+            } else {
+                print!("{}", report.render());
+            }
+            Ok(())
+        }
         Command::Survey { job, json } => {
             let job = Job::load(&job)?;
             let s = survey::run(&job)?;
