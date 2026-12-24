@@ -84,10 +84,13 @@ pub(super) fn patient<T>(mut once: impl FnMut() -> cmll::Result<T>) -> cmll::Res
     loop {
         match once() {
             Err(cmll::Error::Status {
-                status: status @ (429 | 503),
+                status,
                 problem,
                 retry_after,
-            }) => {
+            }) if matches!(status, 429 | 503)
+                // too many at once, as after a run that was killed: its requests still count
+                || status == 400 && problem.as_deref().is_some_and(|p| p.ends_with(":limit")) =>
+            {
                 let wait = retry_after.unwrap_or(Duration::from_secs(5));
                 if waited + wait > LONGEST_WAIT {
                     return Err(cmll::Error::Status {
@@ -108,9 +111,10 @@ pub(super) fn patient<T>(mut once: impl FnMut() -> cmll::Result<T>) -> cmll::Res
 fn refused(e: &cmll::Error) -> Option<String> {
     match e {
         cmll::Error::Status {
-            status: status @ (400 | 413 | 415 | 422),
+            status: status @ (413 | 415 | 422),
             ..
         } => Some(format!("upload answered {status}")),
+        cmll::Error::Limit(_) => Some("larger than an upload may be".into()),
         _ => None,
     }
 }

@@ -8,13 +8,17 @@
 
 use super::target::{Held, Target, digests, every_email, held, target};
 use super::transfer::Message;
-use super::{Key, key, sql, utc};
+use super::{Key, LONGEST_WAIT, key, sql, utc};
 use crate::error::{Error, Result};
 use crate::inventory::Store;
 use crate::sorting::{Item, Work};
 use cmll::AccountId;
 use rusqlite::params;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// An account in which nothing changes for this long is not being imported into.
+const REST: Duration = Duration::from_secs(10);
 
 /// One message that was about to be imported.
 struct Open {
@@ -116,11 +120,20 @@ fn resume_account(store: &mut Store, t: &Target, name: &str, rows: &[&Open]) -> 
         since.entry(&o.since).or_default().push(o);
     }
     for (state, rows) in since {
-        let made = made_since(t, &a, state)?;
-        let mut candidates: Vec<Held> = held(&t.client, &a, &made)?
-            .into_iter()
-            .filter(|h| !taken.contains(&h.blob) && rows.iter().any(|o| o.could_be(h)))
-            .collect();
+        let mut rested = false;
+        let mut candidates: Vec<Held> = loop {
+            let made = made_since(t, &a, state)?;
+            let candidates: Vec<Held> = held(&t.client, &a, &made)?
+                .into_iter()
+                .filter(|h| !taken.contains(&h.blob) && rows.iter().any(|o| o.could_be(h)))
+                .collect();
+            // The server may still be at work on the import whose answer nobody waits for any more.
+            if rested || candidates.len() >= rows.len() {
+                break candidates;
+            }
+            at_rest(t, &a)?;
+            rested = true;
+        };
         let blobs: Vec<String> = candidates.iter().map(|h| h.blob.clone()).collect();
         let found = digests(&t.client, &a, &blobs)?;
         for o in rows {
@@ -160,6 +173,21 @@ fn resume_account(store: &mut Store, t: &Target, name: &str, rows: &[&Open]) -> 
     }
     tx.commit().map_err(sql)?;
     Ok(adopted)
+}
+
+/// Waits until nothing has changed in the account for a while.
+fn at_rest(t: &Target, a: &AccountId) -> Result<()> {
+    let state = || Ok::<_, Error>(t.client.get(a, "Email", &[], &[]).map_err(target)?.state);
+    let begun = Instant::now();
+    let (mut last, mut since) = (state()?, Instant::now());
+    while since.elapsed() < REST && begun.elapsed() < LONGEST_WAIT {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = state()?;
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+    }
+    Ok(())
 }
 
 fn made_since(t: &Target, a: &AccountId, state: &str) -> Result<Vec<String>> {
