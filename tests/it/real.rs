@@ -1071,6 +1071,13 @@ fn a_jmap_account_is_surveyed_without_touching_it_and_sorted_as_it_is() {
     assert_eq!(
         rows(
             &inventory,
+            "SELECT DISTINCT CAST(year AS TEXT) FROM messages"
+        ),
+        ["2020"]
+    );
+    assert_eq!(
+        rows(
+            &inventory,
             "SELECT subject FROM messages WHERE subject != 'hello'"
         ),
         ["Your invoice"]
@@ -1112,4 +1119,288 @@ fn a_jmap_account_is_surveyed_without_touching_it_and_sorted_as_it_is() {
         let refused = cmli(&[command], &job);
         assert_eq!(refused.status.code(), Some(2), "{}", show(&refused));
     }
+}
+
+/// Folder to the messages in it (id, flags, arrival), folders without mail left out.
+type Kept = (Option<String>, Vec<String>, Option<String>);
+
+fn contents(server: &Server) -> BTreeMap<String, Vec<Kept>> {
+    server
+        .read(&server.new_account())
+        .into_iter()
+        .filter(|(_, m)| !m.is_empty())
+        .map(|(folder, msgs)| {
+            let mut all: Vec<_> = msgs
+                .into_iter()
+                .map(|m| (m.message_id, m.flags, m.internal_date))
+                .collect();
+            all.sort();
+            (folder, all)
+        })
+        .collect()
+}
+
+fn sizes<T>(c: &BTreeMap<String, Vec<T>>) -> Vec<(&str, usize)> {
+    c.iter().map(|(k, v)| (k.as_str(), v.len())).collect()
+}
+
+fn place_table(server: &Server) -> String {
+    let user = server.new_account().user;
+    let (local, domain) = user.split_once('@').unwrap();
+    let rest = account_table(server).replace(
+        "[[row]]\nname = \"bills\"",
+        "[services]\nshop = [\"shop.example.com\", \"shop.example.net\"]\nbank = [\"bank.example.org\"]\n\
+         [[row]]\nname = \"bills\"",
+    );
+    rest.replace(
+        "[[row]]\nname = \"the rest of the old\"",
+        &format!(
+            "[[row]]\nname = \"old bank\"\nrole = \"archive\"\nwhen = {{ from = \"bank@*\", folder = \"Old/2019\" }}\n\
+             [[row]]\nname = \"unused\"\nto = \"{local}+unused@{domain}\"\nwhen = {{ from = \"nobody@example.org\" }}\n\
+             [[row]]\nname = \"the rest of the old\""
+        ),
+    )
+}
+
+/// A surveyed and sorted account of ten messages, with `[place] from = ["INBOX", "Old"]`.
+fn sorted_account(server: &Server, dir: &TempDir) -> std::path::PathBuf {
+    fill_account(server);
+    let job = account_job(
+        dir,
+        server,
+        &place_table(server),
+        "\n[place]\nfrom = [\"INBOX\", \"Old\"]\n",
+    );
+    for command in ["survey", "sort"] {
+        let done = cmli(&[command], &job);
+        assert!(
+            done.status.success(),
+            "{}\n{}",
+            show(&done),
+            server.log_tail()
+        );
+    }
+    job
+}
+
+fn phrase(shown: &Output) -> String {
+    let text = show(shown);
+    text.split("--confirm \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("the plan names its phrase: {text}"))
+        .to_owned()
+}
+
+const PLACED: &[(&str, usize)] = &[
+    ("Archive", 1),
+    ("INBOX", 2),
+    ("Keep", 1),
+    ("Sent Items", 1),
+    ("money/bills", 1),
+    ("shops/bank", 1),
+    ("shops/shop", 3),
+];
+
+#[test]
+fn place_moves_what_the_table_says_only_when_confirmed_and_can_undo_it() {
+    let Some(tools) = tools("place_moves_what_the_table_says_only_when_confirmed_and_can_undo_it")
+    else {
+        return;
+    };
+    let server = Server::start(&tools);
+    let dir = TempDir::new("real-place");
+    let job = sorted_account(&server, &dir);
+    let before = contents(&server);
+    let folders_before: Vec<String> = server.read(&server.new_account()).into_keys().collect();
+    let journal = dir.path().join("inventory.sqlite.place.journal");
+
+    // the plan changes nothing: no message, no folder, no journal
+    let shown = cmli(&["place"], &job);
+    assert!(
+        shown.status.success(),
+        "{}\n{}",
+        show(&shown),
+        server.log_tail()
+    );
+    let text = show(&shown);
+    assert!(text.contains("8 to move; 1 in place already"), "{text}");
+    assert!(text.contains("1 outside [place] from"), "{text}");
+    assert!(text.contains("shops/shop (to be created)"), "{text}");
+    let wrong = cmli(&["place", "--confirm", "place 8 messages"], &job);
+    assert_eq!(wrong.status.code(), Some(1), "{}", show(&wrong));
+    assert_eq!(contents(&server), before);
+    let folders: Vec<String> = server.read(&server.new_account()).into_keys().collect();
+    assert_eq!(folders, folders_before);
+    assert!(!journal.exists());
+
+    let placed = cmli(&["place", "--confirm", &phrase(&shown)], &job);
+    assert!(
+        placed.status.success(),
+        "{}\n{}",
+        show(&placed),
+        server.log_tail()
+    );
+    assert!(
+        show(&placed).contains("moved 8 messages"),
+        "{}",
+        show(&placed)
+    );
+    let after = contents(&server);
+    assert_eq!(sizes(&after), PLACED, "{after:?}\n{}", show(&placed));
+    // nothing lost, no flag or date changed
+    let all = |c: &BTreeMap<String, Vec<Kept>>| {
+        let mut all: Vec<Kept> = c.values().flatten().cloned().collect();
+        all.sort();
+        all
+    };
+    assert_eq!(all(&after), all(&before));
+    assert!(!server.read(&server.new_account()).contains_key("unused"));
+
+    // the same again finds everything in place
+    let again = cmli(&["place", "--confirm", &phrase(&shown)], &job);
+    assert!(again.status.success(), "{}", show(&again));
+    assert!(
+        show(&again).contains("moved 0 messages; 9 were in place"),
+        "{}",
+        show(&again)
+    );
+    // and a survey of the sorted account has nothing to move either
+    for command in ["survey", "sort"] {
+        assert!(cmli(&[command], &job).status.success());
+    }
+
+    let undo = ["place", "--undo", journal.to_str().unwrap()];
+    let shown = cmli(&undo, &job);
+    assert!(shown.status.success(), "{}", show(&shown));
+    assert!(show(&shown).contains("8 to move back"), "{}", show(&shown));
+    assert_eq!(
+        contents(&server),
+        after,
+        "showing the way back changes nothing"
+    );
+    let phrase = phrase(&shown);
+    let back = cmli(&[undo[0], undo[1], undo[2], "--confirm", &phrase], &job);
+    assert!(
+        back.status.success(),
+        "{}\n{}",
+        show(&back),
+        server.log_tail()
+    );
+    assert_eq!(contents(&server), before);
+}
+
+#[test]
+fn place_finishes_after_an_interruption_and_leaves_alone_what_changed_meanwhile() {
+    let Some(tools) =
+        tools("place_finishes_after_an_interruption_and_leaves_alone_what_changed_meanwhile")
+    else {
+        return;
+    };
+    let server = Server::start(&tools);
+    let dir = TempDir::new("real-place-stop");
+    let job = sorted_account(&server, &dir);
+    let new = server.new_account();
+    // somebody files one message away after the survey
+    server.move_first(&new, "Old", "Keep");
+    let before = contents(&server);
+
+    let loaded = cmli::job::Job::load(&job).unwrap();
+    let run = |confirm: Option<&str>, options: cmli::place::Options| {
+        let mut out = Vec::new();
+        let done = cmli::place::run(&loaded, confirm, options, &mut out);
+        (done, String::from_utf8(out).unwrap())
+    };
+    let (_, shown) = run(None, Default::default());
+    assert!(
+        shown.contains("1 changed folders since the survey"),
+        "{shown}"
+    );
+    let phrase = shown
+        .split("--confirm \"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let mut stop = |_| Err(cmli::error::Error::Io("interrupted".into()));
+    let (stopped, _) = run(
+        Some(phrase),
+        cmli::place::Options {
+            batch: Some(3),
+            after_batch: Some(&mut stop),
+        },
+    );
+    assert!(stopped.is_err());
+    let half = contents(&server);
+    assert_ne!(half, before);
+
+    let (done, text) = run(Some(phrase), Default::default());
+    let done = done.unwrap().unwrap_or_else(|| panic!("{text}"));
+    assert_eq!((done.changed, done.gone), (1, 0), "{text}");
+    assert!(done.moved > 0 && done.moved <= 5, "{done:?}");
+    let after = contents(&server);
+    assert_eq!(after.values().map(Vec::len).sum::<usize>(), 10, "{after:?}");
+    assert_eq!(
+        after["Keep"].len(),
+        2,
+        "the message filed away stays there: {after:?}"
+    );
+
+    // the journal of the first run covers both
+    let journal = dir.path().join("inventory.sqlite.place.journal");
+    let mut out = Vec::new();
+    cmli::place::undo(&loaded, &journal, None, Default::default(), &mut out).unwrap();
+    let shown = String::from_utf8(out).unwrap();
+    let phrase = shown
+        .split("--confirm \"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    cmli::place::undo(
+        &loaded,
+        &journal,
+        Some(phrase),
+        Default::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(contents(&server), before);
+
+    // a change made with an old state is not carried out
+    let client = cmli::account::connect(&loaded.source).unwrap();
+    let ids = client.email_ids().unwrap();
+    let (state, list) = client.emails_by_id(&ids[..1], &["mailboxIds"]).unwrap();
+    let here: std::collections::BTreeSet<String> = list[0]["mailboxIds"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    server.move_first(&new, "Keep", "INBOX");
+    let stale = client.set_mailboxes(&[(&ids[0], &here)], &state).unwrap();
+    assert_eq!(stale, None);
+
+    // a folder of the account that differs only by case from a wanted one stops the plan
+    let user = new.user.clone();
+    let table = std::fs::read_to_string(dir.path().join("table.toml")).unwrap();
+    let (local, domain) = user.split_once('@').unwrap();
+    let changed = table.replace(
+        &format!("to = \"{user}\""),
+        &format!("to = \"{local}+keep@{domain}\""),
+    );
+    assert_ne!(changed, table);
+    dir.write("table.toml", changed);
+    for command in ["survey", "sort"] {
+        assert!(cmli(&[command], &job).status.success());
+    }
+    let refused = cmli(&["place"], &job);
+    assert_eq!(refused.status.code(), Some(1), "{}", show(&refused));
+    assert!(
+        show(&refused).contains("only by case"),
+        "{}",
+        show(&refused)
+    );
 }

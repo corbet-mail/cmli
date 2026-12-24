@@ -424,7 +424,7 @@ pub fn run(job: &Job, opts: &RunOptions, out: &mut dyn Write) -> Result<RunRepor
 }
 
 /// The outcomes in the inventory must be the ones this table gives, over a survey that was read to the end.
-fn check_outcomes(store: &Store, table: &Table) -> Result<()> {
+pub(crate) fn check_outcomes(store: &Store, table: &Table) -> Result<()> {
     let count: i64 = store
         .db()
         .query_row("SELECT COUNT(*) FROM outcomes", [], |r| r.get(0))

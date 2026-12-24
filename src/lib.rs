@@ -29,6 +29,7 @@ pub mod job;
 pub mod maildir;
 pub mod mbox;
 pub mod mime;
+pub mod place;
 pub mod receipt;
 pub mod report;
 pub mod secret;

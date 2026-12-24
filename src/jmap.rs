@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 
-//! A small read-only JMAP client: the target's mailboxes, emails and content digests.
-//! It sends no method that changes anything.
+//! A small JMAP client: the account's mailboxes, emails and content digests. The only methods that change
+//! anything are the two `place` needs, creating a mailbox and setting which mailboxes an email is in.
 
 use crate::error::{Error, Result};
 use crate::secret::Secret;
 use base64::Engine as _;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 const CORE: &str = "urn:ietf:params:jmap:core";
@@ -39,6 +39,8 @@ pub struct Client {
     has_blob: bool,
     /// How many objects one request may carry (the server's own limit, at most 256).
     batch: usize,
+    /// The same for a change.
+    set_batch: usize,
 }
 
 fn target(e: impl std::fmt::Display) -> Error {
@@ -106,7 +108,12 @@ impl Client {
             .as_u64()
             .unwrap_or(256)
             .clamp(1, 256) as usize;
+        let max_set = caps[CORE]["maxObjectsInSet"]
+            .as_u64()
+            .unwrap_or(256)
+            .clamp(1, 256) as usize;
         Ok(Client {
+            set_batch: max_set,
             agent,
             auth,
             api_url,
@@ -116,8 +123,8 @@ impl Client {
         })
     }
 
-    /// One request with a list of method calls; returns the responses in order.
-    fn call(&self, using: &[&str], calls: Value) -> Result<Vec<Value>> {
+    /// One request with a list of method calls; returns the responses in order, errors among them.
+    fn send(&self, using: &[&str], calls: Value) -> Result<Vec<Value>> {
         let body = json!({ "using": using, "methodCalls": calls });
         let mut resp = self
             .agent
@@ -129,7 +136,13 @@ impl Client {
         let responses = v["methodResponses"]
             .as_array()
             .ok_or_else(|| target("the answer holds no methodResponses"))?;
-        for r in responses {
+        Ok(responses.clone())
+    }
+
+    /// The same, where an error among the responses ends the command.
+    fn call(&self, using: &[&str], calls: Value) -> Result<Vec<Value>> {
+        let responses = self.send(using, calls)?;
+        for r in &responses {
             if r[0] == "error" {
                 return Err(target(format!(
                     "the server refused a JMAP call: {} {}",
@@ -138,7 +151,73 @@ impl Client {
                 )));
             }
         }
-        Ok(responses.clone())
+        Ok(responses)
+    }
+
+    /// Creates a mailbox and returns its id.
+    pub fn create_mailbox(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+        role: Option<&str>,
+    ) -> Result<String> {
+        let mut new = json!({"name": name, "parentId": parent, "isSubscribed": true});
+        if let Some(role) = role {
+            new["role"] = json!(role);
+        }
+        let r = self.call(
+            &[CORE, MAIL],
+            json!([["Mailbox/set", {"accountId": self.account_id, "create": {"new": new}}, "c"]]),
+        )?;
+        r[0][1]["created"]["new"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                let why = &r[0][1]["notCreated"]["new"];
+                target(format!(
+                    "the folder `{name}` could not be created: {} {}",
+                    why["type"].as_str().unwrap_or("no reason given"),
+                    why["description"].as_str().unwrap_or("")
+                ))
+            })
+    }
+
+    /// Puts each email into exactly the given mailboxes, provided the account's emails are still at `state`
+    /// (`ifInState`). Returns the ids the server changed, or none at all when the state has moved on.
+    pub fn set_mailboxes(
+        &self,
+        updates: &[(&str, &BTreeSet<String>)],
+        state: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let update: serde_json::Map<String, Value> = updates
+            .iter()
+            .map(|(id, mailboxes)| {
+                let within: serde_json::Map<String, Value> = mailboxes
+                    .iter()
+                    .map(|m| (m.clone(), Value::Bool(true)))
+                    .collect();
+                ((*id).to_owned(), json!({ "mailboxIds": within }))
+            })
+            .collect();
+        let r = self.send(
+            &[CORE, MAIL],
+            json!([["Email/set", {"accountId": self.account_id, "ifInState": state, "update": update}, "s"]]),
+        )?;
+        if r[0][0] == "error" {
+            if r[0][1]["type"] == "stateMismatch" {
+                return Ok(None);
+            }
+            return Err(target(format!(
+                "the server refused a JMAP call: {}",
+                r[0][1]["type"].as_str().unwrap_or("error")
+            )));
+        }
+        Ok(Some(
+            r[0][1]["updated"]
+                .as_object()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default(),
+        ))
     }
 
     pub fn mailboxes(&self) -> Result<Vec<TargetMailbox>> {
@@ -205,7 +284,7 @@ impl Client {
 
     /// How many objects one request may carry.
     pub fn batch(&self) -> usize {
-        self.batch
+        self.batch.min(self.set_batch)
     }
 
     /// The id of every email of the account, oldest first.

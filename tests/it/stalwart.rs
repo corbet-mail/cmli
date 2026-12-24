@@ -256,6 +256,17 @@ impl Server {
         );
     }
 
+    /// Moves the first message of a folder into another one.
+    pub fn move_first(&self, who: &Account, from: &str, to: &str) {
+        self.imap_session(
+            who,
+            &[
+                format!("SELECT \"{from}\"\r\n"),
+                format!("MOVE 1 \"{to}\"\r\n"),
+            ],
+        );
+    }
+
     /// Sends commands on one session and checks that each is answered `OK`.
     fn imap_session(&self, who: &Account, commands: &[String]) {
         let stream = TcpStream::connect(("127.0.0.1", self.imap)).expect("connect to IMAP");

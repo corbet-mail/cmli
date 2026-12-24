@@ -20,6 +20,7 @@ around it that makes a mailbox move safe to run once and safe to repeat:
 | `carve` | Finds each domain in any binary file, as ASCII and as UTF-16LE, and writes one JSON line per hit with its offset and context. Reads and writes local files only. | available |
 | `dedupe` | Merges mbox files into one without repeated messages. Reads and writes local files only. | available |
 | `verify` | Compares the source listing, the engine's archive and the target, message by message, and writes a receipt when everything is proven. | available |
+| `place` | Carries the outcomes of `sort` out on a JMAP account: creates the folders, moves the messages, keeps a journal, can undo. Changes nothing without the confirmation phrase it prints. | available |
 | `empty` | Removes from an IMAP source exactly the messages the receipt proves are in the target. Never part of any default flow; changes nothing unless given the confirmation phrase it prints. | available |
 
 ## Sources
@@ -293,6 +294,42 @@ the headers of new messages only, updates the folders of the known ones and drop
 holds; an interrupted survey goes on the same way. `sort` works on such an inventory as on any other. `run`,
 `verify` and `empty` do not apply.
 
+## `place`: sorting mail where it is
+
+```toml
+[sorting]
+table = "/etc/cmli/sorting.toml"
+addresses = ["person@example.net"]
+
+[place]
+from = ["Imported", "INBOX"]      # only messages in or below these folders are moved
+# journal = "/var/tmp/cmli/person.place.journal"   (default: the inventory path with .place.journal)
+```
+
+```
+cmli survey --job account.toml      # a jmap source
+cmli sort   --job account.toml
+cmli place  --job account.toml      # shows the plan and the phrase, changes nothing
+cmli place  --job account.toml --confirm "place 812 messages of person (1f0c9a2b7d4e)"
+```
+
+* Each kept message goes to the folder of its outcome: a plus part is a folder path, no plus part the inbox, a
+  role the account's folder of that role. Missing folders are created, parents first. A folder of the account
+  that differs only by case from a wanted one stops the run.
+* Only messages that were in or below a folder of `from` at the survey are touched. They are taken out of those
+  folders and put into the new one; folders outside `from` that they are also in stay.
+* A message is moved by setting its folders (`Email/set`). Nothing is destroyed, no flag changes, and folders
+  left empty stay.
+* A message whose folders are no longer what the survey saw is left alone and counted. Each change carries the
+  state it was read at (`ifInState`), and every moved message is read back.
+* Before anything moves, the journal holds every move (id, folders before, folders after), readable by its owner
+  only. A run that was interrupted is finished by the same command with the same phrase.
+* `cmli place --job account.toml --undo <journal>` shows the way back and its phrase; with `--confirm` every
+  message that is still where `place` put it goes back into the folders it was in before (before the first move,
+  when `place` moved it more than once in a row). Folders that `place` created stay.
+* One job, one account: `to` takes only addresses of `[sorting] addresses`. After a `place` or an undo, survey
+  again before the next `sort`.
+
 ## A sorted run
 
 A job with a `[sorting]` table runs on the sorter's outcomes instead of copying the whole account:
@@ -408,6 +445,7 @@ Forwarding of new mail from the old address is a setting of the old provider, no
   engine does, so a survey and a run reach the source the same way.
 * cmli keeps every message. It deletes nothing at the source unless `empty` is
   run, and nothing at the target, ever.
+* `place` changes which folders a message of an account is in, and nothing else.
 
 ## Exit status
 

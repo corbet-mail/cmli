@@ -573,3 +573,69 @@ fn a_complete_table_gives_every_message_a_folder() {
         9
     );
 }
+
+#[test]
+fn place_refuses_before_it_connects_when_the_job_or_the_outcomes_are_not_fit() {
+    let dir = TempDir::new("place-refuse");
+    let inventory = dir.path().join("account.sqlite");
+    let table = dir.write(
+        "table.toml",
+        "version = 1\ncomplete = true\nunmatched = \"me+rest@example.org\"\n",
+    );
+    dir.write("pw", "x\n");
+    let job = |extra: &str| {
+        Job::parse(
+            &format!(
+                "[source]\nkind = \"jmap\"\nurl = \"http://127.0.0.1:1\"\nuser = \"me\"\npassword = \"file:{}\"\naccount = \"me\"\n[inventory]\npath = \"{}\"\n[sorting]\ntable = \"{}\"\naddresses = [\"me@example.org\"]\n{extra}",
+                dir.path().join("pw").display(),
+                inventory.display(),
+                table.display()
+            ),
+            "test",
+        )
+        .unwrap()
+    };
+    let place = |job: &Job| {
+        cmli::place::run(job, None, Default::default(), &mut Vec::new())
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(place(&job("")).contains("[place] from"));
+    let ready = job("[place]\nfrom = [\"Old\"]\n");
+    drop(Store::open(Some(&inventory), "jmap:elsewhere").unwrap());
+    assert!(place(&ready).contains("another source"));
+    std::fs::remove_file(&inventory).unwrap();
+    let mut store = Store::open(Some(&inventory), "jmap:http://127.0.0.1:1:me:me").unwrap();
+    assert!(place(&ready).contains("no outcomes"));
+    let folder = store
+        .begin_folder(
+            &cmli::inventory::FolderInfo {
+                name: "Old".into(),
+                read: true,
+                ..Default::default()
+            },
+            0,
+            0,
+            true,
+        )
+        .unwrap();
+    let message = |uid| cmli::inventory::Rec {
+        uid,
+        jmap: Some((format!("m{uid}"), "a".into())),
+        ..Default::default()
+    };
+    store.add_chunk(folder.id, &[message(1)]).unwrap();
+    store.finish_folder(folder.id).unwrap();
+    let parsed = Table::load(&table, &addresses()).unwrap();
+    sorting::record(&mut store, &parsed, &Limits::default()).unwrap();
+    store.add_chunk(folder.id, &[message(2)]).unwrap();
+    store.finish_folder(folder.id).unwrap();
+    assert!(place(&ready).contains("no outcome"));
+    let journal = dir.path().join("none");
+    let e =
+        cmli::place::undo(&ready, &journal, None, Default::default(), &mut Vec::new()).unwrap_err();
+    assert!(e.to_string().contains("no journal"), "{e}");
+
+    let imap = Job::parse(&job_text(&dir, "imap://127.0.0.1:1", "user", ""), "test").unwrap();
+    assert!(place(&imap).contains("jmap source"));
+}

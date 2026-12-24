@@ -8,6 +8,7 @@ use cmli::engine;
 use cmli::error::{Result, exit};
 use cmli::extract;
 use cmli::job::Job;
+use cmli::place;
 use cmli::report;
 use cmli::sorting;
 use cmli::survey;
@@ -196,6 +197,20 @@ enum Command {
         /// The phrase the plan prints. Without it the plan is only shown.
         #[arg(long)]
         confirm: Option<String>,
+    },
+    /// Carry the outcomes of `sort` out on a JMAP account: missing folders are created and messages moved into
+    /// them. Nothing is destroyed and no flag changes. It changes nothing unless it is given the confirmation
+    /// phrase it prints.
+    Place {
+        /// The job file.
+        #[arg(long, short, env = "CMLI_JOB")]
+        job: PathBuf,
+        /// The phrase the plan prints. Without it the plan is only shown.
+        #[arg(long)]
+        confirm: Option<String>,
+        /// Restore the folders from before, as this journal of an earlier run records them.
+        #[arg(long, value_name = "JOURNAL")]
+        undo: Option<PathBuf>,
     },
     /// Copy the source into the target: the import into the archive, then the export. Safe to repeat.
     Run {
@@ -388,6 +403,16 @@ fn dispatch(cli: Cli) -> Result<()> {
             if let Some(done) = done {
                 println!("removed {} messages from the source", done.removed);
             }
+            Ok(())
+        }
+        Command::Place { job, confirm, undo } => {
+            let job = Job::load(&job)?;
+            let out = &mut std::io::stdout();
+            let options = place::Options::default();
+            match undo {
+                Some(journal) => place::undo(&job, &journal, confirm.as_deref(), options, out)?,
+                None => place::run(&job, confirm.as_deref(), options, out)?,
+            };
             Ok(())
         }
         Command::Run { job, dry_run } => {

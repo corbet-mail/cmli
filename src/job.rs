@@ -21,6 +21,8 @@ pub struct Job {
     pub inventory: Inventory,
     /// The sorting table and the target's addresses; needed by `sort` only.
     pub sorting: Option<Sorting>,
+    /// What `place` may touch.
+    pub place: Option<Place>,
     #[serde(default)]
     pub engine: Engine,
     #[serde(default)]
@@ -104,6 +106,15 @@ pub struct Sorting {
     pub addresses: Vec<String>,
     /// Warn when the outcomes need more folders than this. Default: `[limits] max_mailboxes`.
     pub max_mailboxes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Place {
+    /// Folder paths (`a/b`): only messages in or below them are moved.
+    pub from: Vec<String>,
+    /// Where the moves are written down before they are made. Default: the inventory path with `.place.journal`.
+    pub journal: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
