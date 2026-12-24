@@ -332,28 +332,31 @@ from = ["Imported", "INBOX"]      # only messages in or below these folders are 
 ```
 
 ```
-cmli survey --job account.toml      # a jmap source
-cmli sort   --job account.toml
-cmli place  --job account.toml      # shows the plan and the phrase, changes nothing
+cmli place  --job account.toml      # shows the plan and the phrase, moves nothing
 cmli place  --job account.toml --confirm "place 812 messages of person (1f0c9a2b7d4e)"
 ```
 
 * Each kept message goes to the folder of its outcome: a plus part is a folder path, no plus part the inbox, a
   role the account's folder of that role. Missing folders are created, parents first. A folder of the account
   that differs only by case from a wanted one stops the run.
-* Only messages that were in or below a folder of `from` at the survey are touched. They are taken out of those
+* Every `place` reads what is new in the account and sorts it before it plans, so nothing decided earlier is
+  carried out. The plan it shows is kept beside the journal; `--confirm` moves what is in that plan and still
+  holds, and names how many more would move now.
+* Only messages that are in or below a folder of `from`, or in no folder at all, are touched. They are taken out of those
   folders and put into the new one; folders outside `from` that they are also in stay.
 * Within the account a message is moved by setting its folders (`Email/set`): nothing is destroyed, no flag changes, and folders
   left empty stay.
-* A message whose folders are no longer what the survey saw is left alone and counted. Each change carries the
+* The server can give a message another id (when a reply joins two conversations); it is found again by the
+  id of its content. A message whose folders are no longer what was read is left alone and counted. Each change carries the
   state it was read at (`ifInState`), and every moved message is read back.
+* At the end every message handled is looked for again: the run fails when one is in no folder.
 * Before anything moves, the journal holds every move (id, folders before, folders after), readable by its owner
   only. A run that was interrupted is finished by the same command with the same phrase.
 * `cmli place --job account.toml --undo <journal>` shows the way back and its phrase; with `--confirm` every
   message that is still where `place` put it goes back into the folders it was in before (before the first move,
   when `place` moved it more than once in a row). Folders that `place` created stay. Journal lines that cannot be read
-  are counted in the plan and in the summary (one cut line per interrupted run is normal).
-* After a `place` or an undo, survey again before the next `sort`.
+  are counted in the plan and in the summary (one cut line per interrupted run is normal). A renamed folder is
+  still the same folder; one that was removed is made again under its old name.
 
 ### Filing into other accounts of the same server
 

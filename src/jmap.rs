@@ -18,6 +18,14 @@ const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 const BLOB: &str = "urn:ietf:params:jmap:blob";
 
+/// What a change of folders came to.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Updated {
+    pub changed: HashSet<String>,
+    /// `(id, the server's reason)`.
+    pub refused: Vec<(String, String)>,
+}
+
 /// One answer of `Email/changes`.
 #[derive(Debug)]
 pub struct Changes {
@@ -444,12 +452,12 @@ impl Client {
     }
 
     /// Puts each email into exactly the given mailboxes, provided the account's emails are still at `state`
-    /// (`ifInState`). Returns the ids the server changed, or none at all when the state has moved on.
+    /// (`ifInState`). Returns what the server changed and refused, or none at all when the state has moved on.
     pub fn set_mailboxes(
         &self,
         updates: &[(&str, &BTreeSet<String>)],
         state: &str,
-    ) -> Result<Option<Vec<String>>> {
+    ) -> Result<Option<Updated>> {
         let update: serde_json::Map<String, Value> = updates
             .iter()
             .map(|(id, mailboxes)| {
@@ -473,12 +481,16 @@ impl Client {
                 r[0][1]["type"].as_str().unwrap_or("error")
             )));
         }
-        Ok(Some(
-            r[0][1]["updated"]
-                .as_object()
-                .map(|m| m.keys().cloned().collect())
-                .unwrap_or_default(),
-        ))
+        let of = |name: &str| r[0][1][name].as_object().into_iter().flatten();
+        Ok(Some(Updated {
+            changed: of("updated").map(|(id, _)| id.clone()).collect(),
+            refused: of("notUpdated")
+                .map(|(id, why)| {
+                    let why = why["type"].as_str().unwrap_or("no reason given");
+                    (id.clone(), why.to_owned())
+                })
+                .collect(),
+        }))
     }
 
     pub fn mailboxes(&self) -> Result<Vec<TargetMailbox>> {

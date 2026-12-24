@@ -54,6 +54,9 @@ pub(crate) struct Intent {
     pub keep: bool,
     /// The names of the folders it leaves, to make one again that was removed since.
     pub from_paths: Vec<Vec<String>>,
+    /// The id of the original's content: it stays when the server gives the message another id.
+    #[serde(default)]
+    pub blob: String,
 }
 
 /// A line of the journal about a transfer.
@@ -67,6 +70,9 @@ pub(crate) enum Step {
         n: u64,
         new: String,
         existed: bool,
+        /// The id of the copy's content in the account it is in.
+        #[serde(default)]
+        blob: String,
     },
     Done {
         n: u64,
@@ -82,6 +88,7 @@ pub(crate) struct Transfer {
     pub intent: Intent,
     /// The copy's id and whether the account held it already.
     pub copy: Option<(String, bool)>,
+    pub copy_blob: String,
     /// `Some(true)` done, `Some(false)` withdrawn, none while open.
     pub done: Option<bool>,
     /// Left open by an earlier run.
@@ -99,14 +106,21 @@ pub(crate) fn replay(steps: Vec<Step>) -> BTreeMap<u64, Transfer> {
                     Transfer {
                         intent,
                         copy: None,
+                        copy_blob: String::new(),
                         done: None,
                         resumed: false,
                     },
                 );
             }
-            Step::Copied { n, new, existed } => {
+            Step::Copied {
+                n,
+                new,
+                existed,
+                blob,
+            } => {
                 if let Some(t) = all.get_mut(&n) {
                     t.copy = Some((new, existed));
+                    t.copy_blob = blob;
                 }
             }
             Step::Done { n } => {
@@ -192,6 +206,85 @@ fn digests(client: &Client, emails: &[(&String, &Now)]) -> Result<HashMap<String
         .collect())
 }
 
+/// A message that was handled: at the end it lies in a folder of this account.
+#[derive(Debug, Clone)]
+pub(crate) struct Expected {
+    pub account: String,
+    pub id: String,
+    pub blob: String,
+}
+
+/// The emails of an account by the id of their content, listed until the server names nothing new.
+pub(crate) fn by_blob(client: &Client) -> Result<HashMap<String, String>> {
+    let mut since = client.email_state()?;
+    let mut ids = client.email_ids()?;
+    let mut all = HashMap::new();
+    for _ in 0..ATTEMPTS {
+        for chunk in ids.chunks(client.batch()) {
+            let (_, list) = client.emails_by_id(chunk, &["id", "blobId"])?;
+            for e in list {
+                if let (Some(id), Some(blob)) = (e["id"].as_str(), e["blobId"].as_str()) {
+                    all.insert(blob.to_owned(), id.to_owned());
+                }
+            }
+        }
+        match client.email_changes(&since)? {
+            Some(c) if c.created.is_empty() && c.updated.is_empty() && !c.more => break,
+            Some(c) => {
+                since = c.state;
+                ids = c.created;
+                ids.extend(c.updated);
+            }
+            // the server cannot say: list once more
+            None => {
+                since = client.email_state()?;
+                ids = client.email_ids()?;
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// Gives the transfers the ids their messages have now: an id the account no longer knows is looked up by the
+/// id of the content.
+pub(crate) fn follow(
+    accounts: &BTreeMap<String, Client>,
+    transfers: &mut BTreeMap<u64, Transfer>,
+) -> Result<()> {
+    for (name, client) in accounts {
+        let mut held: Vec<(u64, bool, String, String)> = Vec::new();
+        for (n, t) in transfers.iter().filter(|(_, t)| t.done != Some(false)) {
+            if t.done.is_none() && &t.intent.from == name && !t.intent.blob.is_empty() {
+                held.push((*n, false, t.intent.id.clone(), t.intent.blob.clone()));
+            }
+            if let Some((new, _)) = &t.copy
+                && &t.intent.to == name
+                && !t.copy_blob.is_empty()
+            {
+                held.push((*n, true, new.clone(), t.copy_blob.clone()));
+            }
+        }
+        let ids: Vec<String> = held.iter().map(|h| h.2.clone()).collect();
+        let (_, now) = read(client, &ids)?;
+        held.retain(|h| !now.contains_key(&h.2));
+        if held.is_empty() {
+            continue;
+        }
+        let index = by_blob(client)?;
+        for (n, copy, _, blob) in held {
+            let (Some(id), Some(t)) = (index.get(&blob), transfers.get_mut(&n)) else {
+                continue;
+            };
+            if !copy {
+                t.intent.id = id.clone();
+            } else if let Some(c) = &mut t.copy {
+                c.0 = id.clone();
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Writes steps to the journal and has them on disk before it returns.
 pub(crate) type Writer<'a> = dyn FnMut(&[Step]) -> Result<()> + 'a;
 
@@ -209,6 +302,8 @@ pub(crate) struct Mover<'a> {
     /// Copies that belong to a transfer already, per account.
     pub claimed: HashSet<(String, String)>,
     pub counts: Counts,
+    /// What was carried over, to be looked for once everything is done.
+    pub arrived: Vec<Expected>,
     /// The emails of target folders as first seen, by account and folder.
     listed: HashMap<(String, String), HashMap<String, Now>>,
 }
@@ -246,6 +341,7 @@ impl<'a> Mover<'a> {
                 .filter_map(|t| Some((t.intent.to.clone(), t.copy.as_ref()?.0.clone())))
                 .collect(),
             counts: Counts::default(),
+            arrived: Vec::new(),
             listed: HashMap::new(),
         }
     }
@@ -337,11 +433,13 @@ impl<'a> Mover<'a> {
                     had,
                     keep: w.keep,
                     from_paths: w.from_paths,
+                    blob: n.blob.clone(),
                 };
                 self.next += 1;
                 open.push(Transfer {
                     intent,
                     copy: None,
+                    copy_blob: String::new(),
                     done: None,
                     resumed: false,
                 });
@@ -368,12 +466,20 @@ impl<'a> Mover<'a> {
             let same = self.same(&i.to, &i.to_folders, i.size, &i.sha256)?;
             if let Some(new) = same.into_iter().find(|id| !i.had.contains(id)) {
                 self.claimed.insert((i.to.clone(), new.clone()));
+                let (to, n) = (i.to.clone(), i.n);
+                let blob = read(self.client(&to)?, std::slice::from_ref(&new))?
+                    .1
+                    .get(&new)
+                    .map(|c| c.blob.clone())
+                    .unwrap_or_default();
                 steps.push(Step::Copied {
-                    n: i.n,
+                    n,
                     new: new.clone(),
                     existed: false,
+                    blob: blob.clone(),
                 });
                 t.copy = Some((new, false));
+                t.copy_blob = blob;
             }
         }
         if !steps.is_empty() {
@@ -495,11 +601,18 @@ impl<'a> Mover<'a> {
                 }
                 self.claimed
                     .insert((open[k].intent.to.clone(), new.clone()));
+                let blob = read(to, std::slice::from_ref(&new))?
+                    .1
+                    .get(&new)
+                    .map(|c| c.blob.clone())
+                    .unwrap_or_default();
                 steps.push(Step::Copied {
                     n,
                     new: new.clone(),
                     existed,
+                    blob: blob.clone(),
                 });
+                open[k].copy_blob = blob;
                 open[k].copy = Some((new, existed));
             }
             if !steps.is_empty() {
@@ -605,6 +718,13 @@ impl<'a> Mover<'a> {
             if there && (t.intent.keep || !originals.contains_key(&t.intent.id)) {
                 steps.push(Step::Done { n: t.intent.n });
                 self.counts.moved += 1;
+                if let Some((new, _)) = &t.copy {
+                    self.arrived.push(Expected {
+                        account: t.intent.to.clone(),
+                        id: new.clone(),
+                        blob: copies.get(new).map(|c| c.blob.clone()).unwrap_or_default(),
+                    });
+                }
             } else {
                 self.counts.failed += 1;
             }

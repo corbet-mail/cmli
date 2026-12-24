@@ -9,7 +9,11 @@
 //! * without the confirmation phrase it only shows the plan and the phrase;
 //! * only messages that were in or below the folders of `[place] from` at the survey are touched, and only
 //!   those folders are taken away from them;
+//! * every run surveys what is new and sorts before it plans; the plan that was shown is kept, and the
+//!   confirmation moves what is in that plan and still holds;
+//! * a message is followed by the id of its content when the server gives it another id;
 //! * a message whose folders changed since the survey is left alone and counted;
+//! * at the end every message handled is looked for again, and the run fails when one is in no folder;
 //! * a message that goes to another account is also left alone when it is in a folder outside `[place] from`,
 //!   since leaving the account would take it out of that folder too;
 //! * before anything moves, every move is written to a journal (id, folders before, folders after), from which
@@ -24,9 +28,10 @@ use crate::error::{Error, Result};
 use crate::inventory::Store;
 use crate::jmap::{Client, TargetMailbox};
 use crate::job::{Job, SourceKind};
+use crate::sorting;
 use crate::sorting::Table;
 use crate::survey;
-use crate::transfer::{self, Mover, Step, Transfer, Wanted};
+use crate::transfer::{self, Expected, Mover, Step, Transfer, Wanted};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -48,6 +53,9 @@ const ROLE_NAMES: &[(&str, &str)] = &[
     ("trash", "Deleted Items"),
     ("junk", "Junk Mail"),
 ];
+
+/// The folders one account may hold when the job names no limit: what the server allows by default.
+const MAILBOXES: u64 = 250;
 
 /// What is called at a point where a run can be cut off.
 pub type Stop<'a> = dyn FnMut(&str) -> Result<()> + 'a;
@@ -82,6 +90,7 @@ pub struct Done {
 #[derive(Debug, Clone)]
 struct Move {
     id: String,
+    blob: String,
     from: Folders,
     to: Folders,
 }
@@ -259,46 +268,89 @@ fn read_all(client: &Client, ids: &[String]) -> Result<HashMap<String, Folders>>
     Ok(all)
 }
 
-/// Carries the moves out, batch by batch.
-fn apply(client: &Client, moves: &[Move], opts: &mut Options, done: &mut Done) -> Result<()> {
+/// Carries the moves out, batch by batch. `renamed` hears of the moves whose message has another id now,
+/// before they are carried out.
+fn apply(
+    client: &Client,
+    moves: &mut [Move],
+    opts: &mut Options,
+    done: &mut Done,
+    renamed: &mut dyn FnMut(&[Move]) -> Result<()>,
+    arrived: &mut Vec<Expected>,
+) -> Result<()> {
     let size = opts.batch.unwrap_or(usize::MAX).min(client.batch()).max(1);
-    let mut failed = 0u64;
-    for chunk in moves.chunks(size) {
-        let ids: Vec<String> = chunk.iter().map(|m| m.id.clone()).collect();
+    let mut refused: Vec<String> = Vec::new();
+    let mut index: Option<HashMap<String, String>> = None;
+    for chunk in moves.chunks_mut(size) {
         let mut attempt = 0;
         loop {
             attempt += 1;
+            let ids: Vec<String> = chunk.iter().map(|m| m.id.clone()).collect();
             let (state, now) = read(client, &ids)?;
+            // another id now: found again by its content
+            if chunk.iter().any(|m| !now.contains_key(&m.id)) && attempt < ATTEMPTS {
+                let index = match &index {
+                    Some(i) => i,
+                    None => index.insert(transfer::by_blob(client)?),
+                };
+                let mut other = Vec::new();
+                for m in chunk.iter_mut().filter(|m| !now.contains_key(&m.id)) {
+                    if let Some(id) = index.get(&m.blob).filter(|id| **id != m.id) {
+                        m.id = id.clone();
+                        other.push(m.clone());
+                    }
+                }
+                if !other.is_empty() {
+                    renamed(&other)?;
+                    continue;
+                }
+            }
             let mut updates = Vec::new();
+            let mut there = Vec::new();
             let (mut in_place, mut changed, mut gone) = (0, 0, 0);
-            for m in chunk {
+            for m in chunk.iter() {
                 match now.get(&m.id) {
                     None => gone += 1,
-                    Some(f) if *f == m.to => in_place += 1,
+                    Some(f) if *f == m.to => {
+                        in_place += 1;
+                        there.push(m);
+                    }
                     Some(f) if *f == m.from => updates.push((m.id.as_str(), &m.to)),
                     Some(_) => changed += 1,
                 }
             }
             let updated = if updates.is_empty() {
-                Some(Vec::new())
+                Some(Default::default())
             } else {
                 client.set_mailboxes(&updates, &state)?
             };
             let Some(updated) = updated else {
-                if attempt == ATTEMPTS {
+                if attempt >= ATTEMPTS {
                     return Err(Error::Target(
                         "the account changes too fast to move mail safely; run the same command again later".into(),
                     ));
                 }
+                // the state moved: an id may have changed with it
+                index = None;
                 continue;
             };
-            let back = read_all(client, &updated)?;
-            let moved = updates
-                .iter()
-                .filter(|(id, to)| back.get(*id) == Some(*to))
-                .count() as u64;
-            failed += updates.len() as u64 - moved;
-            done.moved += moved;
+            refused.extend(
+                updated
+                    .refused
+                    .iter()
+                    .map(|(id, why)| format!("{id}: {why}")),
+            );
+            // accepted: the check at the end looks where it is
+            for m in chunk.iter() {
+                if updated.changed.contains(&m.id) || there.iter().any(|t| t.id == m.id) {
+                    arrived.push(Expected {
+                        account: String::new(),
+                        id: m.id.clone(),
+                        blob: m.blob.clone(),
+                    });
+                }
+            }
+            done.moved += updated.changed.len() as u64;
             done.in_place += in_place;
             done.changed += changed;
             done.gone += gone;
@@ -308,10 +360,63 @@ fn apply(client: &Client, moves: &[Move], opts: &mut Options, done: &mut Done) -
             after(done.moved)?;
         }
     }
-    if failed > 0 {
+    if !refused.is_empty() {
+        let shown = refused.iter().take(10).cloned().collect::<Vec<_>>();
         return Err(Error::Target(format!(
-            "{failed} messages were not moved as asked (refused by the server, or not found there when read back); {} were",
+            "{} messages were not moved, the server refused them (by id: {}); {} were moved",
+            refused.len(),
+            shown.join(", "),
             done.moved
+        )));
+    }
+    Ok(())
+}
+
+/// Looks for every message that was handled, in a fresh listing: it lies in a folder of its account.
+fn check_arrived(accounts: &BTreeMap<String, Client>, arrived: &[Expected]) -> Result<()> {
+    let mut lost: Vec<&str> = Vec::new();
+    for (name, client) in accounts {
+        let its: Vec<&Expected> = arrived.iter().filter(|e| &e.account == name).collect();
+        if its.is_empty() {
+            continue;
+        }
+        let ids: Vec<String> = its.iter().map(|e| e.id.clone()).collect();
+        let now = read_all(client, &ids)?;
+        let tree: BTreeSet<String> = client.mailboxes()?.into_iter().map(|m| m.id).collect();
+        let lies = |f: &Folders| f.iter().any(|f| tree.contains(f));
+        let mut away: Vec<&Expected> = Vec::new();
+        for e in its {
+            match now.get(&e.id) {
+                Some(f) if lies(f) => {}
+                _ => away.push(e),
+            }
+        }
+        if away.is_empty() {
+            continue;
+        }
+        // the server gives ids anew after much mail has moved: ask again by content
+        let index = transfer::by_blob(client)?;
+        let ids: Vec<String> = away
+            .iter()
+            .filter_map(|e| index.get(&e.blob).cloned())
+            .collect();
+        let now = read_all(client, &ids)?;
+        lost.extend(
+            away.iter()
+                .filter(|e| {
+                    !index
+                        .get(&e.blob)
+                        .and_then(|id| now.get(id))
+                        .is_some_and(lies)
+                })
+                .map(|e| e.id.as_str()),
+        );
+    }
+    if !lost.is_empty() {
+        return Err(Error::Target(format!(
+            "{} of the messages handled are not in a folder of their account (by id: {}): survey again to see them",
+            lost.len(),
+            lost.iter().take(10).copied().collect::<Vec<_>>().join(", ")
         )));
     }
     Ok(())
@@ -327,16 +432,41 @@ struct Head {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Entry {
     id: String,
+    /// The id of the message's content: it stays when the message gets another id.
+    #[serde(default)]
+    blob: String,
     before: Folders,
     after: Folders,
     /// The names of the folders before, to make one again that was removed since.
     before_paths: Vec<Vec<String>>,
+    /// The first move after a way back: it begins a new chain.
+    #[serde(skip)]
+    fresh: bool,
+}
+
+impl Entry {
+    fn key(&self) -> &str {
+        if self.blob.is_empty() {
+            &self.id
+        } else {
+            &self.blob
+        }
+    }
+}
+
+/// The line a way back leaves: the chains of these messages have ended.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ended {
+    ended: Vec<String>,
 }
 
 /// A journal as it was read.
 struct Journal {
     head: Head,
     entries: Vec<Entry>,
+    /// Messages whose chain has ended and that were not moved since.
+    ended: BTreeSet<String>,
     /// The lines about transfers into other accounts.
     steps: Vec<Step>,
     /// Lines that are not a whole entry. One per interrupted writing is normal: a line that was cut off moved
@@ -368,13 +498,17 @@ fn read_journal(path: &Path) -> Result<Option<Journal>> {
     let mut journal = Journal {
         head,
         entries: Vec::new(),
+        ended: BTreeSet::new(),
         steps: Vec::new(),
         unread: 0,
     };
     for line in text.split_inclusive('\n').skip(1) {
         // a line that parses whole counts also without its newline: a cut object never does
-        if let Ok(entry) = serde_json::from_str(line) {
+        if let Ok(mut entry) = serde_json::from_str::<Entry>(line) {
+            entry.fresh = journal.ended.remove(entry.key());
             journal.entries.push(entry);
+        } else if let Ok(end) = serde_json::from_str::<Ended>(line) {
+            journal.ended.extend(end.ended);
         } else if let Ok(step) = serde_json::from_str(line) {
             journal.steps.push(step);
         } else {
@@ -388,17 +522,21 @@ fn read_journal(path: &Path) -> Result<Option<Journal>> {
 /// everything that chain left it in. A move that does not start where an earlier one ended begins a new chain:
 /// somebody had moved the message since.
 fn chains(entries: Vec<Entry>) -> BTreeMap<String, (Entry, Vec<Folders>)> {
-    let mut by_id: BTreeMap<String, (Entry, Vec<Folders>)> = BTreeMap::new();
+    let mut by_key: BTreeMap<String, (Entry, Vec<Folders>)> = BTreeMap::new();
     for e in entries {
         let after = e.after.clone();
-        match by_id.get_mut(&e.id) {
-            Some((_, afters)) if afters.contains(&e.before) => afters.push(after),
+        let key = e.key().to_owned();
+        match by_key.get_mut(&key) {
+            Some((first, afters)) if !e.fresh && afters.contains(&e.before) => {
+                first.id = e.id;
+                afters.push(after);
+            }
             _ => {
-                by_id.insert(e.id.clone(), (e, vec![after]));
+                by_key.insert(key, (e, vec![after]));
             }
         }
     }
-    by_id
+    by_key
 }
 
 /// Adds lines to the journal, which is made with its head line first, and has them on disk before it returns.
@@ -468,15 +606,19 @@ fn json_line(value: &impl Serialize) -> Result<String> {
 
 /// Adds the entries that are not the last thing the journal says about their message.
 fn write_journal(path: &Path, head: &Head, entries: Vec<Entry>) -> Result<()> {
-    let last: HashMap<String, Entry> = read_journal(path)?
-        .map(|j| j.entries)
-        .unwrap_or_default()
+    let (before, ended) = read_journal(path)?
+        .map(|j| (j.entries, j.ended))
+        .unwrap_or_default();
+    let last: HashMap<String, Entry> = before
         .into_iter()
-        .map(|e| (e.id.clone(), e))
+        .map(|mut e| {
+            e.fresh = false;
+            (e.key().to_owned(), e)
+        })
         .collect();
     let lines = entries
         .iter()
-        .filter(|e| last.get(&e.id) != Some(*e))
+        .filter(|e| ended.contains(e.key()) || last.get(e.key()) != Some(*e))
         .map(json_line)
         .collect::<Result<Vec<_>>>()?;
     append(path, head, &lines)
@@ -556,6 +698,7 @@ fn summary(done: &Done, out: &mut dyn Write) -> Result<()> {
 /// One message of the plan.
 struct Planned {
     id: String,
+    blob: String,
     before: Folders,
     account: String,
     spec: Spec,
@@ -564,6 +707,7 @@ struct Planned {
 
 struct Outcome {
     id: String,
+    blob: String,
     before: Folders,
     kind: String,
     row: Option<i64>,
@@ -577,7 +721,7 @@ fn outcomes(store: &Store) -> Result<Vec<Outcome>> {
     let mut st = store
         .db()
         .prepare(
-            "SELECT j.id, j.mailboxes, o.kind, o.row, o.target, o.folder, m.size
+            "SELECT j.id, j.mailboxes, o.kind, o.row, o.target, o.folder, m.size, COALESCE(j.blob, '')
              FROM jmap j JOIN outcomes o ON o.message = j.message JOIN messages m ON m.id = j.message
              WHERE o.kind IN ('to', 'role') ORDER BY j.id",
         )
@@ -589,8 +733,10 @@ fn outcomes(store: &Store) -> Result<Vec<Outcome>> {
                 before: r
                     .get::<_, String>(1)?
                     .split(',')
+                    .filter(|f| !f.is_empty())
                     .map(str::to_owned)
                     .collect(),
+                blob: r.get(7)?,
                 kind: r.get(2)?,
                 row: r.get(3)?,
                 target: r.get(4)?,
@@ -647,6 +793,40 @@ fn clients<'a>(
     Ok(all)
 }
 
+/// The plan that was shown: the confirmation moves what is in it and still holds.
+#[derive(Serialize, Deserialize)]
+struct Shown {
+    phrase: String,
+    table: String,
+    /// Per message: what names it, the account and the folder.
+    moves: BTreeSet<(String, String, String)>,
+}
+
+fn shown_path(journal: &Path) -> PathBuf {
+    let mut name = journal.as_os_str().to_owned();
+    name.push(".shown");
+    PathBuf::from(name)
+}
+
+fn keep_shown(journal: &Path, shown: &Shown) -> Result<()> {
+    let path = shown_path(journal);
+    let io = |e: std::io::Error| Error::Io(format!("the plan {}: {e}", path.display()));
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(io)?;
+    file.write_all(json_line(shown)?.as_bytes()).map_err(io)?;
+    file.sync_all().map_err(io)
+}
+
+fn read_shown(journal: &Path) -> Option<Shown> {
+    serde_json::from_slice(&std::fs::read(shown_path(journal)).ok()?).ok()
+}
+
 /// Writes transfer steps to the journal.
 fn writer<'a>(path: &'a Path, head: &'a Head) -> impl FnMut(&[Step]) -> Result<()> + 'a {
     move |steps| {
@@ -695,12 +875,10 @@ pub fn run(
         })?;
     let sorting = job.sorting()?;
     let table = Table::for_job(sorting)?;
-    let store = Store::open_existing(job.inventory_path()?)?;
-    if store.meta("identity")?.as_deref() != Some(survey::identity(&job.source).as_str()) {
-        return Err(Error::Refused(
-            "the inventory was surveyed from another source than this job names".into(),
-        ));
-    }
+    // what is new since the last time, then the table: nothing decided earlier is carried out
+    survey::run(job)?;
+    let mut store = Store::open_existing_rw(job.inventory_path()?)?;
+    sorting::record(&mut store, &table, &job.sort_limits())?;
     engine::check_outcomes(&store, &table)?;
     let outcomes = outcomes(&store)?;
 
@@ -710,7 +888,7 @@ pub fn run(
         url: url.clone(),
         account: account_name.clone(),
     };
-    let transfers = match read_journal(&journal)? {
+    let mut transfers = match read_journal(&journal)? {
         Some(j) if j.head.url != head.url || j.head.account != head.account => {
             return Err(Error::Refused(format!(
                 "the journal {} belongs to another account",
@@ -720,6 +898,21 @@ pub fn run(
         Some(j) => transfer::replay(j.steps),
         None => BTreeMap::new(),
     };
+    // every account the table may file into is in the session, used by this plan or not
+    let source = account::connect(&job.source)?;
+    let names: Vec<&str> = table
+        .accounts()
+        .iter()
+        .map(|a| a.0)
+        .chain(
+            transfers
+                .values()
+                .flat_map(|t| [t.intent.from.as_str(), t.intent.to.as_str()]),
+        )
+        .collect();
+    let accounts = clients(&source, &account_name, names)?;
+    transfer::follow(&accounts, &mut transfers)?;
+
     let open: Vec<&Transfer> = transfers.values().filter(|t| t.done.is_none()).collect();
     if open.iter().any(|t| t.intent.undo_of.is_some()) {
         return Err(Error::Refused(
@@ -727,15 +920,6 @@ pub fn run(
         ));
     }
 
-    // every account the table may file into is in the session, used by this plan or not
-    let source = account::connect(&job.source)?;
-    let names: Vec<&str> = table
-        .accounts()
-        .iter()
-        .map(|a| a.0)
-        .chain(open.iter().map(|t| t.intent.to.as_str()))
-        .collect();
-    let accounts = clients(&source, &account_name, names)?;
     let mut trees: BTreeMap<String, Tree> = BTreeMap::new();
     trees.insert(account_name.clone(), Tree::read(&source)?);
     let scope = trees[&account_name].scope(&from)?;
@@ -743,10 +927,12 @@ pub fn run(
     let mut targets: BTreeMap<(String, Spec), Option<String>> = BTreeMap::new();
     let mut done = Done::default();
     let (mut outside, mut elsewhere) = (0u64, 0u64);
+    let mut arrived: Vec<Expected> = Vec::new();
     // what the inventory alone says has to move: the same after an interruption, so the phrase is too
     let mut planned: Vec<Planned> = Vec::new();
     for o in outcomes {
-        if o.before.is_disjoint(&scope) {
+        // one that is in no folder goes where the table says
+        if !o.before.is_empty() && o.before.is_disjoint(&scope) {
             outside += 1;
             continue;
         }
@@ -776,6 +962,7 @@ pub fn run(
             targets.insert(key.clone(), found);
         }
         let already = account == account_name
+            && !o.before.is_empty()
             && targets[&key].as_ref().is_some_and(|t| {
                 let mut after: Folders = o.before.difference(&scope).cloned().collect();
                 after.insert(t.clone());
@@ -783,8 +970,14 @@ pub fn run(
             });
         if already {
             done.in_place += 1;
+            arrived.push(Expected {
+                account,
+                id: o.id,
+                blob: o.blob,
+            });
         } else {
             planned.push(Planned {
+                blob: o.blob,
                 id: o.id,
                 before: o.before,
                 account,
@@ -793,26 +986,62 @@ pub fn run(
             });
         }
     }
-    let phrase = format!(
-        "place {} messages of {account_name} ({})",
-        planned.len(),
-        digest(
-            [url.clone(), account_name.clone(), table.hash.clone()]
-                .into_iter()
-                .chain(planned.iter().map(|p| {
-                    let other = if p.account == account_name {
-                        String::new()
-                    } else {
-                        format!(" {}", p.account)
-                    };
-                    format!("{} {} {:?}{other}", p.id, set(&p.before), p.spec)
-                }))
-        )
-    );
+    let line = |p: &Planned| {
+        let key = if p.blob.is_empty() { &p.id } else { &p.blob };
+        (key.clone(), p.account.clone(), format!("{:?}", p.spec))
+    };
+    // with a confirmation: what the shown plan holds, of what holds now
+    let shown = confirm.and_then(|_| read_shown(&journal));
+    let mut unseen = 0u64;
+    if let Some(shown) = &shown {
+        if shown.table != table.hash {
+            return Err(Error::Refused(
+                "the table changed since the plan was shown: nothing was changed (run without --confirm to see it)".into(),
+            ));
+        }
+        let before = planned.len();
+        planned.retain(|p| shown.moves.contains(&line(p)));
+        unseen = (before - planned.len()) as u64;
+    }
+    let phrase = match &shown {
+        Some(shown) => shown.phrase.clone(),
+        None => format!(
+            "place {} messages of {account_name} ({})",
+            planned.len(),
+            digest(
+                [url.clone(), account_name.clone(), table.hash.clone()]
+                    .into_iter()
+                    .chain(planned.iter().map(|p| {
+                        let (key, account, spec) = line(p);
+                        format!("{key} {} {account} {spec}", set(&p.before))
+                    }))
+            )
+        ),
+    };
+    if confirm.is_none() {
+        keep_shown(
+            &journal,
+            &Shown {
+                phrase: phrase.clone(),
+                table: table.hash.clone(),
+                moves: planned.iter().map(line).collect(),
+            },
+        )?;
+    }
 
     // what the account says now
     let ids: Vec<String> = planned.iter().map(|p| p.id.clone()).collect();
-    let now = read_all(&source, &ids)?;
+    let mut now = read_all(&source, &ids)?;
+    if planned.iter().any(|p| !now.contains_key(&p.id)) {
+        let index = transfer::by_blob(&source)?;
+        for p in planned.iter_mut().filter(|p| !now.contains_key(&p.id)) {
+            if let Some(id) = index.get(&p.blob) {
+                p.id = id.clone();
+            }
+        }
+        let ids: Vec<String> = planned.iter().map(|p| p.id.clone()).collect();
+        now = read_all(&source, &ids)?;
+    }
     let after = |before: &Folders, target: &str| {
         let mut after: Folders = before.difference(&scope).cloned().collect();
         after.insert(target.to_owned());
@@ -908,20 +1137,17 @@ pub fn run(
             .into_iter()
             .find(|a| a.0 == *account)
             .and_then(|a| a.1)
-            .or(sorting.max_mailboxes);
-        let allowed = limit.map_or_else(|| "no limit set".to_owned(), |l| format!("limit {l}"));
+            .or(job.sort_limits().max_mailboxes)
+            .unwrap_or(MAILBOXES);
         writeln!(
             out,
-            "  folders: {} of those needed are there, {} to be created, {} in the account then ({allowed}); {messages} messages, {} bytes",
+            "  folders: {} of those needed are there, {} to be created, {} in the account then (limit {limit}); {messages} messages, {} bytes",
             there.len(),
             new.len(),
             have + new.len(),
             bytes.get(account).copied().unwrap_or(0)
         )?;
-        if let Some(limit) = limit
-            && !new.is_empty()
-            && (have + new.len()) as u64 > limit
-        {
+        if !new.is_empty() && (have + new.len()) as u64 > limit {
             refusals.push(format!(
                 "the account {account} would hold {} folders, and {limit} are allowed",
                 have + new.len()
@@ -956,6 +1182,12 @@ pub fn run(
         done.changed,
         done.gone
     )?;
+    if unseen > 0 {
+        writeln!(
+            out,
+            "{unseen} more would move now and were not in the plan that was shown: run without --confirm to see them"
+        )?;
+    }
     if elsewhere > 0 {
         writeln!(
             out,
@@ -1024,6 +1256,7 @@ pub fn run(
             moves.push(Move {
                 to: after(&p.before, &target),
                 from: p.before,
+                blob: p.blob,
                 id: p.id,
             });
         } else {
@@ -1045,20 +1278,21 @@ pub fn run(
     if !moves.is_empty() || transferring {
         writeln!(out, "journal: {}", journal.display())?;
     }
+    let entries = |moves: &[Move]| -> Vec<Entry> {
+        moves
+            .iter()
+            .map(|m| Entry {
+                id: m.id.clone(),
+                blob: m.blob.clone(),
+                before: m.from.clone(),
+                after: m.to.clone(),
+                before_paths: path_of(&m.from),
+                fresh: false,
+            })
+            .collect()
+    };
     if !moves.is_empty() {
-        write_journal(
-            &journal,
-            &head,
-            moves
-                .iter()
-                .map(|m| Entry {
-                    id: m.id.clone(),
-                    before: m.from.clone(),
-                    after: m.to.clone(),
-                    before_paths: path_of(&m.from),
-                })
-                .collect(),
-        )?;
+        write_journal(&journal, &head, entries(&moves))?;
     }
     let mut failed = 0;
     if transferring {
@@ -1073,13 +1307,59 @@ pub fn run(
         }
         add_counts(&mut done, &mover.counts);
         failed = mover.counts.failed;
+        arrived.append(&mut mover.arrived);
     }
     if !moves.is_empty() {
-        apply(&source, &moves, &mut opts, &mut done)?;
+        let mut within = Vec::new();
+        apply(
+            &source,
+            &mut moves,
+            &mut opts,
+            &mut done,
+            &mut |other| write_journal(&journal, &head, entries(other)),
+            &mut within,
+        )?;
+        arrived.extend(within.into_iter().map(|e| Expected {
+            account: account_name.clone(),
+            ..e
+        }));
     }
     summary(&done, out)?;
     not_moved(failed, done.moved)?;
+    check_arrived(&accounts, &arrived)?;
     Ok(Some(done))
+}
+
+/// The folders to go back to. One that is still there is taken by its id, also when it was renamed; one that
+/// was removed since is made again under its old name.
+fn way_back(
+    tree: &mut Tree,
+    client: &Client,
+    folders: &Folders,
+    paths: &[Vec<String>],
+) -> Result<Folders> {
+    let existing: BTreeSet<&str> = tree.all.iter().map(|m| m.id.as_str()).collect();
+    if folders.iter().all(|f| existing.contains(f.as_str())) {
+        return Ok(folders.clone());
+    }
+    // the paths are in the order of the ids, when each folder had one
+    let paired = folders.len() == paths.len();
+    let mut kept = Folders::new();
+    let mut again: Vec<&Vec<String>> = Vec::new();
+    for (i, f) in folders.iter().enumerate() {
+        if paired && existing.contains(f.as_str()) {
+            kept.insert(f.clone());
+        } else if paired {
+            again.push(&paths[i]);
+        }
+    }
+    if !paired {
+        again = paths.iter().collect();
+    }
+    for path in again {
+        kept.extend(tree.find(&Spec::Path(path.clone()), Some(client))?);
+    }
+    Ok(kept)
 }
 
 /// Where every message of a chain of moves within the account is now.
@@ -1130,6 +1410,7 @@ pub fn undo(
         entries,
         steps,
         unread,
+        ..
     }) = read_journal(journal)?
     else {
         return Err(Error::Refused(format!(
@@ -1143,13 +1424,20 @@ pub fn undo(
         ));
     }
     let mut by_id = chains(entries);
-    let transfers = transfer::replay(steps);
+    let mut transfers = transfer::replay(steps);
+    let key = |t: &Transfer| {
+        if t.intent.blob.is_empty() {
+            t.intent.id.clone()
+        } else {
+            t.intent.blob.clone()
+        }
+    };
     let forward = || transfers.values().filter(|t| t.intent.undo_of.is_none());
-    let moved_away: BTreeSet<&str> = forward().map(|t| t.intent.id.as_str()).collect();
+    let moved_away: BTreeSet<String> = forward().map(key).collect();
     let messages: BTreeSet<&str> = by_id
         .keys()
+        .chain(&moved_away)
         .map(String::as_str)
-        .chain(moved_away.iter().copied())
         .collect();
     let phrase = format!(
         "undo {} messages of {account_name} ({})",
@@ -1159,13 +1447,11 @@ pub fn undo(
                 .values()
                 .map(|(e, afters)| format!(
                     "{} {} {}",
-                    e.id,
+                    e.key(),
                     set(&e.before),
                     afters.iter().map(set).collect::<Vec<_>>().join(";")
                 ))
-                .chain(
-                    forward().map(|t| format!("{} {} {}", t.intent.n, t.intent.id, t.intent.to))
-                )
+                .chain(forward().map(|t| format!("{} {} {}", t.intent.n, key(t), t.intent.to)))
         )
     );
 
@@ -1175,14 +1461,33 @@ pub fn undo(
         .flat_map(|t| [t.intent.from.as_str(), t.intent.to.as_str()])
         .collect();
     let accounts = clients(&source, &account_name, names)?;
+    transfer::follow(&accounts, &mut transfers)?;
     let mut tree = Tree::read(&source)?;
     let mut done = Done::default();
+    // the ids the messages have now
+    let mut index: Option<HashMap<String, String>> = None;
+    {
+        let ids: Vec<String> = by_id.values().map(|(e, _)| e.id.clone()).collect();
+        let now = read_all(&source, &ids)?;
+        for (entry, _) in by_id.values_mut() {
+            if now.contains_key(&entry.id) || moved_away.contains(entry.key()) {
+                continue;
+            }
+            let index = match &index {
+                Some(i) => i,
+                None => index.insert(transfer::by_blob(&source)?),
+            };
+            if let Some(id) = index.get(entry.key()) {
+                entry.id = id.clone();
+            }
+        }
+    }
 
     // the plan: moves within the account as they are now, and the transfers to take back
     let within: BTreeMap<String, (Entry, Vec<Folders>)> = by_id
         .iter()
-        .filter(|(id, _)| !moved_away.contains(id.as_str()))
-        .map(|(id, (e, a))| (id.clone(), (e.clone(), a.clone())))
+        .filter(|(key, _)| !moved_away.contains(*key))
+        .map(|(_, (e, a))| (e.id.clone(), (e.clone(), a.clone())))
         .collect();
     let ids: Vec<String> = within.keys().cloned().collect();
     let count = classify(within, &read_all(&source, &ids)?, &mut done).len();
@@ -1209,9 +1514,9 @@ pub fn undo(
     done = Done::default();
 
     let mut failed = 0;
+    let mut arrived: Vec<Expected> = Vec::new();
     if !transfers.is_empty() {
         let batch = opts.batch.unwrap_or(usize::MAX).min(source.batch());
-        let existing: Folders = tree.all.iter().map(|m| m.id.clone()).collect();
         {
             let mut write = writer(journal, &head);
             let mut stop = stopper(&mut opts.step);
@@ -1225,27 +1530,20 @@ pub fn undo(
             mover.resume(backwards)?;
             add_counts(&mut done, &mover.counts);
             failed += mover.counts.failed;
+            arrived.append(&mut mover.arrived);
         }
         // as the journal stands after settling
-        let transfers = read_journal(journal)?
+        let mut transfers = read_journal(journal)?
             .map(|j| transfer::replay(j.steps))
             .unwrap_or_default();
+        transfer::follow(&accounts, &mut transfers)?;
         let mut wanted: BTreeMap<String, Vec<Wanted>> = BTreeMap::new();
         for t in carried_over(&transfers) {
             let i = &t.intent;
             let Some((new, existed)) = &t.copy else {
                 continue;
             };
-            let to_folders = if i.from_folders.is_subset(&existing) {
-                i.from_folders.clone()
-            } else {
-                // a folder was removed since: it is made again under its old name
-                let mut made = Folders::new();
-                for path in &i.from_paths {
-                    made.extend(tree.find(&Spec::Path(path.clone()), Some(&source))?);
-                }
-                made
-            };
+            let to_folders = way_back(&mut tree, &source, &i.from_folders, &i.from_paths)?;
             wanted.entry(i.to.clone()).or_default().push(Wanted {
                 id: new.clone(),
                 from: i.to.clone(),
@@ -1266,6 +1564,7 @@ pub fn undo(
             }
             add_counts(&mut done, &mover.counts);
             failed += mover.counts.failed;
+            arrived.append(&mut mover.arrived);
         }
         // a message that was moved within the account before it left has a new id now
         let after = read_journal(journal)?
@@ -1276,42 +1575,68 @@ pub fn undo(
             let (Some(first), Some((new, _))) = (after.get(&n), &t.copy) else {
                 continue;
             };
-            if let Some((mut entry, afters)) = by_id.remove(&first.intent.id) {
+            if let Some((mut entry, afters)) = by_id.remove(&key(first)) {
                 entry.id = new.clone();
-                by_id.insert(new.clone(), (entry, afters));
+                entry.blob = t.copy_blob.clone();
+                by_id.insert(entry.key().to_owned(), (entry, afters));
             }
         }
     }
 
-    let ids: Vec<String> = by_id.keys().cloned().collect();
+    let ids: Vec<String> = by_id.values().map(|(e, _)| e.id.clone()).collect();
     let now = read_all(&source, &ids)?;
     // what has left the account is counted with the transfers, not here
-    by_id.retain(|id, _| now.contains_key(id) || !moved_away.contains(id.as_str()));
-    let todo = classify(by_id, &now, &mut done);
-    let existing: Folders = tree.all.iter().map(|m| m.id.clone()).collect();
+    by_id.retain(|key, (e, _)| now.contains_key(&e.id) || !moved_away.contains(key));
+    // what the way back ends: all that is where it was before, once this run is through
+    let ending: Vec<(String, String, Folders)> = by_id
+        .iter()
+        .map(|(key, (e, _))| (key.clone(), e.id.clone(), e.before.clone()))
+        .collect();
+    let within: BTreeMap<String, (Entry, Vec<Folders>)> = by_id
+        .into_values()
+        .map(|(e, a)| (e.id.clone(), (e, a)))
+        .collect();
+    let todo = classify(within, &now, &mut done);
     let mut moves = Vec::with_capacity(todo.len());
     for (entry, from) in todo {
-        let to = if entry.before.is_subset(&existing) {
-            entry.before
-        } else {
-            // a folder was removed since: it is made again under its old name
-            let mut to = Folders::new();
-            for path in entry.before_paths {
-                to.extend(tree.find(&Spec::Path(path), Some(&source))?);
-            }
-            to
-        };
+        let to = way_back(&mut tree, &source, &entry.before, &entry.before_paths)?;
         moves.push(Move {
             id: entry.id,
+            blob: entry.blob,
             from,
             to,
         });
     }
     done.folders_created = tree.created;
-    apply(&source, &moves, &mut opts, &mut done)?;
+    let mut within = Vec::new();
+    apply(
+        &source,
+        &mut moves,
+        &mut opts,
+        &mut done,
+        &mut |_| Ok(()),
+        &mut within,
+    )?;
+    arrived.extend(within.into_iter().map(|e| Expected {
+        account: account_name.clone(),
+        ..e
+    }));
+    let after = read_all(
+        &source,
+        &ending.iter().map(|e| e.1.clone()).collect::<Vec<_>>(),
+    )?;
+    let ended: Vec<String> = ending
+        .into_iter()
+        .filter(|(_, id, before)| after.get(id) == Some(before))
+        .map(|e| e.0)
+        .collect();
+    if !ended.is_empty() {
+        append(journal, &head, &[json_line(&Ended { ended })?])?;
+    }
     summary(&done, out)?;
     unread_notice(unread, out)?;
     not_moved(failed, done.moved)?;
+    check_arrived(&accounts, &arrived)?;
     Ok(Some(done))
 }
 
@@ -1333,6 +1658,8 @@ mod tests {
     fn entry(id: &str) -> Entry {
         Entry {
             id: id.into(),
+            blob: String::new(),
+            fresh: false,
             before: ["a".into()].into(),
             after: ["b".into()].into(),
             before_paths: vec![vec!["Old".into()]],
@@ -1390,6 +1717,8 @@ mod tests {
     fn the_way_back_leads_to_before_the_latest_chain_of_moves() {
         let step = |before: &str, after: &str| Entry {
             id: "1".into(),
+            blob: String::new(),
+            fresh: false,
             before: [before.to_owned()].into(),
             after: [after.to_owned()].into(),
             before_paths: vec![],

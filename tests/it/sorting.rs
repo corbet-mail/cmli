@@ -604,33 +604,10 @@ fn place_refuses_before_it_connects_when_the_job_or_the_outcomes_are_not_fit() {
     let ready = job("[place]\nfrom = [\"Old\"]\n");
     drop(Store::open(Some(&inventory), "jmap:elsewhere").unwrap());
     assert!(place(&ready).contains("another source"));
+    // nothing decided earlier is carried out: the account is read first
     std::fs::remove_file(&inventory).unwrap();
-    let mut store = Store::open(Some(&inventory), "jmap:http://127.0.0.1:1:me:me").unwrap();
-    assert!(place(&ready).contains("no outcomes"));
-    let folder = store
-        .begin_folder(
-            &cmli::inventory::FolderInfo {
-                name: "Old".into(),
-                read: true,
-                ..Default::default()
-            },
-            0,
-            0,
-            true,
-        )
-        .unwrap();
-    let message = |uid| cmli::inventory::Rec {
-        uid,
-        jmap: Some((format!("m{uid}"), "a".into())),
-        ..Default::default()
-    };
-    store.add_chunk(folder.id, &[message(1)]).unwrap();
-    store.finish_folder(folder.id).unwrap();
-    let parsed = Table::load(&table, &addresses()).unwrap();
-    sorting::record(&mut store, &parsed, &Limits::default()).unwrap();
-    store.add_chunk(folder.id, &[message(2)]).unwrap();
-    store.finish_folder(folder.id).unwrap();
-    assert!(place(&ready).contains("no outcome"));
+    let refused = place(&ready);
+    assert!(refused.contains("JMAP"), "{refused}");
     let journal = dir.path().join("none");
     let e =
         cmli::place::undo(&ready, &journal, None, Default::default(), &mut Vec::new()).unwrap_err();
