@@ -162,6 +162,9 @@ fn report(r: &Summary) -> String {
             let _ = writeln!(s, "  {n}: {label}");
         }
     }
+    for (why, n) in &r.reasons {
+        let _ = writeln!(s, "  refused by the target: {why} ({n})");
+    }
     for (keyword, n) in &r.not_carried {
         let _ = writeln!(s, "  keyword not carried: {keyword} ({n})");
     }

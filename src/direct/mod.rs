@@ -91,7 +91,9 @@ pub struct Summary {
     pub vanished: u64,
     /// The target refused these.
     pub refused: u64,
-    /// Arrived otherwise than sent.
+    /// The target's words for the refusals, with the number of messages.
+    pub reasons: BTreeMap<String, u64>,
+    /// Arrived otherwise than sent, in this run or an earlier one.
     pub bad: u64,
     pub left_to_do: u64,
     /// Messages whose keywords changed at the source and were changed at the target to match.
@@ -161,9 +163,19 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn handled(store: &Store) -> Result<HashSet<Key>> {
+    keys(store, "state IN ('done', 'bad')")
+}
+
+fn bad(store: &Store) -> Result<HashSet<Key>> {
+    keys(store, "state = 'bad'")
+}
+
+fn keys(store: &Store, which: &str) -> Result<HashSet<Key>> {
     let mut st = store
         .db()
-        .prepare("SELECT folder, uidvalidity, uid FROM arrived WHERE state NOT IN ('open', 'lost', 'gone')")
+        .prepare(&format!(
+            "SELECT folder, uidvalidity, uid FROM arrived WHERE {which}"
+        ))
         .map_err(sql)?;
     st.query_map([], |r| {
         Ok((
@@ -264,7 +276,13 @@ pub fn run(
         .iter()
         .filter(|i| !finished.contains(&key(i)))
         .collect();
-    summary.arrived = (work.messages.len() - todo.len()) as u64;
+    let bad = bad(store)?;
+    summary.bad = work
+        .messages
+        .iter()
+        .filter(|i| bad.contains(&key(i)))
+        .count() as u64;
+    summary.arrived = (work.messages.len() - todo.len()) as u64 - summary.bad;
     summary.left_to_do = todo.len() as u64;
     todo.sort_by(|a, b| (&a.folder, a.uid).cmp(&(&b.folder, b.uid)));
     for item in &todo {

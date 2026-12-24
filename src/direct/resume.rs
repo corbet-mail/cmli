@@ -171,9 +171,53 @@ fn made_since(t: &Target, a: &AccountId, state: &str) -> Result<Vec<String>> {
     }
 }
 
+/// One that was found otherwise than sent right after its import, because somebody moved, marked or deleted it
+/// at that moment, is looked at again: with its own content it counts as arrived.
+fn look_again(store: &mut Store, t: &Target) -> Result<()> {
+    for (name, a) in t.names.iter().zip(&t.accounts) {
+        let rows: Vec<(String, String)> = {
+            let mut st = store
+                .db()
+                .prepare("SELECT blob, sha256 FROM arrived WHERE state = 'bad' AND account = ?1")
+                .map_err(sql)?;
+            st.query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(sql)?
+                .collect::<std::result::Result<_, _>>()
+                .map_err(sql)?
+        };
+        if rows.is_empty() {
+            continue;
+        }
+        let there: HashSet<String> = held(&t.client, a, &every_email(&t.client, a)?)?
+            .into_iter()
+            .map(|h| h.blob)
+            .collect();
+        let blobs: Vec<String> = rows
+            .iter()
+            .map(|r| r.0.clone())
+            .filter(|b| there.contains(b))
+            .collect();
+        let found = digests(&t.client, a, &blobs)?;
+        for (blob, sha) in rows {
+            // One that is not there any more is `done` for a moment: `missing` follows it.
+            if !there.contains(&blob) || found.get(&blob) == Some(&sha) {
+                store
+                    .db()
+                    .execute(
+                        "UPDATE arrived SET state = 'done' WHERE state = 'bad' AND account = ?1 AND blob = ?2",
+                        params![name, blob],
+                    )
+                    .map_err(sql)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A proven message of the work whose content left its account: moved or copied within the job's accounts it
 /// is followed, gone altogether it is marked lost and so brought again if the source still has it.
 pub(super) fn missing(store: &mut Store, t: &Target, work: &Work) -> Result<u64> {
+    look_again(store, t)?;
     let done: HashMap<Key, (String, String, String)> = {
         let mut st = store
             .db()

@@ -21,6 +21,7 @@ use rusqlite::params;
 use serde_json::{Map, json};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -103,8 +104,23 @@ pub(super) fn patient<T>(mut once: impl FnMut() -> cmll::Result<T>) -> cmll::Res
     }
 }
 
-/// Uploads one batch side by side; the blob ids in the order of the messages.
-pub(super) fn upload(client: &Client, a: &AccountId, messages: &[&Message]) -> Result<Vec<String>> {
+/// Whether the server refused this one message, and not the whole connection.
+fn refused(e: &cmll::Error) -> Option<String> {
+    match e {
+        cmll::Error::Status {
+            status: status @ (400 | 413 | 415 | 422),
+            ..
+        } => Some(format!("upload answered {status}")),
+        _ => None,
+    }
+}
+
+/// Uploads one batch side by side; the blob ids in the order of the messages, or why one was refused.
+pub(super) fn upload(
+    client: &Client,
+    a: &AccountId,
+    messages: &[&Message],
+) -> Result<Vec<std::result::Result<String, String>>> {
     let side_by_side = client.limits().max_concurrent_upload.min(messages.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out: Vec<Mutex<Option<cmll::Result<String>>>> =
@@ -117,7 +133,7 @@ pub(super) fn upload(client: &Client, a: &AccountId, messages: &[&Message]) -> R
                     let Some(m) = messages.get(i) else { break };
                     // A blob that is uploaded twice is one blob, so an upload may be repeated.
                     let done = patient(|| client.upload(a, "message/rfc822", &m.raw));
-                    let failed = done.is_err();
+                    let failed = done.as_ref().is_err_and(|e| refused(e).is_none());
                     *out[i].lock().expect("an answer") = Some(done);
                     if failed {
                         break;
@@ -128,7 +144,11 @@ pub(super) fn upload(client: &Client, a: &AccountId, messages: &[&Message]) -> R
     });
     out.into_iter()
         .map(|slot| match slot.into_inner().expect("an answer") {
-            Some(done) => done.map_err(target),
+            Some(Ok(blob)) => Ok(Ok(blob)),
+            Some(Err(e)) => match refused(&e) {
+                Some(why) => Ok(Err(why)),
+                None => Err(target(e)),
+            },
             None => Err(Error::Target("an upload was not made".into())),
         })
         .collect()
@@ -144,6 +164,7 @@ pub(super) fn import(
     mailboxes: &HashMap<String, String>,
     messages: &[&Message],
     listed: &HashSet<Key>,
+    full: &AtomicBool,
     summary: &mut Summary,
 ) -> Result<()> {
     let client = &t.client;
@@ -161,8 +182,26 @@ pub(super) fn import(
         return Ok(());
     }
     let started = Instant::now();
-    let blobs = upload(client, a, messages)?;
+    let uploaded = upload(client, a, messages)?;
     summary.upload_time += started.elapsed();
+    let mut fresh: Vec<&Message> = Vec::with_capacity(messages.len());
+    let mut blobs = Vec::with_capacity(messages.len());
+    for (m, blob) in messages.iter().zip(uploaded) {
+        match blob {
+            Ok(blob) => {
+                fresh.push(m);
+                blobs.push(blob);
+            }
+            Err(why) => {
+                summary.refused += 1;
+                *summary.reasons.entry(why).or_default() += 1;
+            }
+        }
+    }
+    let messages = &fresh[..];
+    if messages.is_empty() {
+        return Ok(());
+    }
     let started = Instant::now();
     let since = client.get(a, "Email", &[], &[]).map_err(target)?.state;
     let mut emails = Map::new();
@@ -264,7 +303,15 @@ pub(super) fn import(
                 params![m.item.folder, m.item.uidvalidity as i64, m.item.uid as i64],
             )
             .map_err(sql)?;
+            let why = answer
+                .not_created
+                .get(&m.item.message.to_string())
+                .map_or("no reason given", |r| r.kind.as_str());
+            if why == "overQuota" {
+                full.store(true, Ordering::SeqCst);
+            }
             summary.refused += 1;
+            *summary.reasons.entry(why.to_owned()).or_default() += 1;
             continue;
         };
         let email = back.get(blob);
@@ -347,6 +394,10 @@ pub(super) fn transfer(
     let (send, receive) = mpsc::channel::<Batch>();
     let listed: HashSet<Key> = work.messages.iter().map(key).collect();
     let adopted_before = summary.adopted;
+    let bad_before = summary.bad;
+    // An account that has no room left: its mail is not read from the source for nothing.
+    let full: Vec<AtomicBool> = t.names.iter().map(|_| AtomicBool::new(false)).collect();
+    let full = &full[..];
     let too_large = summary.refused;
     let gone = &mut vanished;
     let mut read_time = Duration::ZERO;
@@ -361,7 +412,7 @@ pub(super) fn transfer(
                 s.act_as.as_deref(),
                 &password,
             )?;
-            let read = read_source(&mut conn, work, todo, budget, &send, gone, spent);
+            let read = read_source(&mut conn, work, todo, budget, full, &send, gone, spent);
             conn.logout();
             read
         });
@@ -374,7 +425,17 @@ pub(super) fn transfer(
                         .filter(|m| m.item.account == i)
                         .collect();
                     if !part.is_empty() {
-                        import(store, t, i, name, &mailboxes[i], &part, &listed, summary)?;
+                        import(
+                            store,
+                            t,
+                            i,
+                            name,
+                            &mailboxes[i],
+                            &part,
+                            &listed,
+                            &full[i],
+                            summary,
+                        )?;
                     }
                 }
                 budget.give(batch.held);
@@ -401,16 +462,19 @@ pub(super) fn transfer(
     summary.vanished = vanished.len() as u64;
     let brought = summary.imported + (summary.adopted - adopted_before);
     summary.arrived += brought;
-    summary.left_to_do = (todo.len() as u64)
-        .saturating_sub(brought + summary.vanished + (summary.refused - too_large) + summary.bad);
+    summary.left_to_do = (todo.len() as u64).saturating_sub(
+        brought + summary.vanished + (summary.refused - too_large) + (summary.bad - bad_before),
+    );
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read_source(
     conn: &mut Connection,
     work: &Work,
     todo: &[&Item],
     budget: &Budget,
+    full: &[AtomicBool],
     send: &mpsc::Sender<Batch>,
     vanished: &mut Vec<Key>,
     spent: &mut Duration,
@@ -429,8 +493,16 @@ pub(super) fn read_source(
             bytes += todo[end].size;
             end += 1;
         }
-        let part = &todo[start..end];
+        let part: Vec<&Item> = todo[start..end]
+            .iter()
+            .copied()
+            .filter(|i| !full[i.account].load(Ordering::SeqCst))
+            .collect();
         start = end;
+        if part.is_empty() {
+            continue;
+        }
+        let bytes = part.iter().map(|i| i.size).sum();
         if examined != Some(folder) {
             let selected = conn.examine(folder)?;
             if selected.uidvalidity != part[0].uidvalidity {
