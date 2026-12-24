@@ -386,7 +386,8 @@ pub fn run(job: &Job, opts: &RunOptions, out: &mut dyn Write) -> Result<RunRepor
                 .into(),
         ));
     }
-    if job.sorting.is_some() {
+    if let Some(sorting) = &job.sorting {
+        sorting.one_account("run")?;
         let imap = crate::imap::Options {
             allow_cleartext: job.source.allow_cleartext,
             ..crate::imap::Options::default()
@@ -483,7 +484,7 @@ pub fn run_sorted(
     }
     preflight(job)?;
     let sorting = job.sorting()?;
-    let table = Table::load(&sorting.table, &sorting.addresses)?;
+    let table = Table::for_job(sorting)?;
     let mut store = Store::open_existing_rw(job.inventory_path()?)?;
     check_outcomes(&store, &table)?;
     let staging_path = job.staging()?;

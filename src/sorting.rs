@@ -12,7 +12,7 @@
 use crate::dates;
 use crate::error::{Error, Result};
 use crate::inventory::{self, Store};
-use crate::job::Limits;
+use crate::job::{Limits, Rare, Sorting};
 use crate::survey::{human, table};
 use crate::utf7;
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,8 @@ struct RawTable {
     complete: bool,
     #[serde(default)]
     services: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    groups: BTreeMap<String, Vec<String>>,
     #[serde(default, rename = "row")]
     rows: Vec<RawRow>,
 }
@@ -93,6 +95,8 @@ struct RawRow {
     role: Option<String>,
     leave: Option<bool>,
     review: Option<bool>,
+    /// For a `role` row when there are several accounts: whose folder of that role.
+    account: Option<String>,
 }
 
 /// `when` is one table of conditions, or a list of tables: the row then takes a message that meets all the
@@ -162,6 +166,10 @@ struct RawWhen {
     before: Option<String>,
     after: Option<String>,
     larger_than: Option<u64>,
+    group: Option<Many>,
+    /// Conditions that must not hold: the row passes over a message that meets all of them (or all of any
+    /// one, when this is a list).
+    not: Option<Alternatives>,
 }
 
 /// What a row does with the messages it takes.
@@ -232,6 +240,48 @@ struct Conditions {
     before: Option<i64>,
     after: Option<i64>,
     larger_than: Option<u64>,
+    /// The services of the named groups, lowercase; `grouped` when the condition is written at all.
+    group: BTreeSet<String>,
+    grouped: bool,
+    not: Vec<Conditions>,
+}
+
+impl Conditions {
+    fn is_empty(&self) -> bool {
+        [
+            &self.from,
+            &self.subject,
+            &self.recipient,
+            &self.plus,
+            &self.from_domain,
+            &self.folder,
+            &self.label,
+            &self.list_id,
+        ]
+        .iter()
+        .all(|l| l.is_empty())
+            && [
+                self.list,
+                self.list_unsubscribe,
+                self.bulk,
+                self.auto,
+                self.sent,
+                self.seen,
+                self.he_wrote,
+                self.in_his_conversation,
+            ]
+            .iter()
+            .all(Option::is_none)
+            && self.before.is_none()
+            && self.after.is_none()
+            && self.larger_than.is_none()
+            && !self.grouped
+            && self.not.is_empty()
+    }
+
+    fn uses_subject(&self) -> bool {
+        !self.subject.is_empty() || self.not.iter().any(Conditions::uses_subject)
+    }
 }
 
 #[derive(Debug)]
@@ -240,6 +290,8 @@ pub struct Row {
     /// The alternatives: the row takes a message that meets every condition of at least one of them.
     cond: Vec<Conditions>,
     pub dest: Dest,
+    /// For a `role` destination: the account whose folder it is; the source account when none.
+    pub account: Option<String>,
 }
 
 impl Row {
@@ -257,6 +309,95 @@ pub struct Table {
     pub hash: String,
     /// `(domain, service name)` from `[services]`.
     services: Vec<(String, String)>,
+    /// Service names (lowercase) that `[groups]` lists.
+    grouped: BTreeSet<String>,
+    rare: Option<Rare>,
+    accounts: Accounts,
+}
+
+/// The accounts a table may file into: each with its addresses in lowercase. A single target account has no
+/// name here.
+#[derive(Debug, Clone, Default)]
+pub struct Accounts(Vec<Account>);
+
+#[derive(Debug, Clone)]
+struct Account {
+    name: Option<String>,
+    addresses: Vec<String>,
+    max_mailboxes: Option<u64>,
+}
+
+/// `local+a+b@domain` as `local@domain`, lowercase.
+fn base_address(address: &str) -> Option<String> {
+    let (local, domain) = address.rsplit_once('@')?;
+    let local = local.split_once('+').map_or(local, |x| x.0);
+    Some(format!("{local}@{domain}").to_ascii_lowercase())
+}
+
+impl Accounts {
+    pub fn one(addresses: &[String]) -> Accounts {
+        Accounts(vec![Account {
+            name: None,
+            addresses: addresses.iter().map(|a| a.to_ascii_lowercase()).collect(),
+            max_mailboxes: None,
+        }])
+    }
+
+    pub fn of(sorting: &Sorting) -> Accounts {
+        if sorting.accounts.is_empty() {
+            return Accounts::one(&sorting.addresses);
+        }
+        Accounts(
+            sorting
+                .accounts
+                .iter()
+                .map(|a| Account {
+                    name: Some(a.account.clone()),
+                    addresses: a.addresses.iter().map(|a| a.to_ascii_lowercase()).collect(),
+                    max_mailboxes: a.max_mailboxes,
+                })
+                .collect(),
+        )
+    }
+
+    fn several(&self) -> bool {
+        self.0.first().is_some_and(|a| a.name.is_some())
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.0.iter().all(|a| a.addresses.is_empty()) {
+            return Err(Error::Config(
+                "sorting.addresses names no address of the target account".into(),
+            ));
+        }
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for (i, account) in self.0.iter().enumerate() {
+            for address in &account.addresses {
+                if seen.insert(address, i).is_some_and(|other| other != i) {
+                    return Err(Error::Config(format!(
+                        "`{address}` is listed for two accounts"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn of_address(&self, address: &str) -> Option<&Account> {
+        let base = base_address(address)?;
+        self.0.iter().find(|a| a.addresses.contains(&base))
+    }
+
+    /// The name of the account a destination is in; empty when there is one account or none is named.
+    fn name_of(&self, dest: &Dest) -> String {
+        match dest {
+            Dest::To { address, .. } => self
+                .of_address(address)
+                .and_then(|a| a.name.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
 }
 
 /// `*` matches any run of characters, `?` one character; case is ignored. No other character is special.
@@ -313,22 +454,43 @@ impl Table {
     fn uses_subject(&self) -> bool {
         self.rows
             .iter()
-            .any(|r| r.cond.iter().any(|c| !c.subject.is_empty()))
+            .any(|r| r.cond.iter().any(Conditions::uses_subject))
     }
 
     /// Reads and checks a table. `addresses` are the addresses that name the target account.
     /// A parse error names the line and the problem and never quotes the text.
     pub fn load(path: &std::path::Path, addresses: &[String]) -> Result<Table> {
-        let text = std::fs::read_to_string(path).map_err(|e| {
-            Error::Config(format!(
-                "cannot read the sorting table {}: {e}",
-                path.display()
-            ))
-        })?;
-        Table::parse(&text, addresses)
+        Table::parse(&read_table(path)?, addresses)
+    }
+
+    /// The table of a job, with its accounts and its rule for rare services.
+    pub fn for_job(sorting: &Sorting) -> Result<Table> {
+        Table::parse_with(
+            &read_table(&sorting.table)?,
+            Accounts::of(sorting),
+            sorting.rare.clone(),
+        )
+    }
+
+    /// The name of the account an address is of, when there are several.
+    pub fn account_of(&self, address: &str) -> Option<&str> {
+        self.accounts.of_address(address)?.name.as_deref()
+    }
+
+    /// The declared accounts with their own folder limits; empty when there is only one, unnamed account.
+    pub fn accounts(&self) -> Vec<(&str, Option<u64>)> {
+        self.accounts
+            .0
+            .iter()
+            .filter_map(|a| Some((a.name.as_deref()?, a.max_mailboxes)))
+            .collect()
     }
 
     pub fn parse(text: &str, addresses: &[String]) -> Result<Table> {
+        Table::parse_with(text, Accounts::one(addresses), None)
+    }
+
+    pub fn parse_with(text: &str, accounts: Accounts, rare: Option<Rare>) -> Result<Table> {
         let raw: RawTable = toml::from_str(text).map_err(|e| {
             let line = e.span().map_or(0, |s| {
                 text[..s.start.min(text.len())].matches('\n').count() + 1
@@ -344,26 +506,31 @@ impl Table {
                 raw.version
             )));
         }
-        let aliases: Vec<String> = addresses.iter().map(|a| a.to_ascii_lowercase()).collect();
-        if aliases.is_empty() {
+        accounts.check()?;
+        let groups = groups(raw.groups)?;
+        if let Some(rare) = &rare
+            && (!folder_name(&rare.name) || rare.name.contains(['+', '{', '}']))
+        {
             return Err(Error::Config(
-                "sorting.addresses names no address of the target account".into(),
+                "sorting.rare.name cannot be a folder name (no `/`, no `+`, no brace, no control character)".into(),
             ));
         }
         let mut rows = Vec::new();
-        let mut spelled: HashMap<String, String> = HashMap::new();
+        // two folders that differ only by case collide within one account only
+        let mut spelled: HashMap<String, HashMap<String, String>> = HashMap::new();
         let unmatched = match raw.unmatched.as_deref() {
             None | Some("review") => Dest::Review,
             Some("leave") => Dest::Leave,
             Some(address) if address.contains('@') => {
-                let dest = to_address(address, "unmatched", &aliases)?;
+                let dest = to_address(address, "unmatched", &accounts)?;
                 if let Dest::To { path, .. } = &dest {
                     if path.iter().any(|l| l == SERVICE) {
                         return Err(Error::Config(format!(
                             "`unmatched` cannot hold {SERVICE}: it must take every message no row takes"
                         )));
                     }
-                    check_folders(&mut spelled, path, "`unmatched`")?;
+                    let account = spelled.entry(accounts.name_of(&dest)).or_default();
+                    check_folders(account, path, "`unmatched`")?;
                 }
                 dest
             }
@@ -384,7 +551,19 @@ impl Table {
             } else {
                 r.name.clone()
             };
-            let dest = destination(&r, &name, &aliases)?;
+            let dest = destination(&r, &name, &accounts)?;
+            if let Some(account) = &r.account {
+                if !matches!(dest, Dest::Role(_)) {
+                    return Err(Error::Config(format!(
+                        "row `{name}`: `account` belongs to `role` rows; a `to` row's account is that of its address"
+                    )));
+                }
+                if !accounts.0.iter().any(|a| a.name.as_ref() == Some(account)) {
+                    return Err(Error::Config(format!(
+                        "row `{name}`: `{account}` is not one of the [[sorting.account]] accounts"
+                    )));
+                }
+            }
             if raw.complete && !dest.is_kept() {
                 return Err(Error::Config(format!(
                     "row `{name}`: the table says `complete = true`, so every row needs `to` or `role`, not `{}`",
@@ -392,24 +571,79 @@ impl Table {
                 )));
             }
             if let Dest::To { path, .. } = &dest {
-                check_folders(&mut spelled, path, &format!("row `{name}`"))?;
+                let account = spelled.entry(accounts.name_of(&dest)).or_default();
+                check_folders(account, path, &format!("row `{name}`"))?;
             }
             rows.push(Row {
-                cond: alternatives(r.when, &name)?,
+                cond: alternatives(r.when, &name, &groups)?,
+                account: r.account,
                 name,
                 dest,
             });
         }
+        // the outcomes also depend on what the job adds to the table
+        let mut hash = Sha256::new();
+        hash.update(text.as_bytes());
+        if let Some(rare) = &rare {
+            hash.update(format!("\0rare {} {}", rare.below, rare.name).as_bytes());
+        }
+        if accounts.several() {
+            for a in &accounts.0 {
+                hash.update(format!("\0account {:?} {:?}", a.name, a.addresses).as_bytes());
+            }
+        }
         Ok(Table {
             rows,
             services: services(raw.services)?,
+            grouped: groups.values().flatten().cloned().collect(),
+            rare,
+            accounts,
             unmatched,
-            hash: Sha256::digest(text.as_bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
+            hash: hash.finalize().iter().map(|b| format!("{b:02x}")).collect(),
         })
     }
+}
+
+fn read_table(path: &std::path::Path) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|e| {
+        Error::Config(format!(
+            "cannot read the sorting table {}: {e}",
+            path.display()
+        ))
+    })
+}
+
+/// `[groups]`: each group's services, lowercase. A service belongs to one group.
+fn groups(raw: BTreeMap<String, Vec<String>>) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut taken: HashMap<String, String> = HashMap::new();
+    let mut all = BTreeMap::new();
+    for (group, names) in raw {
+        if names.is_empty() {
+            return Err(Error::Config(format!(
+                "[groups]: `{group}` lists no service"
+            )));
+        }
+        let mut lower = Vec::new();
+        for name in names {
+            let name = name.to_lowercase();
+            if name.is_empty() {
+                return Err(Error::Config(format!(
+                    "[groups]: `{group}` holds an empty name"
+                )));
+            }
+            if taken
+                .insert(name.clone(), group.clone())
+                .is_some_and(|other| other != group)
+            {
+                return Err(Error::Config(format!(
+                    "[groups]: the service `{name}` is in two groups"
+                )));
+            }
+            lower.push(name);
+        }
+        all.insert(group, lower);
+    }
+    Ok(all)
 }
 
 fn services(raw: BTreeMap<String, Vec<String>>) -> Result<Vec<(String, String)>> {
@@ -496,7 +730,7 @@ fn spell(
     Ok(())
 }
 
-fn destination(r: &RawRow, name: &str, aliases: &[String]) -> Result<Dest> {
+fn destination(r: &RawRow, name: &str, accounts: &Accounts) -> Result<Dest> {
     let chosen = [
         r.to.is_some(),
         r.role.is_some(),
@@ -535,12 +769,12 @@ fn destination(r: &RawRow, name: &str, aliases: &[String]) -> Result<Dest> {
     to_address(
         r.to.as_deref().unwrap_or_default(),
         &format!("row `{name}`"),
-        aliases,
+        accounts,
     )
 }
 
 /// An address of the target account as a destination. `origin` names where it was written.
-fn to_address(address: &str, origin: &str, aliases: &[String]) -> Result<Dest> {
+fn to_address(address: &str, origin: &str, accounts: &Accounts) -> Result<Dest> {
     let address = address.trim();
     let Some((local, domain)) = address.rsplit_once('@') else {
         return Err(Error::Config(format!("{origin}: `to` must be an address")));
@@ -553,10 +787,13 @@ fn to_address(address: &str, origin: &str, aliases: &[String]) -> Result<Dest> {
         None => (local, None),
     };
     let base = format!("{base_local}@{domain}").to_ascii_lowercase();
-    if !aliases.contains(&base) {
-        return Err(Error::Config(format!(
-            "{origin}: `{base}` is not an address of the target account (sorting.addresses); cmli works on one account only"
-        )));
+    if accounts.of_address(&base).is_none() {
+        let of = if accounts.several() {
+            "an address of none of the [[sorting.account]] accounts"
+        } else {
+            "not an address of the target account (sorting.addresses)"
+        };
+        return Err(Error::Config(format!("{origin}: `{base}` is {of}")));
     }
     let path: Vec<String> =
         tag.map_or_else(Vec::new, |t| t.split('+').map(str::to_owned).collect());
@@ -597,16 +834,22 @@ fn folder_name(level: &str) -> bool {
         && level.chars().count() <= 255
 }
 
-fn alternatives(w: Alternatives, row: &str) -> Result<Vec<Conditions>> {
+fn alternatives(
+    w: Alternatives,
+    row: &str,
+    groups: &BTreeMap<String, Vec<String>>,
+) -> Result<Vec<Conditions>> {
     if w.0.is_empty() {
         return Err(Error::Config(format!(
             "row `{row}`: `when` is an empty list, which would match nothing"
         )));
     }
-    w.0.into_iter().map(|one| conditions(one, row)).collect()
+    w.0.into_iter()
+        .map(|one| conditions(one, row, groups))
+        .collect()
 }
 
-fn conditions(w: RawWhen, row: &str) -> Result<Conditions> {
+fn conditions(w: RawWhen, row: &str, groups: &BTreeMap<String, Vec<String>>) -> Result<Conditions> {
     let many = |v: Option<Many>| -> Vec<String> {
         v.map(Many::list)
             .unwrap_or_default()
@@ -614,7 +857,32 @@ fn conditions(w: RawWhen, row: &str) -> Result<Conditions> {
             .map(|s| s.to_lowercase())
             .collect()
     };
+    let mut services = BTreeSet::new();
+    let grouped = w.group.is_some();
+    for group in w.group.map(Many::list).unwrap_or_default() {
+        let Some(names) = groups.get(&group) else {
+            return Err(Error::Config(format!(
+                "row `{row}`: [groups] has no `{group}`"
+            )));
+        };
+        services.extend(names.iter().cloned());
+    }
+    let not = match w.not {
+        Some(n) => {
+            let all = alternatives(n, row, groups)?;
+            if all.iter().any(Conditions::is_empty) {
+                return Err(Error::Config(format!(
+                    "row `{row}`: an empty `not` would exclude every message"
+                )));
+            }
+            all
+        }
+        None => Vec::new(),
+    };
     let c = Conditions {
+        group: services,
+        grouped,
+        not,
         from: many(w.from),
         subject: many(w.subject),
         recipient: many(w.recipient),
@@ -687,6 +955,8 @@ pub struct Facts {
     pub labels: Vec<String>,
     /// For a JMAP account: every folder the message is in; `folder` names one of them.
     pub places: Vec<String>,
+    /// The service of the sender, as `{service}` names it; set by the table.
+    pub service: Option<String>,
 }
 
 fn any_glob(patterns: &[String], text: &str) -> bool {
@@ -776,7 +1046,15 @@ impl Conditions {
         {
             return false;
         }
-        true
+        if self.grouped
+            && !m
+                .service
+                .as_deref()
+                .is_some_and(|s| self.group.contains(&s.to_lowercase()))
+        {
+            return false;
+        }
+        !self.not.iter().any(|c| c.matches(m))
     }
 }
 
@@ -814,6 +1092,58 @@ impl Table {
         (folder_name(label) && !label.contains('+')).then(|| label.to_owned())
     }
 
+    /// Whether `[services]` or `[groups]` names this service, which keeps it from being folded into the rare.
+    fn named(&self, service: &str) -> bool {
+        self.services.iter().any(|(_, n)| n == service)
+            || self.grouped.contains(&service.to_lowercase())
+    }
+
+    /// Gives every message its service. The counts are taken once over all of them; rare services get the
+    /// shared name. Returns the services that are in no group (when there are groups) and what was folded.
+    fn assign_services(&self, all: &mut [Facts]) -> (Vec<(String, u64)>, Option<RareReport>) {
+        let mut known: HashMap<String, Option<String>> = HashMap::new();
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        let mut ungrouped: HashMap<String, u64> = HashMap::new();
+        for m in all.iter_mut() {
+            m.service = m.from_domain.as_ref().and_then(|d| {
+                known
+                    .entry(d.clone())
+                    .or_insert_with(|| self.service(d))
+                    .clone()
+            });
+            if let Some(name) = &m.service {
+                *counts.entry(name.clone()).or_default() += 1;
+                if !self.grouped.is_empty()
+                    && !m.sent
+                    && !self.grouped.contains(&name.to_lowercase())
+                {
+                    *ungrouped.entry(name.clone()).or_default() += 1;
+                }
+            }
+        }
+        let mut ungrouped: Vec<(String, u64)> = ungrouped.into_iter().collect();
+        ungrouped.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let rare = self.rare.as_ref().map(|rare| {
+            let folded: HashMap<&str, u64> = counts
+                .iter()
+                .filter(|(name, n)| **n < rare.below && !self.named(name))
+                .map(|(name, n)| (name.as_str(), *n))
+                .collect();
+            for m in all.iter_mut() {
+                if m.service.as_deref().is_some_and(|s| folded.contains_key(s)) {
+                    m.service = Some(rare.name.clone());
+                }
+            }
+            RareReport {
+                below: rare.below,
+                name: rare.name.clone(),
+                services: folded.len() as u64,
+                messages: folded.values().sum(),
+            }
+        });
+        (ungrouped, rare)
+    }
+
     /// The destination a row's `to` gives this message.
     fn resolve(&self, dest: &Dest, m: &Facts) -> std::result::Result<Dest, NoService> {
         let Dest::To { address, path } = dest else {
@@ -823,9 +1153,9 @@ impl Table {
             return Ok(dest.clone());
         }
         let name = m
-            .from_domain
-            .as_deref()
-            .and_then(|d| self.service(d))
+            .service
+            .clone()
+            .or_else(|| m.from_domain.as_deref().and_then(|d| self.service(d)))
             .ok_or(NoService::Sender)?;
         if path[0] == SERVICE && RESERVED.contains(&name.to_lowercase().as_str()) {
             return Err(NoService::Reserved);
@@ -847,6 +1177,11 @@ impl Table {
 
     /// The row that takes a message, or None when none does.
     pub fn decide(&self, m: &Facts) -> Option<usize> {
+        let mut m = m.clone();
+        if m.service.is_none() {
+            m.service = m.from_domain.as_deref().and_then(|d| self.service(d));
+        }
+        let m = &m;
         self.rows
             .iter()
             .position(|r| r.matches(m) && self.resolve(&r.dest, m).is_ok())
@@ -891,8 +1226,19 @@ pub struct Totals {
     pub review_bytes: u64,
 }
 
+/// What `sorting.rare` folded into one name.
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+pub struct RareReport {
+    pub below: u64,
+    pub name: String,
+    pub services: u64,
+    pub messages: u64,
+}
+
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 pub struct FolderPlan {
+    /// The account, when there are several; empty for one, and for a `role` row that names none.
+    pub account: String,
     pub folder: String,
     pub messages: u64,
     pub bytes: u64,
@@ -901,6 +1247,7 @@ pub struct FolderPlan {
 /// A folder that `{service}` named, with the sender domains that share it.
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 pub struct ServiceFolder {
+    pub account: String,
     pub folder: String,
     pub messages: u64,
     pub domains: Vec<String>,
@@ -919,6 +1266,9 @@ pub struct SortReport {
     pub folders: Vec<FolderPlan>,
     /// The folders derived from sender domains, so that a wrong merge can be seen.
     pub services: Vec<ServiceFolder>,
+    /// The services that are in no group of `[groups]`, most messages first (own messages not counted).
+    pub ungrouped: Vec<(String, u64)>,
+    pub rare: Option<RareReport>,
     pub warnings: Vec<String>,
 }
 
@@ -998,6 +1348,7 @@ pub fn facts(store: &Store) -> Result<Vec<Facts>> {
                 recipients: Vec::new(),
                 labels: Vec::new(),
                 places: Vec::new(),
+                service: None,
             })
         })
         .map_err(sql)?;
@@ -1067,7 +1418,8 @@ pub type Decisions = Vec<(i64, Option<usize>, Dest)>;
 
 /// What the table decides, without writing anything: the report and the row that took each message.
 pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport, Decisions)> {
-    let all = facts(store)?;
+    let mut all = facts(store)?;
+    let (ungrouped, rare) = table.assign_services(&mut all);
     if table.uses_subject() && all.iter().any(|m| m.subject.is_none()) {
         return Err(Error::Refused(
             "the table asks for `subject`, and the inventory holds messages surveyed before subjects were kept: survey again".into(),
@@ -1077,18 +1429,26 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
     let mut rest = Acc::default();
     let mut decisions: Decisions = Vec::with_capacity(all.len());
     let mut warnings = Vec::new();
-    let mut folders: BTreeMap<String, (String, u64, u64)> = BTreeMap::new();
+    let mut folders: BTreeMap<(String, String), (String, u64, u64)> = BTreeMap::new();
     let mut oversize = 0u64;
-    let mut spelled: HashMap<String, String> = HashMap::new();
+    let account_of = |dest: &Dest, row: Option<usize>| -> String {
+        match dest {
+            Dest::To { .. } => table.accounts.name_of(dest),
+            _ => row
+                .and_then(|i| table.rows[i].account.clone())
+                .unwrap_or_default(),
+        }
+    };
+    let mut spelled: HashMap<String, HashMap<String, String>> = HashMap::new();
     for dest in table.rows.iter().map(|r| &r.dest).chain([&table.unmatched]) {
         if let Dest::To { path, .. } = dest
             && !path.iter().any(|l| l == SERVICE)
         {
             // already checked when the table was read
-            let _ = spell(&mut spelled, path);
+            let _ = spell(spelled.entry(account_of(dest, None)).or_default(), path);
         }
     }
-    let mut services: BTreeMap<String, (u64, BTreeSet<String>)> = BTreeMap::new();
+    let mut services: BTreeMap<(String, String), (u64, BTreeSet<String>)> = BTreeMap::new();
     let (mut no_sender, mut reserved) = (0u64, 0u64);
     for m in &all {
         let mut taken: Option<(usize, Dest)> = None;
@@ -1123,7 +1483,8 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
             }
         };
         if let Dest::To { path, .. } = &dest {
-            if let Err((folder, first)) = spell(&mut spelled, path) {
+            let account = spelled.entry(account_of(&dest, taken)).or_default();
+            if let Err((folder, first)) = spell(account, path) {
                 return Err(Error::Config(format!(
                     "the folder `{folder}` differs only by case from `{first}`; the target treats them as one: change the table or [services]"
                 )));
@@ -1132,7 +1493,9 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
                 matches!(&table.rows[i].dest, Dest::To { path, .. } if path.iter().any(|l| l == SERVICE))
             });
             if derived {
-                let e = services.entry(path.join("/")).or_default();
+                let e = services
+                    .entry((account_of(&dest, taken), path.join("/")))
+                    .or_default();
                 e.0 += 1;
                 if let Some(domain) = m.from_group.as_ref().or(m.from_domain.as_ref()) {
                     e.1.insert(domain.clone());
@@ -1141,7 +1504,7 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
         }
         if let Some(folder) = dest.folder() {
             let e = folders
-                .entry(folder.to_lowercase())
+                .entry((account_of(&dest, taken), folder.to_lowercase()))
                 .or_insert((folder, 0, 0));
             e.1 += 1;
             e.2 += m.size;
@@ -1186,23 +1549,37 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
         }
     }
     // every folder a plus part needs, its parents included
-    let mut tags: BTreeSet<String> = BTreeSet::new();
+    let mut tags: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     let mut deepest = 0u64;
-    for (key, (folder, _, _)) in &folders {
+    for ((account, key), (folder, _, _)) in &folders {
         if folder == "INBOX" || ROLES.contains(&folder.as_str()) {
             continue;
         }
         let levels: Vec<&str> = key.split('/').collect();
         deepest = deepest.max(levels.len() as u64);
-        tags.extend((1..=levels.len()).map(|n| levels[..n].join("/")));
+        tags.entry(account.as_str())
+            .or_default()
+            .extend((1..=levels.len()).map(|n| levels[..n].join("/")));
     }
-    if let Some(max) = limits.max_mailboxes
-        && tags.len() as u64 > max
-    {
-        warnings.push(format!(
-            "{} folders would be created but the target allows {max}",
-            tags.len()
-        ));
+    for (account, tags) in &tags {
+        let own = table
+            .accounts()
+            .into_iter()
+            .find(|a| a.0 == *account)
+            .and_then(|a| a.1);
+        if let Some(max) = own.or(limits.max_mailboxes)
+            && tags.len() as u64 > max
+        {
+            let at = if account.is_empty() {
+                "the target".to_owned()
+            } else {
+                format!("the account {account}")
+            };
+            warnings.push(format!(
+                "{} folders would be created but {at} allows {max}",
+                tags.len()
+            ));
+        }
     }
     if let Some(max) = limits.max_mailbox_depth
         && deepest > max
@@ -1253,8 +1630,11 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
         totals,
         folders: {
             // the inbox first, then the special folders, then the folders the plus parts make
-            let mut all: Vec<(String, u64, u64)> = folders.into_values().collect();
-            all.sort_by_key(|(f, _, _)| {
+            let mut all: Vec<(String, String, u64, u64)> = folders
+                .into_iter()
+                .map(|((account, _), (f, n, b))| (account, f, n, b))
+                .collect();
+            all.sort_by_key(|(account, f, _, _)| {
                 let rank = if f == "INBOX" {
                     0
                 } else if ROLES.contains(&f.as_str()) {
@@ -1262,12 +1642,13 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
                 } else {
                     2
                 };
-                (rank, f.to_lowercase())
+                (account.clone(), rank, f.to_lowercase())
             });
             all
         }
         .into_iter()
-        .map(|(folder, messages, bytes)| FolderPlan {
+        .map(|(account, folder, messages, bytes)| FolderPlan {
+            account,
             folder,
             messages,
             bytes,
@@ -1275,12 +1656,15 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
         .collect(),
         services: services
             .into_iter()
-            .map(|(folder, (messages, domains))| ServiceFolder {
+            .map(|((account, folder), (messages, domains))| ServiceFolder {
+                account,
                 folder,
                 messages,
                 domains: domains.into_iter().collect(),
             })
             .collect(),
+        ungrouped,
+        rare,
         warnings,
     };
     Ok((report, decisions))
@@ -1389,17 +1773,27 @@ pub fn render(r: &SortReport) -> String {
         t.review_messages,
         human(t.review_bytes)
     ));
+    let several = r.folders.iter().any(|f| !f.account.is_empty());
+    let named = |account: &str, folder: &str| {
+        if several {
+            format!("{account}: {folder}")
+        } else {
+            folder.to_owned()
+        }
+    };
     if !r.folders.is_empty() {
         let mut rows = vec![
             ["folder of the target", "messages", "size"]
                 .map(String::from)
                 .to_vec(),
         ];
-        rows.extend(
-            r.folders
-                .iter()
-                .map(|f| vec![f.folder.clone(), f.messages.to_string(), human(f.bytes)]),
-        );
+        rows.extend(r.folders.iter().map(|f| {
+            vec![
+                named(&f.account, &f.folder),
+                f.messages.to_string(),
+                human(f.bytes),
+            ]
+        }));
         out.push('\n');
         out.push_str(&table(&rows, &[1, 2]));
     }
@@ -1411,11 +1805,31 @@ pub fn render(r: &SortReport) -> String {
         ];
         rows.extend(r.services.iter().map(|s| {
             vec![
-                s.folder.clone(),
+                named(&s.account, &s.folder),
                 s.messages.to_string(),
                 s.domains.join(", "),
             ]
         }));
+        out.push('\n');
+        out.push_str(&table(&rows, &[1]));
+    }
+    if let Some(rare) = &r.rare {
+        out.push_str(&format!(
+            "\nrare: {} services with fewer than {} messages ({} messages) are named `{}`\n",
+            rare.services, rare.below, rare.messages, rare.name
+        ));
+    }
+    if !r.ungrouped.is_empty() {
+        let mut rows = vec![
+            ["service in no group", "messages"]
+                .map(String::from)
+                .to_vec(),
+        ];
+        rows.extend(
+            r.ungrouped
+                .iter()
+                .map(|(name, n)| vec![name.clone(), n.to_string()]),
+        );
         out.push('\n');
         out.push_str(&table(&rows, &[1]));
     }
@@ -1603,7 +2017,8 @@ mod tests {
             .contains("cannot hold")
         );
         assert!(
-            err(&format!("{head}unmatched = \"you@example.org\"\n")).contains("one account only")
+            err(&format!("{head}unmatched = \"you@example.org\"\n"))
+                .contains("not an address of the target account")
         );
         assert!(
             err(&format!("{head}unmatched = \"me+Trash@example.org\"\n"))
@@ -1741,5 +2156,92 @@ mod tests {
         assert_eq!(t.decide(&facts_of("c@y.example")), None);
         assert_eq!(t.dest(None), &Dest::Review);
         assert_eq!(t.hash.len(), 64);
+    }
+
+    fn several() -> Accounts {
+        Accounts(
+            ["me", "shops"]
+                .iter()
+                .map(|n| Account {
+                    name: Some((*n).to_owned()),
+                    addresses: vec![format!("{n}@example.org")],
+                    max_mailboxes: None,
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn an_address_belongs_to_exactly_one_account() {
+        let read = |to: &str, accounts: Accounts| {
+            let text = format!("version = 1\n[[row]]\nname = \"x\"\n{to}\n");
+            Table::parse_with(&text, accounts, None)
+        };
+        let t = read("to = \"shops+a@example.org\"", several()).unwrap();
+        assert_eq!(t.account_of("shops+a@Example.org"), Some("shops"));
+        let err = read("to = \"you@example.org\"", several()).unwrap_err();
+        assert!(err.to_string().contains("none of the"), "{err}");
+        let mut twice = several();
+        twice.0[1].addresses.push("me@example.org".into());
+        let err = read("role = \"sent\"", twice).unwrap_err();
+        assert!(err.to_string().contains("two accounts"), "{err}");
+        assert!(read("role = \"sent\"\naccount = \"shops\"", several()).is_ok());
+        for wrong in [
+            "role = \"sent\"\naccount = \"nobody\"",
+            "to = \"me@example.org\"\naccount = \"shops\"",
+        ] {
+            assert!(read(wrong, several()).is_err(), "{wrong}");
+        }
+        // the same folder name in two accounts, written differently, is two folders
+        let two = "to = \"me+A@example.org\"\n[[row]]\nname = \"y\"\nto = \"shops+a@example.org\"";
+        assert!(read(two, several()).is_ok());
+    }
+
+    #[test]
+    fn groups_not_and_rare_services() {
+        let text = "version = 1\n[groups]\nshop = [\"Alpha\", \"beta\"]\n\
+                    [[row]]\nname = \"shops\"\nto = \"me+{service}@example.org\"\nwhen = { group = \"shop\" }\n\
+                    [[row]]\nname = \"people\"\nto = \"me+people@example.org\"\n\
+                    when = { from_domain = \"*.test\", not = { from = [\"info@*\", \"noreply@*\"] } }\n";
+        let rare = Rare {
+            below: 3,
+            name: "various".into(),
+        };
+        let t = Table::parse_with(text, Accounts::one(&addresses()), Some(rare.clone())).unwrap();
+        let mut all: Vec<Facts> = [
+            "a@alpha.test",
+            "a@gamma.test",
+            "a@gamma.test",
+            "a@gamma.test",
+            "info@delta.test",
+        ]
+        .map(facts_of)
+        .into();
+        let (ungrouped, folded) = t.assign_services(&mut all);
+        assert_eq!(ungrouped, [("gamma".into(), 3), ("delta".into(), 1)]);
+        let folded = folded.unwrap();
+        // alpha is named by a group and keeps its name, delta is rare
+        assert_eq!((folded.services, folded.messages), (1, 1));
+        let services: Vec<_> = all.iter().map(|m| m.service.clone().unwrap()).collect();
+        assert_eq!(services, ["alpha", "gamma", "gamma", "gamma", "various"]);
+        let taken: Vec<_> = all.iter().map(|m| t.decide(m)).collect();
+        assert_eq!(taken, [Some(0), Some(1), Some(1), Some(1), None]);
+        // the outcomes belong to the table and the rule for rare services
+        let without = Table::parse(text, &addresses()).unwrap();
+        assert_ne!(t.hash, without.hash);
+    }
+
+    #[test]
+    fn groups_and_not_are_checked() {
+        let head = "version = 1\n";
+        let groups = "[groups]\na = [\"x\"]\nb = [\"X\"]\n";
+        assert!(err(&format!("{head}{groups}")).contains("two groups"));
+        let row = |when: &str| {
+            err(&format!(
+                "{head}[[row]]\nname = \"r\"\nto = \"me@example.org\"\nwhen = {when}\n"
+            ))
+        };
+        assert!(row("{ group = \"none\" }").contains("has no `none`"));
+        assert!(row("{ not = {} }").contains("exclude every message"));
     }
 }

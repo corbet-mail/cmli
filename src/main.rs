@@ -346,7 +346,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Sort { job, dry_run, json } => {
             let job = Job::load(&job)?;
             let sorting_job = job.sorting()?;
-            let table = sorting::Table::load(&sorting_job.table, &sorting_job.addresses)?;
+            let table = sorting::Table::for_job(sorting_job)?;
             let r = if dry_run {
                 let store = cmli::inventory::Store::open_existing(job.inventory_path()?)?;
                 sorting::dry_run(&store, &table, &job.sort_limits())?

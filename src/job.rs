@@ -102,10 +102,70 @@ pub struct Sorting {
     /// The owner's sorting table (see the README).
     pub table: PathBuf,
     /// The addresses that name the target account (its aliases, without a plus part). A row may send mail only
-    /// to `one of these` or to one of these with a plus part.
+    /// to `one of these` or to one of these with a plus part. Left out when `[[sorting.account]]` declares several.
+    #[serde(default)]
     pub addresses: Vec<String>,
     /// Warn when the outcomes need more folders than this. Default: `[limits] max_mailboxes`.
     pub max_mailboxes: Option<u64>,
+    /// The accounts `place` may file into, each with its addresses.
+    #[serde(default, rename = "account")]
+    pub accounts: Vec<SortAccount>,
+    /// Services with few messages share one name.
+    pub rare: Option<Rare>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SortAccount {
+    /// Its name in the JMAP session.
+    pub account: String,
+    pub addresses: Vec<String>,
+    /// How many folders it may hold; `sorting.max_mailboxes` when left out.
+    pub max_mailboxes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rare {
+    pub below: u64,
+    pub name: String,
+}
+
+impl Sorting {
+    fn check(&self) -> Result<()> {
+        let bad = |why: &str| Err(Error::Config(why.into()));
+        if !self.accounts.is_empty() && !self.addresses.is_empty() {
+            return bad("give either sorting.addresses or [[sorting.account]], not both");
+        }
+        let mut names = std::collections::HashSet::new();
+        for a in &self.accounts {
+            if a.account.is_empty() || a.addresses.is_empty() {
+                return bad(
+                    "every [[sorting.account]] needs its `account` and at least one address",
+                );
+            }
+            if !names.insert(&a.account) {
+                return bad("two [[sorting.account]] entries name the same account");
+            }
+        }
+        if let Some(rare) = &self.rare
+            && (rare.below == 0 || rare.name.is_empty())
+        {
+            return bad("sorting.rare needs `below` of at least 1 and a `name`");
+        }
+        Ok(())
+    }
+
+    /// Whether the job files into several accounts, which only `sort` and `place` know.
+    pub fn one_account(&self, command: &str) -> Result<()> {
+        if self.accounts.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Config(format!(
+                "`{command}` works on one account: [[sorting.account]] is for `sort` and `place`"
+            )))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -199,6 +259,9 @@ impl Job {
             return Err(Error::Config(
                 "source.account belongs to jmap sources".into(),
             ));
+        }
+        if let Some(sorting) = &self.sorting {
+            sorting.check()?;
         }
         match s.kind {
             SourceKind::Jmap => {

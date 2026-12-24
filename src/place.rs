@@ -519,7 +519,7 @@ pub fn run(
             Error::Config("place needs `[place] from = [folders]` in the job file".into())
         })?;
     let sorting = job.sorting()?;
-    let table = Table::load(&sorting.table, &sorting.addresses)?;
+    let table = Table::for_job(sorting)?;
     let store = Store::open_existing(job.inventory_path()?)?;
     if store.meta("identity")?.as_deref() != Some(survey::identity(&job.source).as_str()) {
         return Err(Error::Refused(

@@ -337,6 +337,9 @@ fn by_folder(proven: Vec<(String, u64, u64, u64)>) -> Vec<receipt::Folder> {
 
 /// Verifies the job. On success an IMAP source gets a receipt; on any problem a stale receipt is removed.
 pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
+    if let Some(sorting) = &job.sorting {
+        sorting.one_account("verify")?;
+    }
     let target = job.target()?;
     if target.tls_pin.is_some() {
         return Err(Error::Config(
