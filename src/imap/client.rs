@@ -774,6 +774,39 @@ impl Connection {
         Ok(())
     }
 
+    /// Reads flags and, where the server has them, labels of the messages up to `last_uid`: what changes about
+    /// a message that was read before. `each` gets them a command at a time.
+    pub fn states(
+        &mut self,
+        exists: u64,
+        last_uid: u64,
+        each: &mut dyn FnMut(Vec<Msg>) -> Result<()>,
+    ) -> Result<()> {
+        const CHUNK: u64 = 2000;
+        if last_uid == 0 || exists == 0 {
+            return Ok(());
+        }
+        let labels = if self.is_gmail() { " X-GM-LABELS" } else { "" };
+        let end = self.first_seq_after(exists, last_uid)? - 1;
+        let mut from = 1;
+        while from <= end {
+            let to = (from + CHUNK - 1).min(end);
+            let reply = self.run_ok(&format!("FETCH {from}:{to} (UID FLAGS{labels})"))?;
+            each(
+                reply
+                    .data
+                    .iter()
+                    .filter(|d| d.len() == 3 && d[1].is_atom("FETCH"))
+                    .filter_map(|d| d[2].list())
+                    .map(parse_fetch)
+                    .filter(|m| m.uid > 0 && m.uid <= last_uid)
+                    .collect(),
+            )?;
+            from = to + 1;
+        }
+        Ok(())
+    }
+
     /// Reads whole messages by uid from the open folder, without marking them read (`BODY.PEEK`). `uids` is a
     /// uid set as the protocol writes it (`4,9,12:15`). `each` gets the messages as they arrive.
     pub fn bodies(&mut self, uids: &str, each: &mut dyn FnMut(Msg) -> Result<()>) -> Result<()> {

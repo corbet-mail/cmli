@@ -599,6 +599,59 @@ impl Store {
         tx.commit().map_err(sql)
     }
 
+    /// Brings flags and labels of messages read before up to date: `(uid, seen, flags, sent, labels)`. What was
+    /// decided about one that changed no longer counts.
+    pub fn refresh(
+        &mut self,
+        folder: i64,
+        all: &[(u64, bool, String, bool, Vec<String>)],
+    ) -> Result<()> {
+        let tx = self.db.transaction().map_err(sql)?;
+        for (uid, seen, flags, sent, labels) in all {
+            let known: Option<(i64, bool, String, bool)> = tx
+                .query_row(
+                    "SELECT id, seen, flags, sent FROM messages WHERE folder = ?1 AND uid = ?2",
+                    params![folder, *uid as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(sql)?;
+            let Some((id, was_seen, was_flags, was_sent)) = known else {
+                continue;
+            };
+            let had: std::collections::BTreeSet<String> = {
+                let mut st = tx
+                    .prepare_cached("SELECT label FROM labels WHERE message = ?1")
+                    .map_err(sql)?;
+                st.query_map([id], |r| r.get(0))
+                    .map_err(sql)?
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(sql)?
+            };
+            let has: std::collections::BTreeSet<String> = labels.iter().cloned().collect();
+            if (was_seen, &was_flags, was_sent, &had) == (*seen, flags, *sent, &has) {
+                continue;
+            }
+            tx.execute(
+                "UPDATE messages SET seen = ?2, flags = ?3, sent = ?4 WHERE id = ?1",
+                params![id, seen, flags, sent],
+            )
+            .map_err(sql)?;
+            tx.execute("DELETE FROM labels WHERE message = ?1", [id])
+                .map_err(sql)?;
+            for label in &has {
+                tx.execute(
+                    "INSERT INTO labels(message, label) VALUES(?1, ?2)",
+                    params![id, label],
+                )
+                .map_err(sql)?;
+            }
+            tx.execute("DELETE FROM outcomes WHERE message = ?1", [id])
+                .map_err(sql)?;
+        }
+        tx.commit().map_err(sql)
+    }
+
     pub fn finish_folder(&self, folder: i64) -> Result<()> {
         // A folder that was read over for the subjects holds no subject-less message but those the source no
         // longer has. They go, except where a sorted run already fetched them.

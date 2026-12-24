@@ -461,6 +461,18 @@ fn imap_folders(
         let selected = conn.examine(&f.name)?;
         let state = store.begin_folder(&info, selected.uidvalidity, selected.exists, true)?;
         visited.push(state.id);
+        // flags and labels of what was read before change at the source
+        conn.states(selected.exists, state.last_uid, &mut |chunk| {
+            let all: Vec<_> = chunk
+                .into_iter()
+                .map(|m| {
+                    let labels: Vec<String> = m.labels.iter().map(|l| utf7::decode(l)).collect();
+                    let sent = written_by_owner(info.sent, &labels);
+                    (m.uid, m.seen(), m.flags.join(" "), sent, labels)
+                })
+                .collect();
+            store.refresh(state.id, &all)
+        })?;
         conn.inventory(selected.exists, state.last_uid, &mut |chunk| {
             let recs: Vec<Rec> = chunk
                 .into_iter()
