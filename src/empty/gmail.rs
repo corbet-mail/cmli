@@ -75,6 +75,21 @@ fn gm_id(m: &Msg) -> Option<u64> {
     m.gm_msgid.as_deref().and_then(|v| v.parse().ok())
 }
 
+/// Whether anything but the capability says that this is Gmail, where the ordinary way of emptying (copy,
+/// flag, expunge) could remove a message for good.
+pub(super) fn looks_like_it(job: &Job, receipt: &Receipt, listed: &[Folder]) -> bool {
+    let url = job.source.url.as_deref().unwrap_or_default();
+    let host = url.split("://").last().unwrap_or_default();
+    let host = host.split([':', '/']).next().unwrap_or_default();
+    ["imap.gmail.com", "imap.googlemail.com"]
+        .iter()
+        .any(|g| host.eq_ignore_ascii_case(g))
+        || receipt.folders.iter().any(|f| !f.gm_msgids.is_empty())
+        || listed
+            .iter()
+            .any(|f| f.name.starts_with("[Gmail]") || f.name.starts_with("[Google Mail]"))
+}
+
 /// The folder the server itself declares for a role; a guess from a name is not enough to delete by.
 fn declared<'a>(listed: &'a [Folder], role: Role, what: &str) -> Result<&'a Folder> {
     listed
@@ -145,13 +160,28 @@ pub(super) fn plan(
     let mut known = journal.read()?;
     let arrived: Vec<u64> = known
         .moving
-        .iter()
+        .keys()
         .copied()
         .filter(|gm| trash_ids.contains(gm) && !all_ids.contains(gm))
         .collect();
     if !arrived.is_empty() {
-        journal.record(State::Moved, &arrived)?;
+        journal.record(State::Moved, &unplaced(&arrived))?;
         known.moved.extend(arrived);
+    }
+
+    // An announced message that is in All Mail under a later uid has been away: the owner took it back.
+    let returned: Vec<u64> = in_all
+        .iter()
+        .filter(|(uid, (_, gm))| {
+            known.moving.get(gm).is_some_and(|at| {
+                at.is_some_and(|(v, was)| v == all_sel.uidvalidity && **uid > was)
+            })
+        })
+        .map(|(_, (_, gm))| *gm)
+        .collect();
+    if !returned.is_empty() {
+        journal.record(State::Moved, &unplaced(&returned))?;
+        known.moved.extend(returned);
     }
 
     let mut moves = Vec::new();
@@ -185,6 +215,10 @@ pub(super) fn plan(
         moves,
     });
     Ok(())
+}
+
+fn unplaced(ids: &[u64]) -> Vec<(u64, Option<(u64, u64)>)> {
+    ids.iter().map(|gm| (*gm, None)).collect()
 }
 
 fn surprise(what: impl std::fmt::Display) -> Error {
@@ -295,10 +329,68 @@ pub(super) fn execute(conn: &mut Connection, job: &Job, work: &Work) -> Result<D
     let mut done = Done::default();
     for batch in batches(&work.moves) {
         let ids: Vec<u64> = batch.iter().map(|i| i.gm).collect();
-        journal.record(State::Moving, &ids)?;
+        let from: Vec<_> = batch
+            .iter()
+            .map(|i| (i.gm, Some((work.all_validity, i.uid))))
+            .collect();
+        journal.record(State::Moving, &from)?;
         move_batch(conn, work, batch)?;
-        journal.record(State::Moved, &ids)?;
+        journal.record(State::Moved, &unplaced(&ids))?;
         done.removed += batch.len() as u64;
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::receipt::{self, Place};
+
+    #[test]
+    fn each_sign_of_gmail_counts_by_itself() {
+        let looks = |url: &str, ids: bool, folder: &str| {
+            let job = Job::parse(
+                &format!(
+                    "[source]\nkind = \"imap\"\nurl = \"{url}\"\nuser = \"u\"\npassword = \"file:p\"\n\n\
+                     [target]\nurl = \"https://mail.example.net\"\nuser = \"a\"\npassword = \"file:p\"\n\
+                     account = \"person\"\n\n[archive]\npath = \"/nowhere\"\n"
+                ),
+                "test",
+            )
+            .unwrap();
+            let place = || Place {
+                url: String::new(),
+                who: String::new(),
+            };
+            let receipt = Receipt {
+                version: receipt::VERSION,
+                created: 0,
+                source: place(),
+                target: place(),
+                folders: vec![receipt::Folder {
+                    name: "INBOX".into(),
+                    uidvalidity: 1,
+                    messages: vec![(1, 1)],
+                    gm_msgids: ids.then_some((1, 1)).into_iter().collect(),
+                }],
+                target_limit: None,
+                too_large: 0,
+            };
+            let listed = [Folder {
+                name: folder.into(),
+                delimiter: None,
+                attrs: Vec::new(),
+                role: None,
+                role_declared: false,
+            }];
+            looks_like_it(&job, &receipt, &listed)
+        };
+        let other = "imaps://mail.example.org";
+        assert!(!looks(other, false, "INBOX"));
+        assert!(looks(other, true, "INBOX"));
+        assert!(looks(other, false, "[Gmail]/All Mail"));
+        assert!(looks(other, false, "[Google Mail]/Trash"));
+        assert!(looks("imaps://imap.gmail.com:993", false, "INBOX"));
+        assert!(looks("imaps://IMAP.GoogleMail.com", false, "INBOX"));
+    }
 }

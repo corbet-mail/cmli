@@ -6,7 +6,7 @@
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -25,6 +25,9 @@ struct Line {
     user: String,
     gm: u64,
     state: State,
+    /// `moving`: the UIDVALIDITY of All Mail and the uid it had there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<(u64, u64)>,
 }
 
 /// This account's messages, by Gmail id.
@@ -33,7 +36,7 @@ pub struct Known {
     /// Seen in the Trash folder after a move.
     pub moved: BTreeSet<u64>,
     /// Announced, and never seen there: a run stopped during the move.
-    pub moving: BTreeSet<u64>,
+    pub moving: BTreeMap<u64, Option<(u64, u64)>>,
 }
 
 pub struct Journal {
@@ -68,24 +71,29 @@ impl Journal {
             .filter(|l| l.url == self.url && l.user == self.user)
         {
             match l.state {
-                State::Moved => out.moved.insert(l.gm),
-                State::Moving => out.moving.insert(l.gm),
-            };
+                State::Moved => {
+                    out.moved.insert(l.gm);
+                }
+                State::Moving => {
+                    out.moving.insert(l.gm, l.from);
+                }
+            }
         }
-        out.moving.retain(|gm| !out.moved.contains(gm));
+        out.moving.retain(|gm, _| !out.moved.contains(gm));
         Ok(out)
     }
 
     /// Records one step for these messages and returns only when it is on disk.
-    pub fn record(&self, state: State, ids: &[u64]) -> Result<()> {
+    pub fn record(&self, state: State, ids: &[(u64, Option<(u64, u64)>)]) -> Result<()> {
         // A line cut short by an earlier stop must not swallow the first new one.
         let mut text = String::from("\n");
-        for gm in ids {
+        for (gm, from) in ids {
             let line = Line {
                 url: self.url.clone(),
                 user: self.user.clone(),
                 gm: *gm,
                 state,
+                from: *from,
             };
             text.push_str(&serde_json::to_string(&line).map_err(|e| Error::Io(e.to_string()))?);
             text.push('\n');

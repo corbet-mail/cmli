@@ -376,6 +376,18 @@ fn a_stale_foreign_or_missing_receipt_is_refused() {
     let err = empty::plan(&foreign.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
     assert!(err.to_string().contains("another job"), "{err}");
 
+    // Each of the four names alone ties the receipt to its job.
+    let others: [fn(&mut Receipt); 3] = [
+        |r| r.source.url = "imap://elsewhere.example.org".into(),
+        |r| r.source.who = "somebody else".into(),
+        |r| r.target.url = "https://elsewhere.example.org".into(),
+    ];
+    for other in others {
+        let c = case(|_| {}, other);
+        let err = empty::plan(&c.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
+        assert!(err.to_string().contains("another job"), "{err}");
+    }
+
     let none = case(|_| {}, |_| {});
     std::fs::remove_file(none.job.receipt_path().unwrap()).unwrap();
     let err = empty::plan(&none.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();

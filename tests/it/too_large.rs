@@ -263,3 +263,17 @@ fn a_run_that_failed_only_on_messages_too_big_counts_and_names_them() {
         assert!(report.is_err(), "{at_target:?}");
     }
 }
+
+#[test]
+fn a_partly_failed_export_with_nothing_missing_and_nothing_over_the_limit_is_an_error() {
+    let c = case();
+    archive(&c.dir.path().join("archive.sqlite"), &c.messages);
+    let target = jmap(1_000_000, c.messages.clone());
+    let program = c.dir.executable(
+        "engine",
+        "#!/bin/sh\n[ \"$1\" = export ] && exit 5\nexit 0\n",
+    );
+    let j = job(&c, &target, None, &program.display().to_string());
+    let err = engine::run(&j, &RunOptions::default(), &mut Vec::new()).unwrap_err();
+    assert!(err.to_string().contains("status 5"), "{err}");
+}

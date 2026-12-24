@@ -449,3 +449,53 @@ fn mail_that_arrives_during_a_run_is_no_surprise() {
         );
     }
 }
+
+#[test]
+fn gmail_without_its_message_ids_is_touched_in_neither_mode() {
+    for offer_move in [true, false] {
+        let c = case(
+            |s| {
+                s.gmail = false;
+                s.offer_move = offer_move;
+            },
+            |_| {},
+        );
+        for mode in [Mode::Trash, Mode::Delete] {
+            let err = empty::plan(&c.job, mode, None, quick(), receipt::now()).unwrap_err();
+            assert!(
+                matches!(err, Error::Refused(_)) && err.to_string().contains("X-GM-EXT-1"),
+                "{err}"
+            );
+        }
+        assert_eq!(changes(&c), Vec::<String>::new());
+    }
+}
+
+/// The run is cut off after the move, and the owner takes the message back before any later run looks.
+#[test]
+fn a_message_taken_back_before_the_move_was_ever_seen_is_left_alone() {
+    let c = case(|s| s.cut_after_move = Some(1), |_| {});
+    assert!(carry_out(&c, None).is_err());
+    take_back(&c, 1);
+    verified_again(&c, 1);
+    assert_eq!(carry_out(&c, None).unwrap(), 0);
+    assert_eq!(ids(&c, ALL), [1, 2, 3, 4]);
+}
+
+/// A uid of another numbering says nothing about whether an announced message has been away.
+#[test]
+fn an_announced_message_in_a_renumbered_folder_is_not_taken_for_taken_back() {
+    let c = case(|s| s.cut_before_move = Some(1), |_| {});
+    assert!(carry_out(&c, None).is_err());
+    {
+        let mut st = c.fake.state.lock().unwrap();
+        st.folders[2].uidvalidity = 2000;
+        st.folders[2].messages[0].uid = 4001;
+    }
+    verified_again(&c, 1);
+    let path = c.job.receipt_path().unwrap();
+    let mut r = Receipt::read(&path).unwrap();
+    r.folders[0].uidvalidity = 2000;
+    r.write(&path).unwrap();
+    assert_eq!(carry_out(&c, None).unwrap(), 1);
+}

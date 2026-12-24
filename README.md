@@ -530,8 +530,10 @@ rely on them:
   label folders with it;
 * a message the owner takes back out of the Trash is left alone by later runs, also after another `verify`.
   For this the moves are recorded in a journal beside the receipt (`<receipt>.journal`). Keep it as long as the
-  mailbox is being emptied: without it such a message is moved again. A message taken back before any later
-  run saw it arrive (the moving run was cut off) is moved again;
+  mailbox is being emptied: without it such a message is moved again. This also holds when the moving run was
+  cut off: the message is then recognised by its new UID;
+* a session in which the server does not offer `X-GM-EXT-1`, but which is Gmail by its host name, its
+  `[Gmail]` or `[Google Mail]` folders or the ids in the receipt, is refused in both modes;
 * the job must skip the trash role, and the server must offer `MOVE` and `UIDPLUS` and declare the All Mail and
   Trash folders (whatever their localized names; a name alone is not trusted);
 * the first batch is one message, the following ones are 100. After each, both folders are read back: the moved

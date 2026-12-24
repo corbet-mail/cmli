@@ -200,6 +200,13 @@ fn plan_on(
         ));
     }
     let listed = conn.list()?;
+    if !conn.is_gmail() && gmail::looks_like_it(job, receipt, &listed) {
+        return Err(Error::Refused(
+            "this is Gmail, but the server does not offer its message ids (X-GM-EXT-1) in this session; \
+             nothing is touched without them"
+                .into(),
+        ));
+    }
     let mut plan = Plan {
         mode,
         folders: Vec::new(),
