@@ -326,7 +326,8 @@ cmli place  --job account.toml --confirm "place 812 messages of person (1f0c9a2b
   only. A run that was interrupted is finished by the same command with the same phrase.
 * `cmli place --job account.toml --undo <journal>` shows the way back and its phrase; with `--confirm` every
   message that is still where `place` put it goes back into the folders it was in before (before the first move,
-  when `place` moved it more than once in a row). Folders that `place` created stay.
+  when `place` moved it more than once in a row). Folders that `place` created stay. Journal lines that cannot be read
+  are counted in the plan and in the summary (one cut line per interrupted run is normal).
 * One job, one account: `to` takes only addresses of `[sorting] addresses`. After a `place` or an undo, survey
   again before the next `sort`.
 

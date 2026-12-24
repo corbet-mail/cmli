@@ -1347,8 +1347,11 @@ fn place_finishes_after_an_interruption_and_leaves_alone_what_changed_meanwhile(
         "the message filed away stays there: {after:?}"
     );
 
-    // the journal of the first run covers both
+    // the journal of the first run covers both; a line that cannot be read is shown by number
     let journal = dir.path().join("inventory.sqlite.place.journal");
+    let mut text = std::fs::read(&journal).unwrap();
+    text.extend_from_slice(b"{\"id\":\"cut");
+    std::fs::write(&journal, text).unwrap();
     let mut out = Vec::new();
     cmli::place::undo(&loaded, &journal, None, Default::default(), &mut out).unwrap();
     let shown = String::from_utf8(out).unwrap();
@@ -1359,14 +1362,25 @@ fn place_finishes_after_an_interruption_and_leaves_alone_what_changed_meanwhile(
         .split('"')
         .next()
         .unwrap();
+    assert!(
+        shown.contains("1 lines of the journal could not be read"),
+        "{shown}"
+    );
+    let mut out = Vec::new();
     cmli::place::undo(
         &loaded,
         &journal,
         Some(phrase),
         Default::default(),
-        &mut Vec::new(),
+        &mut out,
     )
     .unwrap();
+    let done = String::from_utf8(out).unwrap();
+    let summary = done.split("moved ").last().unwrap();
+    assert!(
+        summary.contains("1 lines of the journal could not be read"),
+        "{done}"
+    );
     assert_eq!(contents(&server), before);
 
     // a change made with an old state is not carried out

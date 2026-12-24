@@ -317,11 +317,19 @@ struct Entry {
     before_paths: Vec<Vec<String>>,
 }
 
-/// Reads a journal. A last line that was cut off while it was written is ignored: nothing moved for it,
-/// since moving starts after the journal is on disk.
-fn read_journal(path: &Path) -> Result<Option<(Head, Vec<Entry>)>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+/// A journal as it was read.
+struct Journal {
+    head: Head,
+    entries: Vec<Entry>,
+    /// Lines that are not a whole entry. One per interrupted writing is normal: a line that was cut off moved
+    /// nothing, since moving starts after the journal is on disk. They are counted and shown, never just skipped.
+    unread: u64,
+}
+
+fn read_journal(path: &Path) -> Result<Option<Journal>> {
+    // as bytes: a line cut inside a character must not make the whole journal unreadable
+    let text = match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(Error::Io(format!(
@@ -339,10 +347,18 @@ fn read_journal(path: &Path) -> Result<Option<(Head, Vec<Entry>)>> {
     if head.journal != JOURNAL {
         return Err(bad());
     }
-    Ok(Some((
+    let mut journal = Journal {
         head,
-        lines.filter_map(|l| serde_json::from_str(l).ok()).collect(),
-    )))
+        entries: Vec::new(),
+        unread: 0,
+    };
+    for line in text.split_inclusive('\n').skip(1) {
+        match serde_json::from_str(line) {
+            Ok(entry) if line.ends_with('\n') => journal.entries.push(entry),
+            _ => journal.unread += 1,
+        }
+    }
+    Ok(Some(journal))
 }
 
 /// Per message: the folders to restore (those before the first move of the latest chain of moves) and
@@ -366,8 +382,8 @@ fn chains(entries: Vec<Entry>) -> BTreeMap<String, (Entry, Vec<Folders>)> {
 fn write_journal(path: &Path, head: Head, entries: Vec<Entry>) -> Result<()> {
     let io = |e: std::io::Error| Error::Io(format!("the journal {}: {e}", path.display()));
     let have = read_journal(path)?;
-    if let Some((old, _)) = &have
-        && (old.url != head.url || old.account != head.account)
+    if let Some(old) = &have
+        && (old.head.url != head.url || old.head.account != head.account)
     {
         return Err(Error::Refused(format!(
             "the journal {} belongs to another account",
@@ -388,7 +404,7 @@ fn write_journal(path: &Path, head: Head, entries: Vec<Entry>) -> Result<()> {
         text.push('\n');
     }
     let last: HashMap<String, Entry> = have
-        .map(|(_, entries)| entries)
+        .map(|j| j.entries)
         .unwrap_or_default()
         .into_iter()
         .map(|e| (e.id.clone(), e))
@@ -695,7 +711,12 @@ pub fn undo(
     out: &mut dyn Write,
 ) -> Result<Option<Done>> {
     let (url, account_name) = jmap_job(job)?;
-    let Some((head, entries)) = read_journal(journal)? else {
+    let Some(Journal {
+        head,
+        entries,
+        unread,
+    }) = read_journal(journal)?
+    else {
         return Err(Error::Refused(format!(
             "there is no journal at {}",
             journal.display()
@@ -739,6 +760,7 @@ pub fn undo(
         done.changed,
         done.gone
     )?;
+    unread_notice(unread, out)?;
     if !confirmed(confirm, &phrase, out)? {
         return Ok(None);
     }
@@ -764,7 +786,19 @@ pub fn undo(
     done.folders_created = tree.created;
     apply(&client, &moves, &mut opts, &mut done)?;
     summary(&done, out)?;
+    unread_notice(unread, out)?;
     Ok(Some(done))
+}
+
+/// Says how much of the journal could not be used.
+fn unread_notice(unread: u64, out: &mut dyn Write) -> Result<()> {
+    if unread > 0 {
+        writeln!(
+            out,
+            "notice: {unread} lines of the journal could not be read and are not undone (one cut line per interrupted run is normal)"
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -803,8 +837,18 @@ mod tests {
         file.write_all(b"{\"id\":\"9\",\"bef").unwrap();
         drop(file);
         write_journal(&path, head("a"), vec![entry("1"), entry("2")]).unwrap();
-        let (_, entries) = read_journal(&path).unwrap().unwrap();
-        assert_eq!(entries, [entry("1"), entry("2")]);
+        let journal = read_journal(&path).unwrap().unwrap();
+        assert_eq!(journal.entries, [entry("1"), entry("2")]);
+        assert_eq!(journal.unread, 1, "the cut line is counted");
+        // a damaged line, and one cut inside a character at the end
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"not an entry\n{\"id\":\"\xc3").unwrap();
+        drop(file);
+        let journal = read_journal(&path).unwrap().unwrap();
+        assert_eq!((journal.entries.len(), journal.unread), (2, 3));
         assert!(write_journal(&path, head("other"), vec![entry("3")]).is_err());
         #[cfg(unix)]
         {
