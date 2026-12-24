@@ -20,6 +20,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 pub const DOMAIN: &str = "example.test";
@@ -73,15 +74,72 @@ pub struct Server {
     log: PathBuf,
 }
 
+/// The lowest port this process takes for its servers.
+const FIRST_PORT: u32 = 12_000;
+
+/// A port for a server that is about to be started. Ports come from below the range the kernel hands out on
+/// its own (`ip_local_port_range`), so that no other test's `:0` listener or outgoing connection can get the
+/// port between this check and the server's own bind. One counter serves the whole test process, and where it
+/// starts depends on the process id, so that two test processes rarely meet.
 fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
-    l.local_addr().expect("its address").port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let ephemeral: u32 = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|range| range.split_whitespace().next()?.parse().ok())
+        .unwrap_or(32_768);
+    let span = ephemeral
+        .checked_sub(FIRST_PORT)
+        .filter(|n| *n > 100)
+        .expect("room for test ports below the ephemeral range");
+    let start = std::process::id().wrapping_mul(241);
+    for _ in 0..span {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = u16::try_from(FIRST_PORT + start.wrapping_add(n) % span).expect("a port number");
+        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port below {ephemeral}");
 }
 
-fn wait_for_port(port: u16, what: &str, log: &Path) {
+#[derive(Clone, Copy)]
+enum Speaks {
+    Http,
+    Imap,
+}
+
+/// Whether what listens on the port answers like the server that was started there.
+fn answers(port: u16, speaks: Speaks) -> bool {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    if stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .is_err()
+    {
+        return false;
+    }
+    if matches!(speaks, Speaks::Http)
+        && stream
+            .write_all(b"GET /.well-known/jmap HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            .is_err()
+    {
+        return false;
+    }
+    let mut first = String::new();
+    if BufReader::new(stream).read_line(&mut first).is_err() {
+        return false;
+    }
+    match speaks {
+        Speaks::Http => first.starts_with("HTTP/"),
+        Speaks::Imap => first.starts_with("* OK") && first.contains("Stalwart"),
+    }
+}
+
+fn wait_for_port(port: u16, speaks: Speaks, what: &str, log: &Path) {
     let end = Instant::now() + Duration::from_secs(90);
     while Instant::now() < end {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        if answers(port, speaks) {
             return;
         }
         std::thread::sleep(Duration::from_millis(150));
@@ -91,6 +149,13 @@ fn wait_for_port(port: u16, what: &str, log: &Path) {
         "{what} did not come up on port {port}; its log ends:\n{}",
         &tail[tail.len().saturating_sub(1500)..]
     );
+}
+
+/// The next line of a conversation. A server that hangs up fails the test instead of being read for ever.
+fn next_line(reader: &mut impl BufRead, line: &mut String) {
+    line.clear();
+    let read = reader.read_line(line).expect("read from the server");
+    assert!(read > 0, "the server closed the connection");
 }
 
 impl Server {
@@ -135,7 +200,7 @@ impl Server {
             ("STALWART_RECOVERY_MODE", "true".into()),
             ("STALWART_RECOVERY_MODE_PORT", recovery.to_string()),
         ]);
-        wait_for_port(recovery, "the server (recovery mode)", &log);
+        wait_for_port(recovery, Speaks::Http, "the server (recovery mode)", &log);
         let plan = dir.write("plan.ndjson", plan(http, imap, smtp, sieve));
         let out = Command::new(&tools.cli)
             .args(["apply", "--file"])
@@ -158,8 +223,8 @@ impl Server {
         first.wait().expect("setup server stopped");
 
         let second = spawn(&[("STALWART_PUBLIC_URL", format!("http://127.0.0.1:{http}"))]);
-        wait_for_port(http, "the server", &log);
-        wait_for_port(imap, "the server's IMAP listener", &log);
+        wait_for_port(http, Speaks::Http, "the server", &log);
+        wait_for_port(imap, Speaks::Imap, "the server's IMAP listener", &log);
         Server {
             child: Some(second),
             _dir: dir,
@@ -207,15 +272,14 @@ impl Server {
         let mut w = stream.try_clone().unwrap();
         let mut r = BufReader::new(stream);
         let mut line = String::new();
-        r.read_line(&mut line).unwrap();
+        next_line(&mut r, &mut line);
         let mut command = |tag: &str, text: &[u8], expect_ok: bool| {
             w.write_all(tag.as_bytes()).unwrap();
             w.write_all(b" ").unwrap();
             w.write_all(text).unwrap();
             w.flush().unwrap();
             loop {
-                line.clear();
-                r.read_line(&mut line).unwrap();
+                next_line(&mut r, &mut line);
                 if let Some(rest) = line.strip_prefix(&format!("{tag} ")) {
                     assert!(
                         !expect_ok || rest.starts_with("OK"),
@@ -297,14 +361,13 @@ impl Server {
         let mut w = stream.try_clone().unwrap();
         let mut r = BufReader::new(stream);
         let mut line = String::new();
-        r.read_line(&mut line).unwrap();
+        next_line(&mut r, &mut line);
         let login = format!("LOGIN \"{}\" \"{}\"\r\n", who.user, who.password);
         for (i, command) in std::iter::once(&login).chain(commands).enumerate() {
             let tag = format!("s{i}");
             w.write_all(format!("{tag} {command}").as_bytes()).unwrap();
             loop {
-                line.clear();
-                r.read_line(&mut line).unwrap();
+                next_line(&mut r, &mut line);
                 if let Some(rest) = line.strip_prefix(&format!("{tag} ")) {
                     assert!(rest.starts_with("OK"), "IMAP {command:?} refused: {line}");
                     break;
@@ -325,7 +388,7 @@ impl Server {
         let mut read = |want: &str| {
             loop {
                 let mut line = String::new();
-                r.read_line(&mut line).unwrap();
+                next_line(&mut r, &mut line);
                 if line.len() < 4 || line.as_bytes()[3] == b' ' {
                     assert!(line.starts_with(want), "SMTP: wanted {want}, got {line}");
                     return;
@@ -358,7 +421,7 @@ impl Server {
         let mut r = BufReader::new(stream);
         let mut read_ok = |what: &str| loop {
             let mut line = String::new();
-            r.read_line(&mut line).unwrap();
+            next_line(&mut r, &mut line);
             if line.starts_with("OK") {
                 return;
             }
