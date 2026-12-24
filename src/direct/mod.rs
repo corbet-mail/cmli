@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS arrived(
   folder TEXT NOT NULL,
   uidvalidity INTEGER NOT NULL,
   uid INTEGER NOT NULL,
-  -- open (about to be imported), done (proven), bad (arrived otherwise than sent), gone (no longer at the source)
+  -- open (about to be imported), done (proven), bad (arrived otherwise than sent), gone (not delivered)
   state TEXT NOT NULL,
   sha256 TEXT NOT NULL DEFAULT '',
   account TEXT NOT NULL DEFAULT '',
@@ -87,6 +87,7 @@ pub struct Summary {
     pub bytes: u64,
     /// Found at the target from an interrupted run.
     pub adopted: u64,
+    /// The source did not deliver them.
     pub vanished: u64,
     /// The target refused these.
     pub refused: u64,
@@ -162,7 +163,7 @@ fn hex(bytes: &[u8]) -> String {
 fn handled(store: &Store) -> Result<HashSet<Key>> {
     let mut st = store
         .db()
-        .prepare("SELECT folder, uidvalidity, uid FROM arrived WHERE state NOT IN ('open', 'lost')")
+        .prepare("SELECT folder, uidvalidity, uid FROM arrived WHERE state NOT IN ('open', 'lost', 'gone')")
         .map_err(sql)?;
     st.query_map([], |r| {
         Ok((

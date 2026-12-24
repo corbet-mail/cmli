@@ -76,7 +76,7 @@ pub fn run(job: &Job, dry_run: bool, opts: Options, out: &mut dyn Write) -> Resu
     if work.set_aside > 0 {
         let _ = writeln!(
             out,
-            "{} are in a folder the job leaves out, or deleted",
+            "{} are in a folder the job leaves out, deleted, or no longer at the source",
             work.set_aside
         );
     }
@@ -95,7 +95,7 @@ pub fn run(job: &Job, dry_run: bool, opts: Options, out: &mut dyn Write) -> Resu
     let _ = write!(out, "{}", report(&summary));
     done?;
     recorded?;
-    let open = summary.refused + summary.bad + summary.left_to_do;
+    let open = summary.refused + summary.bad + summary.vanished + summary.left_to_do;
     if open > 0 {
         return Err(Error::Mismatch(format!(
             "{open} messages did not arrive as they should"
@@ -141,7 +141,10 @@ fn report(r: &Summary) -> String {
         (r.left_to_do, "still to bring: run again"),
         (r.refused, "refused by the target or too large for it"),
         (r.bad, "arrived otherwise than they were sent"),
-        (r.vanished, "gone from the source when they were asked for"),
+        (
+            r.vanished,
+            "not delivered by the source: asked for again by the next run",
+        ),
         (
             r.flags_carried,
             "keywords changed at the source and carried over",
@@ -272,10 +275,10 @@ fn as_report(p: &Proof, work: &Work) -> Report {
         misplaced: p.discarded,
         differs_from_archive: p.bad,
         placement_differs: p.misplaced,
-        vanished: p.vanished,
         flags_differ: p.flags_differ,
         lost: p.lost,
         too_large: p.too_large,
+        short: p.short,
         left: work.left,
         review: work.review,
         set_aside: work.set_aside,
@@ -283,6 +286,10 @@ fn as_report(p: &Proof, work: &Work) -> Report {
     };
     for (n, what) in [
         (p.missing, "messages are not at the target"),
+        (
+            p.undelivered,
+            "of them the source did not deliver, though it lists them",
+        ),
         (p.discarded, "messages are only in the trash or spam folder"),
         (p.bad, "messages arrived otherwise than they were sent"),
         (

@@ -58,8 +58,6 @@ pub struct Report {
     pub placement_differs: u64,
     /// A sorted run: at the target, but not in the folder the sorter chose.
     pub misplaced: u64,
-    /// A sorted run: kept, but gone from the source when they were asked for (reported, not blocking).
-    pub vanished: u64,
     /// A sorted run: messages the table leaves at the source.
     pub left: u64,
     /// A sorted run: messages waiting for a decision, not imported.
@@ -72,6 +70,9 @@ pub struct Report {
     pub lost: u64,
     /// A sorted run: too large for the target; not imported and not in the receipt.
     pub too_large: u64,
+    /// A sorted run: at the target as the source delivered them, which is less than the size it lists; not in
+    /// the receipt, so that `empty` leaves the source's copy.
+    pub short: u64,
     /// The largest message the target accepts, when one is known.
     pub target_limit: Option<u64>,
     pub archive_emails: u64,
@@ -561,8 +562,8 @@ pub fn render(r: &Report) -> String {
             "at the target, but not in the folder the table names",
         ),
         (
-            r.vanished,
-            "kept, but gone from the source when they were asked for (not counted above)",
+            r.short,
+            "at the target, but the source delivered less than the size it lists: they stay at the source",
         ),
         (
             r.flags_differ,

@@ -347,6 +347,7 @@ fn survey_imap(
     // a folder that is gone at the source holds what a folder read to the end holds
     for id in store.folders_except(&visited)? {
         store.finish_folder(id)?;
+        store.set_absent(id, u64::MAX, &HashSet::new())?;
     }
     let mut survey = Survey {
         source: "imap".into(),
@@ -482,6 +483,8 @@ fn imap_folders(
         let selected = conn.examine(&f.name)?;
         let state = store.begin_folder(&info, selected.uidvalidity, selected.exists, true)?;
         visited.push(state.id);
+        // a folder that was gone and is there again: its messages are no longer marked
+        store.set_absent(state.id, 0, &HashSet::new())?;
         // flags and labels of what was read before change at the source; where the server numbers its changes,
         // only those since the last visit are asked for. Gmail's labels are read whole.
         let since = if conn.is_gmail() || selected.modseq == 0 {

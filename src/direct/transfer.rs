@@ -451,17 +451,16 @@ pub(super) fn read_source(
             let Some(item) = wanted.get(&m.uid) else {
                 return Ok(());
             };
+            // Without a body it is news of a changed flag, or a message the server cannot deliver; one that is not
+            // the message the survey saw is not taken for it. Either is asked for again by the next run.
             let Some(raw) = m.body else {
-                return Err(Error::Source(
-                    "the server gave no body for a message".into(),
-                ));
+                return Ok(());
             };
-            if item.message_id.is_some() && headers::message_id(&raw) != item.message_id {
-                return Err(Error::Source(
-                    "a message is not the one the survey saw under its number; run again".into(),
-                ));
+            if item.message_id.is_some() && headers::message_id(&raw) != item.message_id
+                || !answered.insert(m.uid)
+            {
+                return Ok(());
             }
-            answered.insert(m.uid);
             messages.push(Message {
                 item: (*item).clone(),
                 target: target_key(work, item)?,

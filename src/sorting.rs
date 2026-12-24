@@ -1980,7 +1980,7 @@ pub fn work(store: &Store, table: &Table, limits: &Limits) -> Result<Work> {
         let mut st = db
             .prepare(
                 "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder
-                 WHERE f.left_out IS NOT NULL
+                 WHERE f.left_out IS NOT NULL OR m.id IN (SELECT message FROM absent)
                     OR instr(' ' || lower(m.flags) || ' ', ' \\deleted ') > 0",
             )
             .map_err(sql)?;

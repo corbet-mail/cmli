@@ -25,8 +25,10 @@ pub struct Proof {
     pub discarded: u64,
     pub missing: u64,
     pub bad: u64,
-    /// No longer at the source when they were asked for: reported, not blocking.
-    pub vanished: u64,
+    /// Of the missing: the source lists them but did not deliver them.
+    pub undelivered: u64,
+    /// At the target as they were delivered, which is less than the size the source lists: not in the receipt.
+    pub short: u64,
     /// The source's keywords changed since they were last brought over.
     pub flags_differ: u64,
     /// Too large for the target.
@@ -56,13 +58,15 @@ struct Row {
     sha: String,
     blob: String,
     flags: String,
+    /// What was brought, in bytes.
+    size: u64,
 }
 
 fn rows(store: &Store) -> Result<HashMap<Key, Row>> {
     let mut st = store
         .db()
         .prepare(
-            "SELECT folder, uidvalidity, uid, state, account, sha256, blob, flags FROM arrived WHERE state != 'open'",
+            "SELECT folder, uidvalidity, uid, state, account, sha256, blob, flags, size FROM arrived WHERE state != 'open'",
         )
         .map_err(sql)?;
     st.query_map([], |r| {
@@ -78,6 +82,7 @@ fn rows(store: &Store) -> Result<HashMap<Key, Row>> {
                 sha: r.get(5)?,
                 blob: r.get(6)?,
                 flags: r.get(7)?,
+                size: r.get::<_, i64>(8)?.max(0) as u64,
             },
         ))
     })
@@ -146,7 +151,12 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
         let mut items: Vec<(&Item, &Row)> = Vec::new();
         for item in work.messages.iter().filter(|m| m.account == i) {
             match rows.get(&key(item)) {
-                Some(row) if row.state == "gone" => proof.vanished += 1,
+                // The survey has just seen it, so it is not gone.
+                Some(row) if row.state == "gone" => {
+                    proof.expected += 1;
+                    proof.missing += 1;
+                    proof.undelivered += 1;
+                }
                 // Counted with what was brought earlier.
                 Some(row) if row.state == "lost" => proof.expected += 1,
                 Some(row) if row.state == "done" => {
@@ -229,12 +239,12 @@ fn prove(
         .filter(|f| matches!(f.role.as_deref(), Some("trash" | "junk")))
         .map(|f| f.id.as_str())
         .collect();
-    let mut found: Vec<(&Item, Option<usize>)> = Vec::new();
+    let mut found: Vec<(&Item, &Row, Option<usize>)> = Vec::new();
     let mut later: Vec<(&Item, &Row)> = Vec::new();
     // First each by the blob id it got; the digest confirms.
     for &(item, row) in items {
         match account.claim_blob(row) {
-            Some(i) => found.push((item, Some(i))),
+            Some(i) => found.push((item, row, Some(i))),
             None => later.push((item, row)),
         }
     }
@@ -261,9 +271,9 @@ fn prove(
         if let Some(i) = one {
             account.used.insert(account.there[i].blob.clone());
         }
-        found.push((item, one));
+        found.push((item, row, one));
     }
-    for (item, one) in found {
+    for (item, row, one) in found {
         let Some(h) = one.map(|i| &account.there[i]) else {
             proof.missing += 1;
             continue;
@@ -277,6 +287,10 @@ fn prove(
             proof.misplaced += 1;
         }
         proof.verified += 1;
+        if row.size < item.size {
+            proof.short += 1;
+            continue;
+        }
         proof
             .proven
             .push((item.folder.clone(), item.uidvalidity, item.uid, item.size));

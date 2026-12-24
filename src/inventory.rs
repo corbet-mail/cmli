@@ -179,6 +179,8 @@ CREATE TABLE IF NOT EXISTS jmap(
 );
 
 -- The sorter's decision for every message: which table row took it and where it goes.
+-- messages of the inventory that the source no longer had when it was last surveyed
+CREATE TABLE IF NOT EXISTS absent(message INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS outcomes(
   message INTEGER PRIMARY KEY,
   row INTEGER,
@@ -786,6 +788,42 @@ impl Store {
         tx.commit().map_err(sql)
     }
 
+    /// Notes which messages of a folder, up to this uid, the source no longer has: all but these.
+    pub fn set_absent(
+        &mut self,
+        folder: i64,
+        last_uid: u64,
+        there: &std::collections::HashSet<u64>,
+    ) -> Result<()> {
+        let known: Vec<(i64, i64)> = {
+            let mut st = self
+                .db
+                .prepare("SELECT id, uid FROM messages WHERE folder = ?1 AND uid <= ?2")
+                .map_err(sql)?;
+            st.query_map(
+                params![folder, i64::try_from(last_uid).unwrap_or(i64::MAX)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(sql)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(sql)?
+        };
+        let tx = self.db.transaction().map_err(sql)?;
+        // ids are used again, so what stood for a message that was dropped goes too
+        tx.execute(
+            "DELETE FROM absent WHERE message NOT IN (SELECT id FROM messages WHERE folder != ?1)",
+            [folder],
+        )
+        .map_err(sql)?;
+        for (id, uid) in known {
+            if !there.contains(&(uid.max(0) as u64)) {
+                tx.execute("INSERT INTO absent(message) VALUES(?1)", [id])
+                    .map_err(sql)?;
+            }
+        }
+        tx.commit().map_err(sql)
+    }
+
     /// Fills the display names of a message stored before they were kept.
     pub fn set_names(&mut self, message: i64, header: &[u8]) -> Result<()> {
         let facts = Facts::from_header(header);
@@ -833,6 +871,7 @@ impl Store {
             "DELETE FROM outcomes WHERE message = ?1",
             "DELETE FROM fetched WHERE message = ?1",
             "DELETE FROM jmap WHERE message = ?1",
+            "DELETE FROM absent WHERE message = ?1",
             "DELETE FROM messages WHERE id = ?1",
         ] {
             tx.execute(statement, [message]).map_err(sql)?;
@@ -937,6 +976,7 @@ fn clear_folder(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
         "DELETE FROM outcomes WHERE message IN (SELECT id FROM messages WHERE folder = ?1)",
         "DELETE FROM fetched WHERE message IN (SELECT id FROM messages WHERE folder = ?1)",
         "DELETE FROM jmap WHERE message IN (SELECT id FROM messages WHERE folder = ?1)",
+        "DELETE FROM absent WHERE message IN (SELECT id FROM messages WHERE folder = ?1)",
         "DELETE FROM messages WHERE folder = ?1",
     ] {
         tx.execute(statement, [id]).map_err(sql)?;

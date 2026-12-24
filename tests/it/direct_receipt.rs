@@ -248,7 +248,7 @@ fn the_size_listed_is_what_the_source_says_not_what_it_delivers() {
     };
     let mut state = gmail_account();
     let delivered = all_mail(&mut state)[1].raw.len() as u64;
-    all_mail(&mut state)[1].size_listed = Some(delivered + 7);
+    all_mail(&mut state)[1].size_listed = Some(delivered - 7);
     let case = Case::new(&tools, state, "");
     case.done("run");
     case.done("verify");
@@ -257,7 +257,7 @@ fn the_size_listed_is_what_the_source_says_not_what_it_delivers() {
         .iter()
         .find(|m| m.2 == 2)
         .expect("the shop's message");
-    assert_eq!(shop.3, delivered + 7, "{listed:?}");
+    assert_eq!(shop.3, delivered - 7, "{listed:?}");
 }
 
 #[test]
