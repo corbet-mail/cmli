@@ -1404,3 +1404,49 @@ fn place_finishes_after_an_interruption_and_leaves_alone_what_changed_meanwhile(
         show(&refused)
     );
 }
+
+#[test]
+fn an_email_that_leaves_between_two_pages_does_not_hide_another_one() {
+    let Some(tools) = tools("an_email_that_leaves_between_two_pages_does_not_hide_another_one")
+    else {
+        return;
+    };
+    let server = Server::start(&tools);
+    let new = server.new_account();
+    fill_account(&server);
+    let dir = TempDir::new("real-paging");
+    let job = cmli::job::Job::load(&account_job(&dir, &server, "version = 1\n", "")).unwrap();
+    let client = cmli::account::connect(&job.source).unwrap();
+    let all = client.email_ids().unwrap();
+    assert_eq!(all.len(), 10);
+
+    // `which` picks, from the first page of three, the email that is destroyed before the second is asked for
+    let mut present = all;
+    for which in [0, 2] {
+        let mut pages: Vec<usize> = Vec::new();
+        let mut destroyed = None;
+        let listed = client
+            .email_ids_paged(3, &mut |page| {
+                pages.push(page.len());
+                if destroyed.is_none() {
+                    server.destroy(&new, &client.account_id, &page[which]);
+                    destroyed = Some(page[which].clone());
+                }
+                Ok(())
+            })
+            .unwrap();
+        let destroyed = destroyed.unwrap();
+        assert!(
+            pages.len() >= 3 && pages.iter().all(|n| *n <= 3),
+            "the list really came in pages: {pages:?}"
+        );
+        present.retain(|id| *id != destroyed);
+        let missed: Vec<&String> = present.iter().filter(|id| !listed.contains(id)).collect();
+        assert!(
+            missed.is_empty(),
+            "page[{which}] destroyed, missed {missed:?}"
+        );
+        // an id already given out stays in the list unless it was the anchor
+        assert_eq!(listed.contains(&destroyed), which != 2, "{listed:?}");
+    }
+}

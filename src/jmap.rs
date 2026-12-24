@@ -289,32 +289,65 @@ impl Client {
 
     /// The id of every email of the account, oldest first.
     pub fn email_ids(&self) -> Result<Vec<String>> {
+        self.email_ids_paged(self.batch, &mut |_| Ok(()))
+    }
+
+    /// The same in pages of at most `page` ids; `each` sees every page as it arrives.
+    ///
+    /// A page starts after the last id of the one before (`anchor`), not at a number: an email that leaves the
+    /// account between two pages would move everything behind it up, and one id would never be seen. When the
+    /// anchor itself has left, the id before it takes its place.
+    pub fn email_ids_paged(
+        &self,
+        page: usize,
+        each: &mut dyn FnMut(&[String]) -> Result<()>,
+    ) -> Result<Vec<String>> {
         let mut out: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
-        let mut position = 0usize;
         loop {
-            let r = self.call(
-                &[CORE, MAIL],
-                json!([["Email/query", {
-                    "accountId": self.account_id,
-                    "sort": [{"property": "receivedAt", "isAscending": true}],
-                    "position": position,
-                    "limit": self.batch
-                }, "q"]]),
-            )?;
-            let ids = r[0][1]["ids"]
+            let mut query = json!({
+                "accountId": self.account_id,
+                "sort": [{"property": "receivedAt", "isAscending": true}],
+                "limit": page.max(1)
+            });
+            match out.last() {
+                Some(last) => {
+                    query["anchor"] = json!(last);
+                    query["anchorOffset"] = json!(1);
+                }
+                None => query["position"] = json!(0),
+            }
+            let r = self.send(&[CORE, MAIL], json!([["Email/query", query, "q"]]))?;
+            if r[0][0] == "error" {
+                if r[0][1]["type"] == "anchorNotFound"
+                    && let Some(gone) = out.pop()
+                {
+                    seen.remove(&gone);
+                    continue;
+                }
+                return Err(target(format!(
+                    "the server refused a JMAP call: {}",
+                    r[0][1]["type"].as_str().unwrap_or("error")
+                )));
+            }
+            let ids: Vec<String> = r[0][1]["ids"]
                 .as_array()
-                .ok_or_else(|| target("a query answered without ids"))?;
+                .ok_or_else(|| target("a query answered without ids"))?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
             if ids.is_empty() {
                 return Ok(out);
             }
-            position += ids.len();
-            for id in ids.iter().filter_map(Value::as_str) {
-                // mail that arrives or leaves meanwhile can move an id onto the next page too
-                if seen.insert(id.to_owned()) {
-                    out.push(id.to_owned());
-                }
+            let before = out.len();
+            out.extend(ids.iter().filter(|id| seen.insert((*id).clone())).cloned());
+            if out.len() == before {
+                return Err(target(
+                    "the server's query does not move past its anchor, so the emails cannot all be listed",
+                ));
             }
+            each(&ids)?;
         }
     }
 

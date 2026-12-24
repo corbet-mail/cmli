@@ -256,6 +256,27 @@ impl Server {
         );
     }
 
+    /// Destroys one email of an account by its JMAP id.
+    pub fn destroy(&self, who: &Account, account_id: &str, email: &str) {
+        let auth = base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{}", who.user, who.password));
+        let answer: serde_json::Value = ureq::post(format!("{}/jmap/", self.http_url()))
+            .header("Authorization", format!("Basic {auth}"))
+            .send_json(serde_json::json!({
+                "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                "methodCalls": [["Email/set", {"accountId": account_id, "destroy": [email]}, "d"]]
+            }))
+            .expect("a JMAP request")
+            .body_mut()
+            .read_json()
+            .expect("a JMAP answer");
+        assert_eq!(
+            answer["methodResponses"][0][1]["destroyed"],
+            serde_json::json!([email]),
+            "{answer}"
+        );
+    }
+
     /// Moves the first message of a folder into another one.
     pub fn move_first(&self, who: &Account, from: &str, to: &str) {
         self.imap_session(
