@@ -489,6 +489,7 @@ block; only in trash or spam blocks).
 * What is left at the source, in review, gone before it was read, or too large is counted and not listed.
 * The receipt is rebuilt whole by every check, or removed. It lists each source folder once, under one
   UIDVALIDITY, with the size the source states, and for Gmail the `X-GM-MSGID` of every message.
+* A sorted job whose source is to be emptied into its Trash names that role in `source.skip_roles`, as any job does.
 
 ## What `empty` does
 

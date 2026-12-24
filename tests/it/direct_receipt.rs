@@ -63,6 +63,15 @@ impl Case {
 
     fn with_table(tools: &Tools, state: State, table: &str, more: &str) -> Case {
         let server = Server::start(tools);
+        // Google's ids are one per message; the fake's spam and trash reuse those of All Mail.
+        let mut state = state;
+        for f in &mut state.folders {
+            if f.name == "[Gmail]/Trash" || f.name == "[Gmail]/Spam" {
+                for m in &mut f.messages {
+                    m.gm_msgid += 1000;
+                }
+            }
+        }
         let fake = Fake::start(state);
         let dir = TempDir::new("receipt");
         let source = dir.write("source.pw", "pw\n");
@@ -72,7 +81,7 @@ impl Case {
         let job = dir.write(
             "job.toml",
             format!(
-                "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\n\n[target]\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\naccount = \"{}\"\n\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\naddresses = [\"me@example.org\"]\n{more}",
+                "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\nskip_roles = [\"trash\"]\n\n[target]\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\naccount = \"{}\"\n\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\naddresses = [\"me@example.org\"]\n{more}",
                 fake.url(),
                 source.display(),
                 server.http_url(),
@@ -363,9 +372,101 @@ fn a_service_that_has_a_folder_at_the_target_keeps_it() {
         &mail(&[("Message-ID", "<there@x>")], "was there"),
     );
     let said = case.done("run");
-    // one message was there; eight of example's domains join it, and the unknown sender's is rare as before
+    // one message was there; seven of example's domains join it, and the unknown sender's is rare as before
     let folders = case.server.read(&case.server.new_account());
-    assert_eq!(folders["from/example"].len(), 9, "{said}");
+    assert_eq!(folders["from/example"].len(), 8, "{said}");
     assert_eq!(folders["from/various"].len(), 1, "{said}");
     case.done("verify");
+}
+
+/// The real `empty`: the plan, then the same with the phrase it asks for.
+fn empty(case: &Case) -> (i32, String) {
+    let run = |confirm: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cmli"));
+        command
+            .args(["empty", "--mode", "trash", "--job"])
+            .arg(&case.job);
+        if let Some(phrase) = confirm {
+            command.args(["--confirm", phrase]);
+        }
+        let out = command.output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+    let (status, plan) = run(None);
+    let Some(phrase) = plan
+        .split("--confirm \"")
+        .nth(1)
+        .and_then(|p| p.split('"').next())
+    else {
+        return (status, plan);
+    };
+    run(Some(phrase))
+}
+
+fn held(case: &Case, folder: &str) -> usize {
+    case.fake.folder(folder).messages.len()
+}
+
+#[test]
+fn empty_takes_the_receipt_and_verify_still_asks_for_what_it_took() {
+    let Some(tools) = stalwart::server_tools("receipt_emptied") else {
+        return;
+    };
+    let case = Case::new(&tools, gmail_account(), "");
+    case.done("run");
+    case.done("verify");
+    let (all, trash) = (held(&case, ALL), held(&case, "[Gmail]/Trash"));
+    let (status, said) = empty(&case);
+    assert_eq!(status, 0, "{said}");
+    assert_eq!(
+        (held(&case, ALL), held(&case, "[Gmail]/Trash")),
+        (all - 7, trash + 7),
+        "{said}"
+    );
+
+    // what lies in the source's trash now was brought by this job and is still asked for
+    case.done("verify");
+    case.lose("bank");
+    case.refused("are not at the target");
+}
+
+#[test]
+fn empty_takes_nothing_without_a_receipt_of_a_check_that_passed() {
+    let Some(tools) = stalwart::server_tools("receipt_withheld") else {
+        return;
+    };
+    let case = Case::new(&tools, gmail_account(), "");
+    case.done("run");
+    case.done("verify");
+    let all = held(&case, ALL);
+    let path = case.dir.path().join("inventory.sqlite.receipt.json");
+    let good: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+
+    // a message is missing at the target: the check that sees it takes the older receipt away
+    case.lose("bank");
+    case.refused("1 messages are not at the target");
+    let (status, said) = empty(&case);
+    assert_ne!(status, 0, "{said}");
+    assert_eq!(held(&case, ALL), all, "{said}");
+
+    // receipts as they were written before: without Google's ids, and of another version
+    let mut without_ids = good.clone();
+    for folder in without_ids["folders"].as_array_mut().unwrap() {
+        folder.as_object_mut().unwrap().remove("gm_msgids");
+    }
+    let mut older = good.clone();
+    older["version"] = 0.into();
+    for receipt in [without_ids, older] {
+        std::fs::write(&path, receipt.to_string()).unwrap();
+        let (status, said) = empty(&case);
+        assert_ne!(status, 0, "{said}");
+        assert_eq!(held(&case, ALL), all, "{said}");
+    }
 }

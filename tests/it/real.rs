@@ -1036,9 +1036,7 @@ fn a_message_over_the_targets_limit_stays_at_the_source_and_the_rest_arrives() {
         return;
     };
     // the sorted way joins once the direct run reports such a message without failing
-    for sorted in [false] {
-        over_the_limit(&tools, sorted);
-    }
+    over_the_limit(&tools, false);
 }
 
 /// The engine is left to it in an unsorted run; a sorted run does not even fetch the message.
