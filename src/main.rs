@@ -334,10 +334,10 @@ fn dispatch(cli: Cli) -> Result<()> {
             let table = sorting::Table::load(&sorting_job.table, &sorting_job.addresses)?;
             let r = if dry_run {
                 let store = cmli::inventory::Store::open_existing(job.inventory_path()?)?;
-                sorting::dry_run(&store, &table, &job.limits)?
+                sorting::dry_run(&store, &table, &job.sort_limits())?
             } else {
                 let mut store = cmli::inventory::Store::open_existing_rw(job.inventory_path()?)?;
-                sorting::record(&mut store, &table, &job.limits)?
+                sorting::record(&mut store, &table, &job.sort_limits())?
             };
             if json {
                 println!(

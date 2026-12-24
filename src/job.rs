@@ -97,6 +97,8 @@ pub struct Sorting {
     /// The addresses that name the target account (its aliases, without a plus part). A row may send mail only
     /// to `one of these` or to one of these with a plus part.
     pub addresses: Vec<String>,
+    /// Warn when the outcomes need more folders than this. Default: `[limits] max_mailboxes`.
+    pub max_mailboxes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,7 +135,7 @@ impl Default for Engine {
 }
 
 /// Facts about the target that the survey checks the source against. Copied from the server's declaration.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     pub max_message_size: Option<u64>,
@@ -270,6 +272,15 @@ impl Job {
         self.sorting.as_ref().ok_or_else(|| {
             Error::Config("this command needs a [sorting] table in the job file".into())
         })
+    }
+
+    /// The limits the sorter warns about.
+    pub fn sort_limits(&self) -> Limits {
+        let mut limits = self.limits.clone();
+        if let Some(n) = self.sorting.as_ref().and_then(|s| s.max_mailboxes) {
+            limits.max_mailboxes = Some(n);
+        }
+        limits
     }
 
     /// The inventory file, for the commands that read or write it.

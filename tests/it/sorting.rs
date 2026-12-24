@@ -497,3 +497,58 @@ fn a_row_can_ask_for_the_subject_and_an_inventory_without_subjects_says_survey_a
         1
     );
 }
+
+#[test]
+fn a_service_row_names_folders_after_the_sender_and_lists_the_domains_that_share_a_name() {
+    let dir = TempDir::new("sort-service");
+    let path = inventory(&dir);
+    let table = Table::parse(
+        "version = 1\nunmatched = \"leave\"\n[services]\nexample = [\"example.net\"]\n[[row]]\nname = \"by service\"\nto = \"me+from+{service}@example.org\"\nwhen = { sent = false }\n",
+        &addresses(),
+    )
+    .unwrap();
+    let limits = Job::parse(
+        "[source]\nkind = \"maildir\"\npath = \"/nonexistent\"\n[sorting]\ntable = \"t\"\naddresses = [\"me@example.org\"]\nmax_mailboxes = 1\n",
+        "test",
+    )
+    .unwrap()
+    .sort_limits();
+    let mut store = Store::open_existing_rw(&path).unwrap();
+    let r = sorting::record(&mut store, &table, &limits).unwrap();
+    let shared = r
+        .services
+        .iter()
+        .find(|s| s.folder == "from/example")
+        .unwrap_or_else(|| panic!("{:?}", r.services));
+    assert_eq!(
+        shared.domains,
+        ["example.com", "example.net", "example.org"],
+        "{:?}",
+        r.services
+    );
+    assert!(r.folders.iter().any(|f| f.folder == "from/example"));
+    assert!(
+        r.warnings.iter().any(|w| w.contains("target allows 1")),
+        "{:?}",
+        r.warnings
+    );
+    let text = sorting::render(&r);
+    assert!(text.contains("folder by {service}"), "{text}");
+    drop(store);
+    assert!(
+        count(
+            &path,
+            "SELECT COUNT(*) FROM outcomes WHERE target = 'me+from+example@example.org' AND folder = 'from/example'"
+        ) > 0
+    );
+
+    // a name from [services] that only differs by case from a folder of the table is refused
+    let clash = Table::parse(
+        "version = 1\n[services]\nShop = [\"example.com\"]\n[[row]]\nname = \"a\"\nto = \"me+shop@example.org\"\nwhen = { plus = \"shop\" }\n[[row]]\nname = \"b\"\nto = \"me+{service}@example.org\"\n",
+        &addresses(),
+    )
+    .unwrap();
+    let store = Store::open_existing(&path).unwrap();
+    let e = sorting::dry_run(&store, &clash, &Limits::default()).unwrap_err();
+    assert!(e.to_string().contains("only by case"), "{e}");
+}

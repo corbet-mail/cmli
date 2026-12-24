@@ -59,6 +59,7 @@ path = "/var/tmp/cmli/person.inventory.sqlite"
 [sorting]                         # needed by `sort` only
 table = "/etc/cmli/sorting.toml"
 addresses = ["person@example.net"]  # the addresses that name the target account (aliases, no plus part)
+max_mailboxes = 250                 # optional: warn above this many folders; default [limits] max_mailboxes
 
 [limits]                          # copied from the target server's declaration
 max_message_size = 26214400
@@ -108,6 +109,26 @@ Every row names exactly one destination:
 | `role = "sent"`, `"drafts"`, `"archive"`, `"trash"`, `"junk"` | The target's special folder of that role. |
 | `leave = true` | Not kept: nothing is downloaded and nothing is written; the message stays at the source. |
 | `review = true` | Undecided: nothing is imported until the table is changed. |
+
+### `{service}`
+
+A level of a plus address can be `{service}`: the folder is named after the service the sender belongs to.
+
+```toml
+[services]
+shop = ["example.com", "example.net"]   # these domains and everything below them; the longest match wins
+
+[[row]]
+name = "shops"
+to = "person+shops+{service}@example.net"
+when = { list_unsubscribe = true }
+```
+
+Without an entry the name is the first label of the sender's registrable domain (public suffix list), in lower
+case. A message without a usable sender domain (none, a bare host name, an address literal) is not taken by such
+a row, and neither is one whose service name would be a top folder the target keeps for itself. The dry run lists
+every derived folder with its count and the sender domains that share it, so that a wrong merge is visible; a
+derived name that differs only by case from another folder is refused.
 
 Conditions (`when`) all have to hold; a list holds when any entry matches. Text is matched case-blind, `*` stands
 for any run of characters and `?` for one. When a row has several ways to qualify, `when` can also be a list of

@@ -22,6 +22,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// The special folders a row may name; the target's own folder of that role takes the mail.
 pub const ROLES: &[&str] = &["sent", "drafts", "archive", "trash", "junk"];
 
+/// The level of a plus address that stands for the service the sender belongs to.
+pub const SERVICE: &str = "{service}";
+
 /// The most folders inside each other one plus address may name.
 pub const MAX_LEVELS: usize = 10;
 
@@ -72,6 +75,8 @@ impl Many {
 struct RawTable {
     version: u32,
     unmatched: Option<String>,
+    #[serde(default)]
+    services: BTreeMap<String, Vec<String>>,
     #[serde(default, rename = "row")]
     rows: Vec<RawRow>,
 }
@@ -248,6 +253,8 @@ pub struct Table {
     pub unmatched: Dest,
     /// SHA-256 of the table's text: an outcome belongs to exactly one table.
     pub hash: String,
+    /// `(domain, service name)` from `[services]`.
+    services: Vec<(String, String)>,
 }
 
 /// `*` matches any run of characters, `?` one character; case is ignored. No other character is special.
@@ -381,6 +388,7 @@ impl Table {
         }
         Ok(Table {
             rows,
+            services: services(raw.services)?,
             unmatched,
             hash: Sha256::digest(text.as_bytes())
                 .iter()
@@ -388,6 +396,52 @@ impl Table {
                 .collect(),
         })
     }
+}
+
+fn services(raw: BTreeMap<String, Vec<String>>) -> Result<Vec<(String, String)>> {
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut domains: HashMap<String, String> = HashMap::new();
+    for (name, list) in raw {
+        if !folder_name(&name) || name.contains('+') || name.contains(SERVICE) {
+            return Err(Error::Config(format!(
+                "[services]: `{name}` cannot be a folder name (no `/`, no `+`, no control character, at most 255 characters)"
+            )));
+        }
+        if let Some(first) = names.insert(name.to_lowercase(), name.clone()) {
+            return Err(Error::Config(format!(
+                "[services]: `{name}` differs only by case from `{first}`; the target treats them as one"
+            )));
+        }
+        if list.is_empty() {
+            return Err(Error::Config(format!(
+                "[services]: `{name}` lists no domain"
+            )));
+        }
+        for domain in list {
+            let domain = domain.to_ascii_lowercase();
+            if domain.is_empty()
+                || domain.starts_with('.')
+                || domain.ends_with('.')
+                || domain.contains(['@', '*', '?'])
+                || domain.chars().any(char::is_whitespace)
+            {
+                return Err(Error::Config(format!(
+                    "[services]: an entry of `{name}` is not a domain (written like `example.org`)"
+                )));
+            }
+            if domains
+                .insert(domain.clone(), name.clone())
+                .is_some_and(|other| other != name)
+            {
+                return Err(Error::Config(format!(
+                    "[services]: the domain `{domain}` is listed under two names"
+                )));
+            }
+        }
+    }
+    let mut all: Vec<(String, String)> = domains.into_iter().collect();
+    all.sort();
+    Ok(all)
 }
 
 /// Notes how every folder of a path is written; two that differ only by case come back as an error.
@@ -476,6 +530,11 @@ fn destination(r: &RawRow, name: &str, aliases: &[String]) -> Result<Dest> {
         if level.is_empty() {
             return Err(Error::Config(format!(
                 "row `{name}`: the plus part of `to` is empty or has an empty level (`++`, or `+` at an end)"
+            )));
+        }
+        if level != SERVICE && level.contains('{') && level.contains('}') {
+            return Err(Error::Config(format!(
+                "row `{name}`: the level `{level}` is not a placeholder; only `{SERVICE}` is one, and it is a whole level"
             )));
         }
         if !folder_name(level) {
@@ -675,12 +734,79 @@ impl Conditions {
     }
 }
 
+/// Why a row whose conditions hold does not take a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoService {
+    /// The message has no sender domain that names a service.
+    Sender,
+    /// The service name is that of a folder the target keeps for itself, at the top of the path.
+    Reserved,
+}
+
 impl Table {
-    /// The row that takes a message, or None when none does.
-    pub fn decide(&self, m: &Facts) -> Option<usize> {
-        self.rows.iter().position(|r| r.matches(m))
+    /// The service a sender domain belongs to: the longest matching entry of `[services]` (the domain and
+    /// everything below it), otherwise the first label of the registrable domain.
+    pub fn service(&self, domain: &str) -> Option<String> {
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        let listed = self
+            .services
+            .iter()
+            .filter(|(d, _)| {
+                domain
+                    .strip_suffix(d.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+            })
+            .max_by_key(|(d, _)| d.len());
+        if let Some((_, name)) = listed {
+            return Some(name.clone());
+        }
+        // an address literal names no service
+        if domain.starts_with('[') || domain.parse::<std::net::IpAddr>().is_ok() {
+            return None;
+        }
+        let label = psl::domain_str(&domain)?.split('.').next()?;
+        (folder_name(label) && !label.contains('+')).then(|| label.to_owned())
     }
 
+    /// The destination a row's `to` gives this message.
+    fn resolve(&self, dest: &Dest, m: &Facts) -> std::result::Result<Dest, NoService> {
+        let Dest::To { address, path } = dest else {
+            return Ok(dest.clone());
+        };
+        if !path.iter().any(|l| l == SERVICE) {
+            return Ok(dest.clone());
+        }
+        let name = m
+            .from_domain
+            .as_deref()
+            .and_then(|d| self.service(d))
+            .ok_or(NoService::Sender)?;
+        if path[0] == SERVICE && RESERVED.contains(&name.to_lowercase().as_str()) {
+            return Err(NoService::Reserved);
+        }
+        Ok(Dest::To {
+            address: address.replace(SERVICE, &name),
+            path: path
+                .iter()
+                .map(|l| {
+                    if l == SERVICE {
+                        name.clone()
+                    } else {
+                        l.clone()
+                    }
+                })
+                .collect(),
+        })
+    }
+
+    /// The row that takes a message, or None when none does.
+    pub fn decide(&self, m: &Facts) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|r| r.matches(m) && self.resolve(&r.dest, m).is_ok())
+    }
+
+    #[cfg(test)]
     fn dest(&self, row: Option<usize>) -> &Dest {
         row.map_or(&self.unmatched, |i| &self.rows[i].dest)
     }
@@ -726,6 +852,14 @@ pub struct FolderPlan {
     pub bytes: u64,
 }
 
+/// A folder that `{service}` named, with the sender domains that share it.
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+pub struct ServiceFolder {
+    pub folder: String,
+    pub messages: u64,
+    pub domains: Vec<String>,
+}
+
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 pub struct SortReport {
     pub table_hash: String,
@@ -737,6 +871,8 @@ pub struct SortReport {
     pub totals: Totals,
     /// The folders the kept mail needs: the inbox, tags (top-level folders), roles.
     pub folders: Vec<FolderPlan>,
+    /// The folders derived from sender domains, so that a wrong merge can be seen.
+    pub services: Vec<ServiceFolder>,
     pub warnings: Vec<String>,
 }
 
@@ -876,8 +1012,8 @@ impl Acc {
     }
 }
 
-/// The row (0-based) that took each message, by message id; none when no row did.
-pub type Decisions = Vec<(i64, Option<usize>)>;
+/// The row (0-based) that took each message, by message id (none when no row did), and where it goes.
+pub type Decisions = Vec<(i64, Option<usize>, Dest)>;
 
 /// What the table decides, without writing anything: the report and the row that took each message.
 pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport, Decisions)> {
@@ -893,20 +1029,66 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
     let mut warnings = Vec::new();
     let mut folders: BTreeMap<String, (String, u64, u64)> = BTreeMap::new();
     let mut oversize = 0u64;
+    let mut spelled: HashMap<String, String> = HashMap::new();
+    for row in &table.rows {
+        if let Dest::To { path, .. } = &row.dest
+            && !path.iter().any(|l| l == SERVICE)
+        {
+            // already checked when the table was read
+            let _ = spell(&mut spelled, path);
+        }
+    }
+    let mut services: BTreeMap<String, (u64, BTreeSet<String>)> = BTreeMap::new();
+    let (mut no_sender, mut reserved) = (0u64, 0u64);
     for m in &all {
-        let mut taken: Option<usize> = None;
+        let mut taken: Option<(usize, Dest)> = None;
+        let mut passed_over: Option<NoService> = None;
         for (i, row) in table.rows.iter().enumerate() {
             if row.matches(m) {
-                accs[i].alone += 1;
-                taken.get_or_insert(i);
+                match table.resolve(&row.dest, m) {
+                    Ok(dest) => {
+                        accs[i].alone += 1;
+                        taken.get_or_insert((i, dest));
+                    }
+                    Err(why) if taken.is_none() => {
+                        passed_over.get_or_insert(why);
+                    }
+                    Err(_) => {}
+                }
             }
         }
-        match taken {
-            Some(i) => accs[i].add(m),
-            None => rest.add(m),
+        match passed_over {
+            Some(NoService::Sender) => no_sender += 1,
+            Some(NoService::Reserved) => reserved += 1,
+            None => {}
         }
-        decisions.push((m.id, taken));
-        let dest = table.dest(taken);
+        let (taken, dest) = match taken {
+            Some((i, dest)) => {
+                accs[i].add(m);
+                (Some(i), dest)
+            }
+            None => {
+                rest.add(m);
+                (None, table.unmatched.clone())
+            }
+        };
+        if let Dest::To { path, .. } = &dest {
+            if let Err((folder, first)) = spell(&mut spelled, path) {
+                return Err(Error::Config(format!(
+                    "the folder `{folder}` differs only by case from `{first}`; the target treats them as one: change the table or [services]"
+                )));
+            }
+            let derived = taken.is_some_and(|i| {
+                matches!(&table.rows[i].dest, Dest::To { path, .. } if path.iter().any(|l| l == SERVICE))
+            });
+            if derived {
+                let e = services.entry(path.join("/")).or_default();
+                e.0 += 1;
+                if let Some(domain) = m.from_group.as_ref().or(m.from_domain.as_ref()) {
+                    e.1.insert(domain.clone());
+                }
+            }
+        }
         if let Some(folder) = dest.folder() {
             let e = folders
                 .entry(folder.to_lowercase())
@@ -917,6 +1099,7 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
                 oversize += 1;
             }
         }
+        decisions.push((m.id, taken, dest));
     }
     let mut totals = Totals::default();
     let mut rows = Vec::new();
@@ -1002,6 +1185,16 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
             unmatched.messages
         ));
     }
+    if no_sender > 0 {
+        warnings.push(format!(
+            "{no_sender} messages have no sender domain that names a service: rows with {SERVICE} do not take them"
+        ));
+    }
+    if reserved > 0 {
+        warnings.push(format!(
+            "{reserved} messages have a service name that the target keeps for a folder of its own: rows that start with {SERVICE} do not take them"
+        ));
+    }
     let report = SortReport {
         table_hash: table.hash.clone(),
         recorded: false,
@@ -1030,6 +1223,14 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
             bytes,
         })
         .collect(),
+        services: services
+            .into_iter()
+            .map(|(folder, (messages, domains))| ServiceFolder {
+                folder,
+                messages,
+                domains: domains.into_iter().collect(),
+            })
+            .collect(),
         warnings,
     };
     Ok((report, decisions))
@@ -1052,8 +1253,7 @@ pub fn record(store: &mut Store, table: &Table, limits: &Limits) -> Result<SortR
                 "INSERT INTO outcomes(message, row, kind, target, folder) VALUES(?1, ?2, ?3, ?4, ?5)",
             )
             .map_err(sql)?;
-        for (id, taken) in &decisions {
-            let dest = table.dest(*taken);
+        for (id, taken, dest) in &decisions {
             insert
                 .execute(rusqlite::params![
                     id,
@@ -1152,6 +1352,22 @@ pub fn render(r: &SortReport) -> String {
         );
         out.push('\n');
         out.push_str(&table(&rows, &[1, 2]));
+    }
+    if !r.services.is_empty() {
+        let mut rows = vec![
+            ["folder by {service}", "messages", "sender domains"]
+                .map(String::from)
+                .to_vec(),
+        ];
+        rows.extend(r.services.iter().map(|s| {
+            vec![
+                s.folder.clone(),
+                s.messages.to_string(),
+                s.domains.join(", "),
+            ]
+        }));
+        out.push('\n');
+        out.push_str(&table(&rows, &[1]));
     }
     let mut rows = vec![
         ["#", "row", "most messages from"]
@@ -1272,6 +1488,47 @@ mod tests {
             parse(&two("me+x+shop", "me+y+Shop")).is_ok(),
             "two parents, two folders"
         );
+    }
+
+    #[test]
+    fn the_service_comes_from_the_table_or_the_registrable_domain() {
+        let t = parse(
+            "version = 1\n[services]\nshop = [\"example.com\", \"Example.net\"]\nnews = [\"news.example.com\"]\n[[row]]\nname = \"x\"\nto = \"me+shops+{service}@example.org\"\n",
+        )
+        .unwrap();
+        let of = |d: &str| t.service(d);
+        assert_eq!(of("example.com").as_deref(), Some("shop"));
+        assert_eq!(of("a.b.example.net").as_deref(), Some("shop"));
+        assert_eq!(
+            of("x.News.example.com").as_deref(),
+            Some("news"),
+            "longest wins"
+        );
+        assert_eq!(of("notexample.com").as_deref(), Some("notexample"));
+        assert_eq!(of("mail.Example.co.uk").as_deref(), Some("example"));
+        for none in ["localhost", "co.uk", "192.0.2.7", "[192.0.2.7]", ""] {
+            assert_eq!(of(none), None, "{none}");
+        }
+        let m = facts_of("a@mail.example.org");
+        let dest = t.resolve(&t.rows[0].dest, &m).unwrap();
+        assert_eq!(dest.folder().as_deref(), Some("shops/example"));
+        assert_eq!(dest.target(), "me+shops+example@example.org");
+        assert_eq!(t.decide(&m), Some(0));
+        assert_eq!(t.decide(&Facts::default()), None, "no sender, no service");
+    }
+
+    #[test]
+    fn placeholders_and_service_entries_are_checked() {
+        let row = |to: &str| format!("version = 1\n[[row]]\nname = \"x\"\nto = \"{to}\"\n");
+        assert!(parse(&row("me+{service}@example.org")).is_ok());
+        assert!(err(&row("me+a{service}@example.org")).contains("whole level"));
+        assert!(err(&row("me+{sender}@example.org")).contains("not a placeholder"));
+        let s = |body: &str| err(&format!("version = 1\n[services]\n{body}\n"));
+        assert!(s("a = [\"x.org\"]\nb = [\"X.org\"]").contains("two names"));
+        assert!(s("a = [\"x.org\"]\nA = [\"y.org\"]").contains("only by case"));
+        assert!(s("a = []").contains("no domain"));
+        assert!(s("a = [\"@x.org\"]").contains("not a domain"));
+        assert!(s("\"a/b\" = [\"x.org\"]").contains("cannot be a folder name"));
     }
 
     #[test]
