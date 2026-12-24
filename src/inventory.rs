@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS messages(
   sent INTEGER NOT NULL DEFAULT 0,
   -- decoded; NULL only for a message stored before subjects were kept
   subject TEXT,
+  -- the sender's display name, decoded; NULL only for a message stored before names were kept
+  from_name TEXT,
   UNIQUE(folder, uid)
 );
 CREATE INDEX IF NOT EXISTS messages_from ON messages(from_addr);
@@ -77,6 +79,7 @@ CREATE TABLE IF NOT EXISTS recipients(
   base TEXT NOT NULL,
   tag TEXT,
   grp TEXT NOT NULL,
+  name TEXT,
   PRIMARY KEY(message, field, address)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS recipients_address ON recipients(address);
@@ -204,6 +207,9 @@ pub struct Facts {
     pub from: Vec<String>,
     /// `(field, address)` for every recipient field kept.
     pub recipients: Vec<(&'static str, String)>,
+    /// The display names, one for each of `recipients`, and the sender's. Private.
+    pub recipient_names: Vec<String>,
+    pub from_name: String,
     pub list_id: Option<String>,
     pub list_unsub: bool,
     pub precedence: Option<String>,
@@ -237,16 +243,14 @@ impl Facts {
             subject: headers::subject(block),
             ..Facts::default()
         };
-        facts.from = headers::values(block, "from")
-            .iter()
-            .flat_map(|v| headers::addresses(v))
-            .collect();
+        let from = headers::mailboxes(block, "from");
+        facts.from_name = from.first().map(|f| f.1.clone()).unwrap_or_default();
+        facts.from = from.into_iter().map(|f| f.0).collect();
         for field in RECIPIENT_FIELDS {
-            for value in headers::values(block, field) {
-                for address in headers::addresses(&value) {
-                    if !facts.recipients.contains(&(*field, address.clone())) {
-                        facts.recipients.push((field, address));
-                    }
+            for (address, name) in headers::mailboxes(block, field) {
+                if !facts.recipients.contains(&(*field, address.clone())) {
+                    facts.recipients.push((field, address));
+                    facts.recipient_names.push(name);
                 }
             }
         }
@@ -357,6 +361,17 @@ impl Store {
                 )
                 .map_err(sql)?;
             store.set_meta("subjects", "1")?;
+        }
+        if store.meta("names")?.is_none() {
+            // the same for display names; a message the source no longer has stays as it is
+            store
+                .db
+                .execute(
+                    "UPDATE folders SET last_uid = 0 WHERE id IN (SELECT folder FROM messages WHERE from_name IS NULL)",
+                    [],
+                )
+                .map_err(sql)?;
+            store.set_meta("names", "1")?;
         }
         if store.meta("created")?.is_none() {
             store.set_meta("created", &now().to_string())?;
@@ -508,12 +523,12 @@ impl Store {
         {
             let mut message = tx
                 .prepare_cached(
-                    "INSERT INTO messages(folder, uid, size, received, year, seen, flags, message_id, in_reply_to, gm_msgid, thread, from_addr, from_domain, from_group, list_id, list_unsub, precedence, auto_submitted, bulk, auto, sent, subject, id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+                    "INSERT INTO messages(folder, uid, size, received, year, seen, flags, message_id, in_reply_to, gm_msgid, thread, from_addr, from_domain, from_group, list_id, list_unsub, precedence, auto_submitted, bulk, auto, sent, subject, id, from_name) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
                 )
                 .map_err(sql)?;
             let mut recipient = tx
                 .prepare_cached(
-                    "INSERT OR IGNORE INTO recipients(message, field, address, base, tag, grp) VALUES(?1,?2,?3,?4,?5,?6)",
+                    "INSERT OR IGNORE INTO recipients(message, field, address, base, tag, grp, name) VALUES(?1,?2,?3,?4,?5,?6,?7)",
                 )
                 .map_err(sql)?;
             let mut label = tx
@@ -568,15 +583,17 @@ impl Store {
                         facts.auto(),
                         rec.sent,
                         facts.subject,
-                        old
+                        old,
+                        facts.from_name
                     ])
                     .map_err(sql)?;
                 let id = tx.last_insert_rowid();
-                for (field, address) in &facts.recipients {
+                for ((field, address), name) in facts.recipients.iter().zip(&facts.recipient_names)
+                {
                     let (base, tag) = headers::split_plus(address);
                     let grp = headers::registrable(headers::domain(address));
                     recipient
-                        .execute(params![id, field, address, base, tag, grp])
+                        .execute(params![id, field, address, base, tag, grp, name])
                         .map_err(sql)?;
                 }
                 for l in &rec.labels {
@@ -648,6 +665,25 @@ impl Store {
             }
             tx.execute("DELETE FROM outcomes WHERE message = ?1", [id])
                 .map_err(sql)?;
+        }
+        tx.commit().map_err(sql)
+    }
+
+    /// Fills the display names of a message stored before they were kept.
+    pub fn set_names(&mut self, message: i64, header: &[u8]) -> Result<()> {
+        let facts = Facts::from_header(header);
+        let tx = self.db.transaction().map_err(sql)?;
+        tx.execute(
+            "UPDATE messages SET from_name = ?2 WHERE id = ?1",
+            params![message, facts.from_name],
+        )
+        .map_err(sql)?;
+        for ((field, address), name) in facts.recipients.iter().zip(&facts.recipient_names) {
+            tx.execute(
+                "UPDATE recipients SET name = ?4 WHERE message = ?1 AND field = ?2 AND address = ?3",
+                params![message, field, address, name],
+            )
+            .map_err(sql)?;
         }
         tx.commit().map_err(sql)
     }
@@ -745,6 +781,19 @@ fn add_missing_columns(db: &Connection) -> Result<()> {
     if blobs == 0 {
         db.execute_batch("ALTER TABLE jmap ADD COLUMN blob TEXT")
             .map_err(sql)?;
+    }
+    for (table, column) in [("messages", "from_name"), ("recipients", "name")] {
+        let has: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                [table, column],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        if has == 0 {
+            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))
+                .map_err(sql)?;
+        }
     }
     if !has_subjects(db)? {
         db.execute_batch("ALTER TABLE messages ADD COLUMN subject TEXT")

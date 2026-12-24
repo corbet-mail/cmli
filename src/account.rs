@@ -132,7 +132,8 @@ fn place(email: &Value, folders: &BTreeMap<String, Folder>) -> Option<Place> {
     })
 }
 
-fn record(email: &Value, place: Place, uid: u64) -> Rec {
+/// The header lines of an email as one block.
+fn header_block(email: &Value) -> Vec<u8> {
     let mut header = Vec::new();
     for name in inventory::FIELDS {
         for value in email[property(name).as_str()]
@@ -147,6 +148,46 @@ fn record(email: &Value, place: Place, uid: u64) -> Rec {
             header.extend_from_slice(b"\r\n");
         }
     }
+    header
+}
+
+/// Reads the display names of messages that were stored before names were kept.
+fn fill_names(
+    client: &Client,
+    store: &mut Store,
+    known: &HashMap<String, i64>,
+    present: &HashSet<String>,
+) -> Result<()> {
+    let wanted: HashSet<i64> = {
+        let mut st = store
+            .db()
+            .prepare("SELECT id FROM messages WHERE from_name IS NULL")
+            .map_err(sql)?;
+        st.query_map([], |r| r.get(0))
+            .map_err(sql)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(sql)?
+    };
+    let ids: Vec<String> = known
+        .iter()
+        .filter(|(id, row)| wanted.contains(row) && present.contains(*id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut properties = vec!["id".to_owned()];
+    properties.extend(inventory::FIELDS.iter().map(|f| property(f)));
+    let properties: Vec<&str> = properties.iter().map(String::as_str).collect();
+    for chunk in ids.chunks(client.batch()) {
+        let (_, list) = client.emails_by_id(chunk, &properties)?;
+        for email in &list {
+            if let Some(row) = email["id"].as_str().and_then(|i| known.get(i)) {
+                store.set_names(*row, &header_block(email))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record(email: &Value, place: Place, uid: u64) -> Rec {
     Rec {
         uid,
         size: email["size"].as_u64().unwrap_or(0),
@@ -156,7 +197,7 @@ fn record(email: &Value, place: Place, uid: u64) -> Rec {
         thread: email["threadId"].as_str().map(str::to_owned),
         labels: place.labels,
         sent: place.sent,
-        header,
+        header: header_block(email),
         jmap: Some((
             email["id"].as_str().unwrap_or_default().to_owned(),
             place.mailboxes,
@@ -270,6 +311,8 @@ fn read_account(client: &Client, store: &mut Store) -> Result<Option<Vec<i64>>> 
             ));
         }
     }
+
+    fill_names(client, store, &known, &present)?;
 
     // what the account no longer holds
     for (id, row) in &known {

@@ -6,6 +6,9 @@
 /// The most characters of a subject that are kept.
 pub const SUBJECT_MAX_CHARS: usize = 500;
 
+/// The most characters of a display name that are kept.
+pub const NAME_MAX_CHARS: usize = 200;
+
 /// All values of the header `name` in a header block, unfolded, in order of appearance.
 pub fn values(block: &[u8], name: &str) -> Vec<String> {
     raw_values(block, name)
@@ -185,20 +188,44 @@ pub fn message_id(block: &[u8]) -> Option<String> {
 /// repeats: display names, comments, quoting and `group: a, b;` syntax are understood; an entry without an
 /// `@` is not an address and is dropped.
 pub fn addresses(value: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut push = |candidate: &str| {
+    parse_addresses(value).into_iter().map(|a| a.0).collect()
+}
+
+/// The addresses of every header `name` of a block, each with its display name, decoded; the name is empty
+/// when the header has none. Names are private: never in a log or an error text.
+pub fn mailboxes(block: &[u8], name: &str) -> Vec<(String, String)> {
+    raw_values(block, name)
+        .iter()
+        .flat_map(|raw| parse_addresses(&plain_text(raw)))
+        .map(|(address, phrase)| {
+            let name: String = decode_words(phrase.trim().as_bytes())
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(NAME_MAX_CHARS)
+                .collect();
+            (address, name.trim().to_owned())
+        })
+        .collect()
+}
+
+/// Each address with its display name as written: the words before `<`, else the comment beside it.
+fn parse_addresses(value: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push = |candidate: &str, phrase: &str| {
         let a = candidate.trim().trim_matches(['<', '>']).trim();
         let a: String = a.chars().filter(|c| !c.is_whitespace()).collect();
         let a = a.to_ascii_lowercase();
         if let Some(at) = a.rfind('@')
             && at > 0
             && at + 1 < a.len()
-            && !out.contains(&a)
+            && !out.iter().any(|o| o.0 == a)
         {
-            out.push(a);
+            out.push((a, phrase.to_owned()));
         }
     };
     let mut bare = String::new();
+    let mut phrase = String::new();
+    let mut remark = String::new();
     let mut angle: Option<String> = None;
     let mut found_in_angle = false;
     let mut quoted = false;
@@ -207,10 +234,12 @@ pub fn addresses(value: &str) -> Vec<String> {
     for c in value.chars() {
         if escaped {
             escaped = false;
-            if comment == 0
-                && let Some(a) = angle.as_mut()
-            {
+            if comment > 0 {
+                remark.push(c);
+            } else if let Some(a) = angle.as_mut() {
                 a.push(c);
+            } else {
+                phrase.push(c);
             }
             continue;
         }
@@ -224,6 +253,9 @@ pub fn addresses(value: &str) -> Vec<String> {
                 ')' => comment -= 1,
                 _ => {}
             }
+            if comment > 0 {
+                remark.push(c);
+            }
             continue;
         }
         if quoted {
@@ -231,6 +263,8 @@ pub fn addresses(value: &str) -> Vec<String> {
                 quoted = false;
             } else if let Some(a) = angle.as_mut() {
                 a.push(c);
+            } else {
+                phrase.push(c);
             }
             continue;
         }
@@ -240,30 +274,42 @@ pub fn addresses(value: &str) -> Vec<String> {
             '<' => angle = Some(String::new()),
             '>' => {
                 if let Some(a) = angle.take() {
-                    push(&a);
+                    let name = if phrase.trim().is_empty() {
+                        &remark
+                    } else {
+                        &phrase
+                    };
+                    push(&a, name);
                     found_in_angle = true;
                 }
             }
             ',' | ';' if angle.is_none() => {
                 if !found_in_angle {
-                    push(&bare);
+                    push(&bare, &remark);
                 }
                 bare.clear();
+                phrase.clear();
+                remark.clear();
                 found_in_angle = false;
             }
             ':' if angle.is_none() => {
                 // A group name: what came before it names no mailbox.
                 bare.clear();
+                phrase.clear();
+                remark.clear();
                 found_in_angle = false;
             }
             _ => match angle.as_mut() {
                 Some(a) => a.push(c),
-                None => bare.push(c),
+                None => {
+                    bare.push(c);
+                    phrase.push(c);
+                }
             },
         }
     }
     if !found_in_angle {
-        push(&bare);
+        push(&bare, &remark);
     }
     out
 }
@@ -325,6 +371,33 @@ pub fn gmail_labels(value: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_names_are_decoded_and_bounded() {
+        let names = |value: &str| {
+            mailboxes(format!("To: {value}\r\n\r\n").as_bytes(), "to")
+                .into_iter()
+                .map(|m| m.1)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("\"Doe, Jane\" <jane@example.org>, Joe  <joe@example.org>, x@example.org"),
+            ["Doe, Jane", "Joe", ""]
+        );
+        assert_eq!(names("max@example.org (Max Example)"), ["Max Example"]);
+        // one character split over two encoded words
+        assert_eq!(
+            names("=?utf-8?q?J=C3?= =?utf-8?q?=BCrg?= <j@example.org>"),
+            ["J\u{fc}rg"]
+        );
+        assert_eq!(names("team: A <a@example.org>;"), ["A"]);
+        assert_eq!(names("=?utf-8?q?a=07b?= <a@example.org>"), ["ab"]);
+        let long = format!("{} <l@example.org>", "n".repeat(300));
+        assert_eq!(names(&long)[0].len(), NAME_MAX_CHARS);
+        // 8-bit bytes no charset was named for
+        let block = b"From: Ren\xe9 <r@example.org>\r\n\r\n";
+        assert_eq!(mailboxes(block, "from")[0].1, "Ren\u{e9}");
+    }
+
     use super::*;
 
     #[test]
