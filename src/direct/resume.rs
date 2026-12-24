@@ -329,8 +329,9 @@ pub(super) fn snapshot(store: &mut Store, t: &Target, todo: &[&Item]) -> Result<
     Ok(())
 }
 
-/// A message that arrived under another number (the source renumbered or moved the folder) is not brought
-/// again: a proven row that no message of the work has any more is taken over by one with the same content.
+/// A message that arrived under another number (the source renumbered the folder, or it was moved or renamed
+/// there) is not brought again: a proven row that no message of the work has any more is taken over by one with
+/// the same content. It stays in the folder it was put in; `place` moves it if the table names another.
 pub(super) fn taken_over(
     store: &Store,
     listed: &HashSet<Key>,
@@ -340,7 +341,7 @@ pub(super) fn taken_over(
     let mut st = store
         .db()
         .prepare_cached(
-            "SELECT folder, uidvalidity, uid FROM arrived WHERE state = 'done' AND sha256 = ?1 AND account = ?2 AND target = ?3",
+            "SELECT folder, uidvalidity, uid FROM arrived WHERE state = 'done' AND sha256 = ?1 AND account = ?2 ORDER BY target != ?3",
         )
         .map_err(sql)?;
     let rows: Vec<Key> = st
