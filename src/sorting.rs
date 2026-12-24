@@ -17,7 +17,7 @@ use crate::survey::{human, table};
 use crate::utf7;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The special folders a row may name; the target's own folder of that role takes the mail.
 pub const ROLES: &[&str] = &["sent", "drafts", "archive", "trash", "junk"];
@@ -221,14 +221,14 @@ impl Dest {
 
 #[derive(Debug, Default)]
 struct Conditions {
-    from: Vec<String>,
-    subject: Vec<String>,
-    recipient: Vec<String>,
-    plus: Vec<String>,
-    from_domain: Vec<String>,
-    folder: Vec<String>,
-    label: Vec<String>,
-    list_id: Vec<String>,
+    from: Patterns,
+    subject: Patterns,
+    recipient: Patterns,
+    plus: Patterns,
+    from_domain: Patterns,
+    folder: Patterns,
+    label: Patterns,
+    list_id: Patterns,
     list: Option<bool>,
     list_unsubscribe: Option<bool>,
     bulk: Option<bool>,
@@ -295,8 +295,13 @@ pub struct Row {
 }
 
 impl Row {
-    pub fn matches(&self, m: &Facts) -> bool {
-        self.cond.iter().any(|c| c.matches(m))
+    fn holds(&self, m: &Facts, low: &Lowered) -> bool {
+        self.cond.iter().any(|c| c.holds(m, low))
+    }
+
+    #[cfg(test)]
+    fn matches(&self, m: &Facts) -> bool {
+        self.holds(m, &Lowered::of(m))
     }
 }
 
@@ -400,23 +405,59 @@ impl Accounts {
     }
 }
 
-/// `*` matches any run of characters, `?` one character; case is ignored. No other character is special.
-pub fn glob(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let t: Vec<char> = text.to_lowercase().chars().collect();
+/// The patterns of one condition, prepared when the table is read: `*` matches any run of characters, `?`
+/// one character, case is ignored and no other character is special. An entry without `*` and `?` is looked up.
+#[derive(Debug, Default)]
+struct Patterns {
+    exact: HashSet<String>,
+    wild: Vec<Vec<char>>,
+}
+
+impl Patterns {
+    fn new(all: impl IntoIterator<Item = String>) -> Patterns {
+        let mut out = Patterns::default();
+        for p in all {
+            let p = p.to_lowercase();
+            if p.contains(['*', '?']) {
+                out.wild.push(p.chars().collect());
+            } else {
+                out.exact.insert(p);
+            }
+        }
+        out
+    }
+
+    fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.wild.is_empty()
+    }
+
+    /// Whether an empty entry is among them.
+    fn has_blank(&self) -> bool {
+        self.exact.contains("")
+    }
+
+    /// `text` is lowercase.
+    fn any(&self, text: &str) -> bool {
+        self.exact.contains(text) || self.wild.iter().any(|p| wild(p, text))
+    }
+}
+
+/// Both sides are lowercase.
+fn wild(p: &[char], text: &str) -> bool {
+    let next = |at: usize| text[at..].chars().next();
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star, mut mark) = (None::<usize>, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+    while let Some(c) = next(ti) {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == c) {
             pi += 1;
-            ti += 1;
+            ti += c.len_utf8();
         } else if pi < p.len() && p[pi] == '*' {
             star = Some(pi);
             mark = ti;
             pi += 1;
         } else if let Some(s) = star {
             pi = s + 1;
-            mark += 1;
+            mark += next(mark).map_or(1, char::len_utf8);
             ti = mark;
         } else {
             return false;
@@ -426,6 +467,43 @@ pub fn glob(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// The text fields of one message, lowercased once for all rows.
+struct Lowered {
+    from: Option<String>,
+    subject: Option<String>,
+    from_domain: Option<String>,
+    from_group: Option<String>,
+    recipients: Vec<(String, Option<String>)>,
+    folders: Vec<String>,
+    labels: Vec<String>,
+    list_id: Option<String>,
+    service: Option<String>,
+}
+
+impl Lowered {
+    fn of(m: &Facts) -> Lowered {
+        let low = |s: &Option<String>| s.as_deref().map(str::to_lowercase);
+        Lowered {
+            from: low(&m.from),
+            subject: low(&m.subject),
+            from_domain: low(&m.from_domain),
+            from_group: low(&m.from_group),
+            recipients: m
+                .recipients
+                .iter()
+                .map(|(a, t)| (a.to_lowercase(), low(t)))
+                .collect(),
+            folders: std::iter::once(&m.folder)
+                .chain(&m.places)
+                .map(|f| f.to_lowercase())
+                .collect(),
+            labels: m.labels.iter().map(|l| l.to_lowercase()).collect(),
+            list_id: low(&m.list_id),
+            service: low(&m.service),
+        }
+    }
 }
 
 fn day(value: &str, what: &str, row: &str) -> Result<i64> {
@@ -850,13 +928,7 @@ fn alternatives(
 }
 
 fn conditions(w: RawWhen, row: &str, groups: &BTreeMap<String, Vec<String>>) -> Result<Conditions> {
-    let many = |v: Option<Many>| -> Vec<String> {
-        v.map(Many::list)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| s.to_lowercase())
-            .collect()
-    };
+    let many = |v: Option<Many>| v.map(Many::list).unwrap_or_default();
     let mut services = BTreeSet::new();
     let grouped = w.group.is_some();
     for group in w.group.map(Many::list).unwrap_or_default() {
@@ -883,14 +955,14 @@ fn conditions(w: RawWhen, row: &str, groups: &BTreeMap<String, Vec<String>>) -> 
         group: services,
         grouped,
         not,
-        from: many(w.from),
-        subject: many(w.subject),
-        recipient: many(w.recipient),
-        plus: many(w.plus),
-        from_domain: many(w.from_domain),
-        folder: many(w.folder),
-        label: many(w.label),
-        list_id: many(w.list_id),
+        from: Patterns::new(many(w.from)),
+        subject: Patterns::new(many(w.subject)),
+        recipient: Patterns::new(many(w.recipient)),
+        plus: Patterns::new(many(w.plus)),
+        from_domain: Patterns::new(many(w.from_domain)),
+        folder: Patterns::new(many(w.folder)),
+        label: Patterns::new(many(w.label)),
+        list_id: Patterns::new(many(w.list_id)),
         list: w.list,
         list_unsubscribe: w.list_unsubscribe,
         bulk: w.bulk,
@@ -921,7 +993,7 @@ fn conditions(w: RawWhen, row: &str, groups: &BTreeMap<String, Vec<String>>) -> 
         &c.label,
         &c.list_id,
     ] {
-        if list.iter().any(String::is_empty) {
+        if list.has_blank() {
             return Err(Error::Config(format!(
                 "row `{row}`: a condition holds an empty value, which would match nothing"
             )));
@@ -959,12 +1031,13 @@ pub struct Facts {
     pub service: Option<String>,
 }
 
-fn any_glob(patterns: &[String], text: &str) -> bool {
-    patterns.iter().any(|p| glob(p, text))
-}
-
 impl Conditions {
-    pub fn matches(&self, m: &Facts) -> bool {
+    #[cfg(test)]
+    fn matches(&self, m: &Facts) -> bool {
+        self.holds(m, &Lowered::of(m))
+    }
+
+    fn holds(&self, m: &Facts, low: &Lowered) -> bool {
         let flag = |want: Option<bool>, have: bool| want.is_none_or(|w| w == have);
         if !flag(self.list, m.list_id.is_some())
             || !flag(self.list_unsubscribe, m.list_unsubscribe)
@@ -977,58 +1050,40 @@ impl Conditions {
         {
             return false;
         }
-        if !self.from.is_empty() && !m.from.as_deref().is_some_and(|f| any_glob(&self.from, f)) {
-            return false;
-        }
-        if !self.subject.is_empty()
-            && !m
-                .subject
-                .as_deref()
-                .is_some_and(|s| any_glob(&self.subject, s))
+        let one = |p: &Patterns, text: &Option<String>| {
+            p.is_empty() || text.as_deref().is_some_and(|t| p.any(t))
+        };
+        if !one(&self.from, &low.from)
+            || !one(&self.subject, &low.subject)
+            || !one(&self.list_id, &low.list_id)
         {
             return false;
         }
         if !self.from_domain.is_empty()
-            && ![m.from_domain.as_deref(), m.from_group.as_deref()]
+            && ![&low.from_domain, &low.from_group]
                 .into_iter()
                 .flatten()
-                .any(|d| any_glob(&self.from_domain, d))
+                .any(|d| self.from_domain.any(d))
         {
             return false;
         }
-        if !self.recipient.is_empty()
-            && !m
-                .recipients
-                .iter()
-                .any(|(a, _)| any_glob(&self.recipient, a))
+        if !self.recipient.is_empty() && !low.recipients.iter().any(|(a, _)| self.recipient.any(a))
         {
             return false;
         }
         if !self.plus.is_empty()
-            && !m
+            && !low
                 .recipients
                 .iter()
                 .filter_map(|(_, t)| t.as_deref())
-                .any(|t| any_glob(&self.plus, t))
+                .any(|t| self.plus.any(t))
         {
             return false;
         }
-        if !self.folder.is_empty()
-            && !std::iter::once(&m.folder)
-                .chain(&m.places)
-                .any(|f| any_glob(&self.folder, f))
-        {
+        if !self.folder.is_empty() && !low.folders.iter().any(|f| self.folder.any(f)) {
             return false;
         }
-        if !self.label.is_empty() && !m.labels.iter().any(|l| any_glob(&self.label, l)) {
-            return false;
-        }
-        if !self.list_id.is_empty()
-            && !m
-                .list_id
-                .as_deref()
-                .is_some_and(|l| any_glob(&self.list_id, l))
-        {
+        if !self.label.is_empty() && !low.labels.iter().any(|l| self.label.any(l)) {
             return false;
         }
         if let Some(before) = self.before
@@ -1047,14 +1102,14 @@ impl Conditions {
             return false;
         }
         if self.grouped
-            && !m
+            && !low
                 .service
                 .as_deref()
-                .is_some_and(|s| self.group.contains(&s.to_lowercase()))
+                .is_some_and(|s| self.group.contains(s))
         {
             return false;
         }
-        !self.not.iter().any(|c| c.matches(m))
+        !self.not.iter().any(|c| c.holds(m, low))
     }
 }
 
@@ -1182,9 +1237,10 @@ impl Table {
             m.service = m.from_domain.as_deref().and_then(|d| self.service(d));
         }
         let m = &m;
+        let low = Lowered::of(m);
         self.rows
             .iter()
-            .position(|r| r.matches(m) && self.resolve(&r.dest, m).is_ok())
+            .position(|r| r.holds(m, &low) && self.resolve(&r.dest, m).is_ok())
     }
 
     #[cfg(test)]
@@ -1276,6 +1332,17 @@ fn sql(e: rusqlite::Error) -> Error {
     Error::Io(format!("the inventory: {e}"))
 }
 
+/// A broken header leaves characters after a domain that cannot stand in one. An address literal keeps its bracket.
+fn clean_domain(mut domain: String) -> String {
+    if !domain.starts_with('[') {
+        let kept = domain
+            .trim_end_matches(|c: char| !(c.is_alphanumeric() || c == '-'))
+            .len();
+        domain.truncate(kept);
+    }
+    domain
+}
+
 /// Every message of the inventory with the facts the table decides on.
 pub fn facts(store: &Store) -> Result<Vec<Facts>> {
     let db = store.db();
@@ -1353,8 +1420,8 @@ pub fn facts(store: &Store) -> Result<Vec<Facts>> {
                 id,
                 folder: utf7::decode(&r.get::<_, String>(1)?),
                 from: r.get(2)?,
-                from_domain: r.get(3)?,
-                from_group: r.get(4)?,
+                from_domain: r.get::<_, Option<String>>(3)?.map(clean_domain),
+                from_group: r.get::<_, Option<String>>(4)?.map(clean_domain),
                 sent: r.get(5)?,
                 seen: r.get(6)?,
                 list_id: r.get(7)?,
@@ -1477,8 +1544,9 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
     for m in &all {
         let mut taken: Option<(usize, Dest)> = None;
         let mut passed_over: Option<NoService> = None;
+        let low = Lowered::of(m);
         for (i, row) in table.rows.iter().enumerate() {
-            if row.matches(m) {
+            if row.holds(m, &low) {
                 match table.resolve(&row.dest, m) {
                     Ok(dest) => {
                         accs[i].alone += 1;
@@ -1907,6 +1975,38 @@ mod tests {
         parse(text).unwrap_err().to_string()
     }
 
+    /// The matching as it was before the patterns were prepared: both sides lowercased for every comparison.
+    fn old_glob(pattern: &str, text: &str) -> bool {
+        let p: Vec<char> = pattern.to_lowercase().chars().collect();
+        let t: Vec<char> = text.to_lowercase().chars().collect();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let (mut star, mut mark) = (None::<usize>, 0usize);
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star = Some(pi);
+                mark = ti;
+                pi += 1;
+            } else if let Some(s) = star {
+                pi = s + 1;
+                mark += 1;
+                ti = mark;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+
+    fn glob(pattern: &str, text: &str) -> bool {
+        Patterns::new([pattern.to_owned()]).any(&text.to_lowercase())
+    }
+
     #[test]
     fn globs_match_case_blind_with_star_and_question_mark() {
         assert!(glob("*@shop.example.com", "News@Shop.Example.com"));
@@ -1916,6 +2016,146 @@ mod tests {
         assert!(glob("*", ""));
         assert!(!glob("shop", "shop@x"));
         assert!(glob("[gmail]/spam", "[Gmail]/Spam"));
+        assert!(glob("caf?*", "CAFÉ au lait"));
+    }
+
+    #[test]
+    fn prepared_patterns_decide_as_the_old_matching_did() {
+        const FIELDS: &[&str] = &[
+            "from",
+            "subject",
+            "recipient",
+            "plus",
+            "from_domain",
+            "folder",
+            "label",
+            "list_id",
+        ];
+        const WORDS: &[&str] = &[
+            "a@shop.example.org",
+            "shop.example.org",
+            "example.org",
+            "News",
+            "Ärger über Öl",
+            "INBOX",
+            "inbox",
+            "Old/2020",
+            "shop",
+            "me+shop@example.org",
+            "x",
+            "ab",
+        ];
+        const PATTERNS: &[&str] = &[
+            "*@shop.example.org",
+            "shop.example.org",
+            "Shop.Example.ORG",
+            "*.example.org",
+            "example.org",
+            "*ger*",
+            "ärger*",
+            "ÄRGER ÜBER ÖL",
+            "?nbox",
+            "inbox",
+            "old/*",
+            "shop",
+            "*+shop@*",
+            "a?",
+            "x",
+            "*",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut pick = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut matched = 0;
+        for _ in 0..200 {
+            let spec: Vec<(usize, Vec<&str>)> = {
+                let first = pick(FIELDS.len());
+                let mut fields = vec![first];
+                if pick(3) == 0 {
+                    fields.push((first + 1 + pick(FIELDS.len() - 1)) % FIELDS.len());
+                }
+                fields
+                    .into_iter()
+                    .map(|f| {
+                        (
+                            f,
+                            (0..1 + pick(4))
+                                .map(|_| PATTERNS[pick(PATTERNS.len())])
+                                .collect(),
+                        )
+                    })
+                    .collect()
+            };
+            let when: Vec<String> = spec
+                .iter()
+                .map(|(f, list)| format!("{} = {list:?}", FIELDS[*f]))
+                .collect();
+            let t = parse(&format!(
+                "version = 1\n[[row]]\nname = \"r\"\nwhen = {{ {} }}\nleave = true\n",
+                when.join(", ")
+            ))
+            .unwrap();
+            for _ in 0..50 {
+                let mut word = || (pick(4) != 0).then(|| WORDS[pick(WORDS.len())].to_owned());
+                let m = Facts {
+                    from: word(),
+                    subject: word(),
+                    from_domain: word(),
+                    from_group: word(),
+                    list_id: word(),
+                    folder: word().unwrap_or_default(),
+                    places: word().into_iter().collect(),
+                    labels: word().map(|l| l.to_lowercase()).into_iter().collect(),
+                    recipients: word()
+                        .map(|a| (a.to_lowercase(), word()))
+                        .into_iter()
+                        .collect(),
+                    ..Facts::default()
+                };
+                let expected = spec.iter().all(|(f, list)| {
+                    let has = |text: Option<&str>| {
+                        text.is_some_and(|t| list.iter().any(|p| old_glob(p, t)))
+                    };
+                    match FIELDS[*f] {
+                        "from" => has(m.from.as_deref()),
+                        "subject" => has(m.subject.as_deref()),
+                        "recipient" => m.recipients.iter().any(|(a, _)| has(Some(a))),
+                        "plus" => m.recipients.iter().any(|(_, t)| has(t.as_deref())),
+                        "from_domain" => {
+                            has(m.from_domain.as_deref()) || has(m.from_group.as_deref())
+                        }
+                        "folder" => std::iter::once(&m.folder)
+                            .chain(&m.places)
+                            .any(|x| has(Some(x))),
+                        "label" => m.labels.iter().any(|l| has(Some(l))),
+                        _ => has(m.list_id.as_deref()),
+                    }
+                });
+                assert_eq!(t.rows[0].matches(&m), expected, "{spec:?} {m:?}");
+                matched += u32::from(expected);
+            }
+        }
+        assert!(
+            (500..9_500).contains(&matched),
+            "the made-up messages hit both outcomes: {matched}"
+        );
+    }
+
+    #[test]
+    fn what_cannot_end_a_domain_is_cut_off() {
+        for (read, kept) in [
+            ("example.org]", "example.org"),
+            ("example.org>\")", "example.org"),
+            ("example.org", "example.org"),
+            ("bücher.example", "bücher.example"),
+            ("[192.0.2.1]", "[192.0.2.1]"),
+        ] {
+            assert_eq!(clean_domain(read.to_owned()), kept);
+        }
     }
 
     #[test]
