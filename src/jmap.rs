@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use crate::secret::Secret;
 use base64::Engine as _;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 const CORE: &str = "urn:ietf:params:jmap:core";
@@ -201,6 +201,60 @@ impl Client {
             }
             position += ids;
         }
+    }
+
+    /// How many objects one request may carry.
+    pub fn batch(&self) -> usize {
+        self.batch
+    }
+
+    /// The id of every email of the account, oldest first.
+    pub fn email_ids(&self) -> Result<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut position = 0usize;
+        loop {
+            let r = self.call(
+                &[CORE, MAIL],
+                json!([["Email/query", {
+                    "accountId": self.account_id,
+                    "sort": [{"property": "receivedAt", "isAscending": true}],
+                    "position": position,
+                    "limit": self.batch
+                }, "q"]]),
+            )?;
+            let ids = r[0][1]["ids"]
+                .as_array()
+                .ok_or_else(|| target("a query answered without ids"))?;
+            if ids.is_empty() {
+                return Ok(out);
+            }
+            position += ids.len();
+            for id in ids.iter().filter_map(Value::as_str) {
+                // mail that arrives or leaves meanwhile can move an id onto the next page too
+                if seen.insert(id.to_owned()) {
+                    out.push(id.to_owned());
+                }
+            }
+        }
+    }
+
+    /// The given properties of at most [`Client::batch`] emails, and the state of the account's emails. An id the
+    /// account no longer holds is simply not in the list.
+    pub fn emails_by_id(
+        &self,
+        ids: &[String],
+        properties: &[&str],
+    ) -> Result<(String, Vec<Value>)> {
+        let r = self.call(
+            &[CORE, MAIL],
+            json!([["Email/get", {"accountId": self.account_id, "ids": ids, "properties": properties}, "g"]]),
+        )?;
+        let state = r[0][1]["state"].as_str().unwrap_or_default().to_owned();
+        let list = r[0][1]["list"]
+            .as_array()
+            .ok_or_else(|| target("an Email/get answered without a list"))?;
+        Ok((state, list.clone()))
     }
 
     /// SHA-256 of the content of the given blobs, computed by the server (`Blob/get`, RFC 9404): the

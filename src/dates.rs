@@ -19,6 +19,24 @@ pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// A UTC time as JMAP writes it, `2024-03-18T12:00:00Z` (a fraction of a second is ignored).
+pub fn parse_utc(text: &str) -> Option<i64> {
+    let (day, time) = text.strip_suffix('Z')?.split_once('T')?;
+    let numbers = |t: &str, sep: char| -> Option<[i64; 3]> {
+        let v: Vec<i64> = t
+            .split(sep)
+            .map(|p| p.parse().ok())
+            .collect::<Option<_>>()?;
+        <[i64; 3]>::try_from(v).ok()
+    };
+    let [y, m, d] = numbers(day, '-')?;
+    let [h, min, s] = numbers(time.split('.').next()?, ':')?;
+    if !((1..=12).contains(&m) && (1..=31).contains(&d) && h < 24 && min < 60 && s <= 60) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d) * 86_400 + h * 3600 + min * 60 + s)
+}
+
 /// The civil date of a day count since 1970-01-01.
 pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
@@ -189,5 +207,16 @@ mod tests {
         assert_eq!(rfc2822(t), "Mon, 18 Mar 2024 12:00:00 +0000");
         assert_eq!(asctime(0), "Thu Jan  1 00:00:00 1970");
         assert_eq!(parse_rfc2822(&rfc2822(t)), Some(t));
+    }
+
+    #[test]
+    fn a_utc_time_as_jmap_writes_it() {
+        assert_eq!(parse_utc("1970-01-02T00:00:01Z"), Some(86_401));
+        assert_eq!(
+            parse_utc("2024-03-18T12:00:00.5Z").map(day).as_deref(),
+            Some("2024-03-18")
+        );
+        assert_eq!(parse_utc("2024-03-18"), None);
+        assert_eq!(parse_utc("2024-13-18T12:00:00Z"), None);
     }
 }

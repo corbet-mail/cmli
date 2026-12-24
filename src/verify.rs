@@ -348,6 +348,11 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
     let mut report;
     let mut folders: Vec<receipt::Folder> = Vec::new();
     match job.source.kind {
+        SourceKind::Jmap => {
+            return Err(Error::Config(
+                "a jmap source is at the target already: there is no copy to verify".into(),
+            ));
+        }
         SourceKind::Imap if job.sorting.is_some() => {
             let (r, proven) = crate::verify_sorted::run(job)?;
             report = r;

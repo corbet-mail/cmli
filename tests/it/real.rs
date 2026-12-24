@@ -959,3 +959,157 @@ when = {{ folder = "Receipts" }}
         "the target keeps everything"
     );
 }
+
+/// A job over the account `new` itself.
+fn account_job(dir: &TempDir, server: &Server, table: &str, extra: &str) -> std::path::PathBuf {
+    let new = server.new_account();
+    let password = dir.write("new.pw", &new.password);
+    let table = dir.write("table.toml", table);
+    dir.write(
+        "account.toml",
+        format!(
+            "[source]\nkind = \"jmap\"\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\naccount = \"{}\"\n\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\naddresses = [\"{}\"]\n{extra}",
+            server.http_url(),
+            new.user,
+            password.display(),
+            new.user,
+            dir.path().join("inventory.sqlite").display(),
+            table.display(),
+            new.user,
+        ),
+    )
+}
+
+/// The ten messages of an account that was copied to the server some time ago: `(folder, flags, sender)`.
+const OLD_MAIL: &[(&str, &str, &str)] = &[
+    ("INBOX", "\\Seen", "news@shop.example.com"),
+    ("INBOX", "", "billing@shop.example.com"),
+    ("INBOX", "\\Seen \\Flagged", "friend@example.org"),
+    ("Old", "\\Seen", "news@shop.example.net"),
+    ("Old", "", "bank@bank.example.org"),
+    ("Old", "\\Seen", "friend@example.org"),
+    ("Old/2019", "\\Seen \\Answered", "news@shop.example.com"),
+    ("Old/2019", "\\Seen", "bank@bank.example.org"),
+    ("Old/2019", "\\Seen", "me@example.org"),
+    ("Keep", "\\Seen", "news@shop.example.com"),
+];
+
+fn fill_account(server: &Server) {
+    let new = server.new_account();
+    for (i, (folder, flags, sender)) in OLD_MAIL.iter().enumerate() {
+        let id = format!("<a{i}@example.org>");
+        let subject = if sender.starts_with("billing") {
+            "=?utf-8?q?Your_invoice?="
+        } else {
+            "hello"
+        };
+        server.append(
+            &new,
+            folder,
+            flags,
+            "15-Jan-2020 10:00:00 +0000",
+            &mail(
+                &[
+                    ("Message-ID", &id),
+                    ("From", sender),
+                    ("To", "me@example.org"),
+                    ("Subject", subject),
+                ],
+                "a body that is never asked for",
+            ),
+        );
+    }
+}
+
+fn account_table(server: &Server) -> String {
+    let user = server.new_account().user;
+    let (local, domain) = user.split_once('@').unwrap();
+    format!(
+        "version = 1\ncomplete = true\nunmatched = \"{local}+rest@{domain}\"\n\
+         [[row]]\nname = \"bills\"\nto = \"{local}+money+bills@{domain}\"\nwhen = {{ subject = \"*invoice*\" }}\n\
+         [[row]]\nname = \"sent\"\nrole = \"sent\"\nwhen = {{ from = \"me@example.org\" }}\n\
+         [[row]]\nname = \"people\"\nto = \"{user}\"\nwhen = {{ from = \"friend@example.org\" }}\n\
+         [[row]]\nname = \"the rest of the old\"\nto = \"{local}+shops+{{service}}@{domain}\"\nwhen = {{ folder = [\"Old\", \"Old/*\", \"Inbox\"] }}\n"
+    )
+}
+
+fn rows(path: &std::path::Path, sql: &str) -> Vec<String> {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut st = db.prepare(sql).unwrap();
+    st.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn a_jmap_account_is_surveyed_without_touching_it_and_sorted_as_it_is() {
+    let Some(tools) = tools("a_jmap_account_is_surveyed_without_touching_it_and_sorted_as_it_is")
+    else {
+        return;
+    };
+    let server = Server::start(&tools);
+    let new = server.new_account();
+    fill_account(&server);
+    let before = server.read(&new);
+    let dir = TempDir::new("real-account");
+    let job = account_job(&dir, &server, &account_table(&server), "");
+    let surveyed = cmli(&["survey"], &job);
+    assert!(
+        surveyed.status.success(),
+        "{}\n{}",
+        show(&surveyed),
+        server.log_tail()
+    );
+    assert_eq!(
+        server.read(&new),
+        before,
+        "a survey changes nothing, no flag either"
+    );
+    let inventory = dir.path().join("inventory.sqlite");
+    assert_eq!(rows(&inventory, "SELECT id FROM jmap").len(), 10);
+    assert_eq!(
+        rows(
+            &inventory,
+            "SELECT subject FROM messages WHERE subject != 'hello'"
+        ),
+        ["Your invoice"]
+    );
+    assert_eq!(
+        rows(
+            &inventory,
+            "SELECT label FROM labels WHERE label LIKE 'Old/%'"
+        )
+        .len(),
+        3
+    );
+    let sorted = cmli(&["sort"], &job);
+    assert!(sorted.status.success(), "{}", show(&sorted));
+    assert!(show(&sorted).contains("10 messages"), "{}", show(&sorted));
+    assert!(show(&sorted).contains("10 to fetch"), "{}", show(&sorted));
+
+    // a second survey keeps the messages it knows, takes the new one and drops the one that is gone
+    server.delete_first(&new, "Keep");
+    server.append(
+        &new,
+        "Old",
+        "",
+        "16-Jan-2020 10:00:00 +0000",
+        &message("n@example.org", "new", "body"),
+    );
+    let again = cmli(&["survey"], &job);
+    assert!(again.status.success(), "{}", show(&again));
+    assert_eq!(rows(&inventory, "SELECT id FROM jmap").len(), 10);
+    assert_eq!(
+        rows(
+            &inventory,
+            "SELECT m.subject FROM messages m WHERE id NOT IN (SELECT message FROM outcomes)"
+        ),
+        ["new"]
+    );
+    // an account is not copied or verified
+    for command in ["run", "verify"] {
+        let refused = cmli(&[command], &job);
+        assert_eq!(refused.status.code(), Some(2), "{}", show(&refused));
+    }
+}

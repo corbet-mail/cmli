@@ -38,16 +38,21 @@ pub enum SourceKind {
     Takeout,
     /// A local Maildir++ tree.
     Maildir,
+    /// An account of a JMAP server: mail that is at the target already, to be sorted in place.
+    Jmap,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
     pub kind: SourceKind,
-    /// `imaps://host[:port]` or `imap://host[:port]` (imap only).
+    /// `imaps://host[:port]` or `imap://host[:port]` (imap), or the base URL of a JMAP server (jmap).
     pub url: Option<String>,
     pub user: Option<String>,
     pub password: Option<SecretRef>,
+    /// The account, by its name in the JMAP session (jmap only). A master-user login is written into `user`,
+    /// as in `[target]`.
+    pub account: Option<String>,
     /// Authorization identity for a master-user login (imap only).
     pub act_as: Option<String>,
     /// Permit credentials over an `imap://` connection that is not encrypted. Without it the connection must upgrade with STARTTLS or the run is refused; with it no upgrade is attempted (the copy engine behaves the same).
@@ -179,7 +184,40 @@ impl Job {
 
     fn check(&self) -> Result<()> {
         let s = &self.source;
+        if s.account.is_some() && s.kind != SourceKind::Jmap {
+            return Err(Error::Config(
+                "source.account belongs to jmap sources".into(),
+            ));
+        }
         match s.kind {
+            SourceKind::Jmap => {
+                let url = s.url.as_deref().unwrap_or_default();
+                if !url.starts_with("https://") && !url.starts_with("http://") {
+                    return Err(Error::Config(
+                        "source.url of a jmap source must start with https:// or http://".into(),
+                    ));
+                }
+                if s.user.is_none() || s.password.is_none() || s.account.is_none() {
+                    return Err(Error::Config(
+                        "source.user, source.password and source.account are required for a jmap source".into(),
+                    ));
+                }
+                if s.path.is_some()
+                    || s.act_as.is_some()
+                    || !s.include.is_empty()
+                    || !s.exclude.is_empty()
+                    || !s.skip_roles.is_empty()
+                {
+                    return Err(Error::Config(
+                        "a jmap source takes url, user, password and account only".into(),
+                    ));
+                }
+                if self.inventory.path.is_none() {
+                    return Err(Error::Config(
+                        "a jmap source needs an [inventory] path".into(),
+                    ));
+                }
+            }
             SourceKind::Imap => {
                 let url = s.url.as_deref().ok_or_else(|| {
                     Error::Config("source.url is required for an imap source".into())
@@ -353,6 +391,27 @@ path = "/var/tmp/old.sqlite"
         );
         assert!(job.target().is_err() && job.archive().is_err());
         assert!(job.receipt_path().is_err());
+    }
+
+    #[test]
+    fn a_jmap_source_needs_its_account_and_an_inventory_and_takes_no_imap_keys() {
+        let text = "[source]\nkind = \"jmap\"\nurl = \"https://mail.example.net\"\nuser = \"admin%someone\"\npassword = \"env:P\"\naccount = \"someone\"\n[inventory]\npath = \"/var/tmp/inv.sqlite\"\n";
+        assert_eq!(Job::parse(text, "t").unwrap().source.kind, SourceKind::Jmap);
+        for (from, to) in [
+            ("account = \"someone\"\n", ""),
+            ("https://", "imaps://"),
+            ("[inventory]\npath = \"/var/tmp/inv.sqlite\"\n", ""),
+            ("account =", "skip_roles = [\"junk\"]\naccount ="),
+        ] {
+            assert!(Job::parse(&text.replace(from, to), "t").is_err(), "{to}");
+        }
+        assert!(
+            Job::parse(
+                &IMAP.replace("skip_roles", "account = \"a\"\nskip_roles"),
+                "t"
+            )
+            .is_err()
+        );
     }
 
     #[test]

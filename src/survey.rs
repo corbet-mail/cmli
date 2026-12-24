@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::imap::{self, Connection, Folder, Role, Traffic};
 use crate::inventory::{FolderInfo, Rec, Store};
 use crate::job::{Job, Limits, Source, SourceKind};
-use crate::{dates, headers, maildir, mbox, utf7};
+use crate::{account, dates, headers, maildir, mbox, utf7};
 use regex::Regex;
 use rusqlite::params;
 use serde::Serialize;
@@ -84,7 +84,7 @@ pub fn run(job: &Job) -> Result<Survey> {
 }
 
 /// What names a source in an inventory file, so a file is never continued with another source's mail.
-fn identity(s: &Source) -> String {
+pub(crate) fn identity(s: &Source) -> String {
     match s.kind {
         SourceKind::Imap => format!(
             "imap:{}:{}:{}",
@@ -100,6 +100,12 @@ fn identity(s: &Source) -> String {
             "maildir:{}",
             s.path.as_deref().unwrap_or(Path::new("")).display()
         ),
+        SourceKind::Jmap => format!(
+            "jmap:{}:{}:{}",
+            s.url.as_deref().unwrap_or_default(),
+            s.user.as_deref().unwrap_or_default(),
+            s.account.as_deref().unwrap_or_default()
+        ),
     }
 }
 
@@ -110,10 +116,11 @@ pub fn run_with(job: &Job, opts: imap::Options) -> Result<Survey> {
         SourceKind::Imap => survey_imap(&job.source, &mut store, opts)?,
         SourceKind::Takeout => survey_takeout(&job.source, &mut store)?,
         SourceKind::Maildir => survey_maildir(&job.source, &mut store)?,
+        SourceKind::Jmap => survey_jmap(&job.source, &mut store)?,
     };
     store.finish_pass()?;
     survey.folders = folder_stats(&store, &visited, job.limits.max_message_size)?;
-    if survey.enumeration == "all-mail" || survey.source == "takeout" {
+    if survey.enumeration == "all-mail" || survey.source == "takeout" || survey.source == "jmap" {
         survey.labels = label_counts(&store, &visited)?;
     }
     survey.inventory = job.inventory.path.as_ref().map(|p| p.display().to_string());
@@ -138,6 +145,8 @@ fn finish(s: &mut Survey, limits: &Limits) {
         t.folders_read += 1;
     }
     t.mailboxes_to_create = match s.enumeration.as_str() {
+        // the folders are there already
+        "account" => 0,
         // Every label becomes a mailbox, whether or not its folder is read.
         "all-mail" => s.folders.iter().filter(|f| f.role.is_none()).count() as u64,
         _ if !s.labels.is_empty() => s.labels.len() as u64,
@@ -467,6 +476,7 @@ fn imap_folders(
                         sent: written_by_owner(info.sent, &labels),
                         labels,
                         header: m.header,
+                        jmap: None,
                     }
                 })
                 .collect();
@@ -567,6 +577,25 @@ fn survey_takeout(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64
             transfer: None,
             inventory: None,
             notes,
+        },
+        visited,
+    ))
+}
+
+fn survey_jmap(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64>)> {
+    let visited = account::survey(source, store)?;
+    Ok((
+        Survey {
+            source: "jmap".into(),
+            enumeration: "account".into(),
+            folders: Vec::new(),
+            labels: BTreeMap::new(),
+            totals: Totals::default(),
+            transfer: None,
+            inventory: None,
+            notes: vec![
+                "a message in several folders is counted once in the folder table, under one of them; the labels table counts every folder it is in".into(),
+            ],
         },
         visited,
     ))

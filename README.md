@@ -29,6 +29,7 @@ around it that makes a mailbox move safe to run once and safe to repeat:
 | `imap` | Any IMAP server | Gmail is recognised by its `X-GM-EXT-1` extension: every message is read once through All Mail and its labels are kept, not one copy per label. |
 | `takeout` | A Google Takeout tree, or any tree of `.mbox` files | Labels come from `X-Gmail-Labels`. |
 | `maildir` | A local Maildir++ tree | |
+| `jmap` | An account of a JMAP server: mail that is at the target already | Read to be sorted in place (`sort`, then `place`). |
 
 ## The job file
 
@@ -270,6 +271,27 @@ The file holds the addresses of the owner's correspondents: it is private data a
 * `report --job job.toml` (or `report --store file`) prints the tables from the file alone; `--top N` sets
   the length of the top tables (200 by default) and `--json` prints the same as data.
 * The survey prints what the run cost the source: bytes read, commands sent, seconds.
+
+## Mail that is at the target already: a `jmap` source
+
+```toml
+[source]
+kind = "jmap"
+url = "https://mail.example.net"
+user = "admin%person"            # the same login forms as [target]
+password = "file:/run/secrets/target-password"
+account = "person"               # the account's name in the JMAP session
+
+[inventory]
+path = "/var/tmp/cmli/person.account.sqlite"
+```
+
+`survey` asks for ids, folders, keywords, sizes, dates and the header lines listed above, never for a body, and
+changes nothing, no flag either. The inventory holds each message once, with its JMAP id and every folder it is
+in: `label` and `folder` in a sorting table both match any of them (folder paths as `a/b`). A later survey reads
+the headers of new messages only, updates the folders of the known ones and drops what the account no longer
+holds; an interrupted survey goes on the same way. `sort` works on such an inventory as on any other. `run`,
+`verify` and `empty` do not apply.
 
 ## A sorted run
 

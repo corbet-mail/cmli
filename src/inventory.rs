@@ -125,6 +125,13 @@ CREATE TABLE IF NOT EXISTS fetched(
   uidvalidity INTEGER
 );
 
+-- For a JMAP account: the id of a message and the ids of the folders it is in (comma separated).
+CREATE TABLE IF NOT EXISTS jmap(
+  message INTEGER PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
+  mailboxes TEXT NOT NULL
+);
+
 -- The sorter's decision for every message: which table row took it and where it goes.
 CREATE TABLE IF NOT EXISTS outcomes(
   message INTEGER PRIMARY KEY,
@@ -182,6 +189,8 @@ pub struct Rec {
     pub header: Vec<u8>,
     /// The owner wrote this message (it is in a sent folder or carries the sent label).
     pub sent: bool,
+    /// For a JMAP account: the message's id and the ids of its folders (comma separated).
+    pub jmap: Option<(String, String)>,
 }
 
 /// What the header says, reduced to what the sorter decides on.
@@ -571,6 +580,13 @@ impl Store {
                 for l in &rec.labels {
                     label.execute(params![id, l]).map_err(sql)?;
                 }
+                if let Some((jmap_id, mailboxes)) = &rec.jmap {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO jmap(message, id, mailboxes) VALUES(?1, ?2, ?3)",
+                        params![id, jmap_id, mailboxes],
+                    )
+                    .map_err(sql)?;
+                }
             }
         }
         tx.execute(
@@ -597,6 +613,41 @@ impl Store {
         self.db
             .execute("UPDATE folders SET done = 1 WHERE id = ?1", [folder])
             .map_err(sql)?;
+        Ok(())
+    }
+
+    /// Drops a message the source no longer holds, with everything recorded about it.
+    pub fn forget(&mut self, message: i64) -> Result<()> {
+        let tx = self.db.transaction().map_err(sql)?;
+        for statement in [
+            "DELETE FROM recipients WHERE message = ?1",
+            "DELETE FROM labels WHERE message = ?1",
+            "DELETE FROM outcomes WHERE message = ?1",
+            "DELETE FROM fetched WHERE message = ?1",
+            "DELETE FROM jmap WHERE message = ?1",
+            "DELETE FROM messages WHERE id = ?1",
+        ] {
+            tx.execute(statement, [message]).map_err(sql)?;
+        }
+        tx.commit().map_err(sql)
+    }
+
+    /// Drops the folders that hold nothing and are not among `keep` (they are gone at the source).
+    pub fn drop_folders_except(&self, keep: &[i64]) -> Result<()> {
+        let mut st = self
+            .db
+            .prepare("SELECT id FROM folders WHERE id NOT IN (SELECT folder FROM messages)")
+            .map_err(sql)?;
+        let empty: Vec<i64> = st
+            .query_map([], |r| r.get(0))
+            .map_err(sql)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(sql)?;
+        for id in empty.iter().filter(|id| !keep.contains(id)) {
+            self.db
+                .execute("DELETE FROM folders WHERE id = ?1", [id])
+                .map_err(sql)?;
+        }
         Ok(())
     }
 

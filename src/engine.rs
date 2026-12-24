@@ -84,6 +84,9 @@ pub fn import_invocation(job: &Job, dry_run: bool) -> Result<Invocation> {
     let mut password = None;
     push(&mut args, &["import"]);
     match s.kind {
+        SourceKind::Jmap => {
+            return Err(Error::Config("a jmap source is not copied".into()));
+        }
         SourceKind::Imap => {
             push(&mut args, &["imap", "--url"]);
             args.push(required(&s.url, "source.url")?);
@@ -377,6 +380,12 @@ pub struct RunReport {
 
 /// Runs the job: the import, then the export. Both are safe to repeat; a rerun converges.
 pub fn run(job: &Job, opts: &RunOptions, out: &mut dyn Write) -> Result<RunReport> {
+    if job.source.kind == SourceKind::Jmap {
+        return Err(Error::Config(
+            "a jmap source is at the target already: there is nothing to copy (use `cmli place`)"
+                .into(),
+        ));
+    }
     if job.sorting.is_some() {
         let imap = crate::imap::Options {
             allow_cleartext: job.source.allow_cleartext,

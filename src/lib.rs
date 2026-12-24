@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod account;
 pub mod archive;
 pub mod carve;
 pub mod dates;

@@ -685,6 +685,8 @@ pub struct Facts {
     /// Every recipient address seen (lowercase) with its plus part.
     pub recipients: Vec<(String, Option<String>)>,
     pub labels: Vec<String>,
+    /// For a JMAP account: every folder the message is in; `folder` names one of them.
+    pub places: Vec<String>,
 }
 
 fn any_glob(patterns: &[String], text: &str) -> bool {
@@ -741,7 +743,11 @@ impl Conditions {
         {
             return false;
         }
-        if !self.folder.is_empty() && !any_glob(&self.folder, &m.folder) {
+        if !self.folder.is_empty()
+            && !std::iter::once(&m.folder)
+                .chain(&m.places)
+                .any(|f| any_glob(&self.folder, f))
+        {
             return false;
         }
         if !self.label.is_empty() && !m.labels.iter().any(|l| any_glob(&self.label, l)) {
@@ -991,18 +997,22 @@ pub fn facts(store: &Store) -> Result<Vec<Facts>> {
                 subject: r.get(15)?,
                 recipients: Vec::new(),
                 labels: Vec::new(),
+                places: Vec::new(),
             })
         })
         .map_err(sql)?;
+    let account = store
+        .meta("identity")?
+        .is_some_and(|i| i.starts_with("jmap:"));
     let mut out = Vec::new();
     for mut f in rows.flatten() {
         f.recipients = recipients.remove(&f.id).unwrap_or_default();
-        f.labels = labels
-            .remove(&f.id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|l| l.to_lowercase())
-            .collect();
+        let mut its = labels.remove(&f.id).unwrap_or_default();
+        if account {
+            its.sort();
+            f.places = its.clone();
+        }
+        f.labels = its.into_iter().map(|l| l.to_lowercase()).collect();
         out.push(f);
     }
     Ok(out)
