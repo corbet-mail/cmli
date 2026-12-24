@@ -416,6 +416,18 @@ impl Server {
         );
     }
 
+    /// Removes the first message of a folder for good.
+    pub fn expunge_first(&self, who: &Account, folder: &str) {
+        self.imap_session(
+            who,
+            &[
+                format!("SELECT \"{folder}\"\r\n"),
+                "STORE 1 +FLAGS (\\Deleted)\r\n".to_owned(),
+                "EXPUNGE\r\n".to_owned(),
+            ],
+        );
+    }
+
     /// Moves the first message of a folder into another one.
     pub fn move_first(&self, who: &Account, from: &str, to: &str) {
         self.imap_session(

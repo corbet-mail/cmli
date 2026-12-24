@@ -506,6 +506,10 @@ fn imap_folders(
                 .collect();
             store.add_chunk(state.id, &recs)
         })?;
+        // more rows than the folder holds: some were removed at the source
+        if store.count(state.id)? > selected.exists {
+            store.keep_uids(state.id, &conn.uids()?)?;
+        }
         store.set_modseq(state.id, selected.modseq)?;
         store.finish_folder(state.id)?;
     }

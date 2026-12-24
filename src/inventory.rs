@@ -14,6 +14,7 @@ use crate::dates;
 use crate::error::{Error, Result};
 use crate::headers;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
 use std::path::Path;
 
 const SCHEMA_VERSION: i64 = 1;
@@ -559,6 +560,47 @@ impl Store {
             last_uid: last_uid as u64,
             modseq: modseq as u64,
         })
+    }
+
+    /// How many messages of the folder are in the inventory.
+    pub fn count(&self, folder: i64) -> Result<u64> {
+        let n: i64 = self
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE folder = ?1",
+                [folder],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        Ok(n.max(0) as u64)
+    }
+
+    /// Forgets the folder's messages that the source no longer holds. One that a sorted run has fetched stays:
+    /// its copy is still to be proven.
+    pub fn keep_uids(&mut self, folder: i64, present: &HashSet<u64>) -> Result<()> {
+        let mut gone = Vec::new();
+        {
+            let mut st = self
+                .db
+                .prepare(
+                    "SELECT id, uid FROM messages WHERE folder = ?1
+                     AND id NOT IN (SELECT message FROM fetched WHERE state = 'kept')",
+                )
+                .map_err(sql)?;
+            let rows = st
+                .query_map([folder], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(sql)?;
+            for row in rows {
+                let (id, uid) = row.map_err(sql)?;
+                if !present.contains(&(uid as u64)) {
+                    gone.push(id);
+                }
+            }
+        }
+        for id in gone {
+            self.forget(id)?;
+        }
+        Ok(())
     }
 
     /// Notes up to which change number the folder's flags are now read.

@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::headers;
 use crate::secret::Secret;
 use base64::Engine as _;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -780,6 +780,19 @@ impl Connection {
             from = to + 1;
         }
         Ok(())
+    }
+
+    /// The uids the open folder holds now, in one command: by uid, so that a removal meanwhile shifts nothing.
+    pub fn uids(&mut self) -> Result<HashSet<u64>> {
+        let reply = self.run_ok("UID FETCH 1:* (UID)")?;
+        Ok(reply
+            .data
+            .iter()
+            .filter(|d| d.len() == 3 && d[1].is_atom("FETCH"))
+            .filter_map(|d| d[2].list())
+            .map(|items| parse_fetch(items).uid)
+            .filter(|uid| *uid > 0)
+            .collect())
     }
 
     /// Reads flags and, where the server has them, labels of the messages up to `last_uid`: what changes about

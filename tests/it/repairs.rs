@@ -553,4 +553,21 @@ fn flags_changed_at_an_imap_source_are_read_again() {
         flags()
     );
     assert!(numbered() > first);
+
+    // removed at the source, from a folder that stays: it leaves the inventory
+    put(&server, "Mail", &[message("g@example.org", "s", "")]);
+    survey::run(&job).unwrap();
+    let ids = || -> Vec<String> {
+        let store = Store::open_existing(&inventory).unwrap();
+        let mut st = store
+            .db()
+            .prepare("SELECT message_id FROM messages ORDER BY uid")
+            .unwrap();
+        let rows = st.query_map([], |r| r.get(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    };
+    assert_eq!(ids(), ["f@example.org", "g@example.org"]);
+    server.expunge_first(&new, "Mail");
+    survey::run(&job).unwrap();
+    assert_eq!(ids(), ["g@example.org"]);
 }
