@@ -14,6 +14,10 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
+/// How often one listing follows the changes, and how often it starts over.
+const ROUNDS: usize = 50;
+const LISTINGS: usize = 3;
+
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 const BLOB: &str = "urn:ietf:params:jmap:blob";
@@ -579,6 +583,61 @@ impl Client {
         each: &mut dyn FnMut(&[String]) -> Result<()>,
     ) -> Result<Vec<String>> {
         self.query_paged(None, page, each)
+    }
+
+    /// Every complete listing of an account is made here: the ids are listed and then `Email/changes` is followed
+    /// until it names nothing new. `read` sees the ids in batches of any size, some of them more than once;
+    /// what comes back is the ids the account holds at the end, and only those count.
+    pub fn every_email(
+        &self,
+        read: &mut dyn FnMut(&[String]) -> Result<()>,
+    ) -> Result<HashSet<String>> {
+        // a server that can no longer say what changed leaves only listing again
+        'listing: for _ in 0..LISTINGS {
+            let mut since = self.email_state()?;
+            let mut ids = self.email_ids()?;
+            let mut present: HashSet<String> = ids.iter().cloned().collect();
+            for _ in 0..ROUNDS {
+                read(&ids)?;
+                let Some(changes) = self.email_changes(&since)? else {
+                    continue 'listing;
+                };
+                since = changes.state;
+                for id in &changes.destroyed {
+                    present.remove(id);
+                }
+                ids = changes.created;
+                present.extend(ids.iter().cloned());
+                ids.extend(changes.updated);
+                if ids.is_empty() && !changes.more {
+                    return Ok(present);
+                }
+            }
+            return Err(Error::Source(
+                "the account does not stop changing; run again when less mail is moving".into(),
+            ));
+        }
+        Err(Error::Source(
+            "the account changes faster than the server can tell; run again later".into(),
+        ))
+    }
+
+    /// Every email of the account with these properties (`id` must be one of them), as listed by
+    /// [`Client::every_email`].
+    pub fn all_emails(&self, properties: &[&str]) -> Result<Vec<Value>> {
+        let mut all: HashMap<String, Value> = HashMap::new();
+        let present = self.every_email(&mut |ids| {
+            for chunk in ids.chunks(self.batch()) {
+                for email in self.emails_by_id(chunk, properties)?.1 {
+                    if let Some(id) = email["id"].as_str() {
+                        all.insert(id.to_owned(), email);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        all.retain(|id, _| present.contains(id));
+        Ok(all.into_values().collect())
     }
 
     /// The state of the account's emails, to ask later what changed since.

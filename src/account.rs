@@ -213,27 +213,13 @@ fn property(header: &str) -> String {
 /// The name of the row that holds what the account has in none of its folders.
 pub const NO_FOLDER: &str = "(no folder)";
 
-/// How often the account is asked what changed before a survey gives up on a busy one.
-const ROUNDS: usize = 50;
-
 /// Reads the account into the inventory. Returns the folder rows of this pass.
 ///
 /// The state is taken before the listing, and afterwards the server says what was made or changed since, until
 /// it names nothing: mail that arrives, or gets another id, while the listing runs is not missed.
 pub fn survey(source: &Source, store: &mut Store) -> Result<Vec<i64>> {
     let client = connect(source)?;
-    let mut tries = 0;
-    loop {
-        if let Some(rows) = read_account(&client, store)? {
-            return Ok(rows);
-        }
-        tries += 1;
-        if tries == 3 {
-            return Err(Error::Source(
-                "the account changes faster than the server can tell; run again later".into(),
-            ));
-        }
-    }
+    read_account(&client, store)
 }
 
 /// The inventory's rows for the folders of the account, by folder id.
@@ -270,9 +256,7 @@ fn folder_rows(
     Ok(())
 }
 
-/// One pass over the account; none when the server cannot say what changed during it.
-fn read_account(client: &Client, store: &mut Store) -> Result<Option<Vec<i64>>> {
-    let mut since = client.email_state()?;
+fn read_account(client: &Client, store: &mut Store) -> Result<Vec<i64>> {
     let mut folders = BTreeMap::new();
     folder_rows(client, store, &mut folders)?;
     let mut known: HashMap<String, i64> = {
@@ -285,32 +269,8 @@ fn read_account(client: &Client, store: &mut Store) -> Result<Option<Vec<i64>>> 
             .map_err(sql)?;
         rows.collect::<std::result::Result<_, _>>().map_err(sql)?
     };
-    let mut present: HashSet<String> = HashSet::new();
-    let mut ids = client.email_ids()?;
-    present.extend(ids.iter().cloned());
-    let mut rounds = 0;
-    loop {
-        read_emails(client, store, &mut folders, &mut known, &ids)?;
-        let Some(changes) = client.email_changes(&since)? else {
-            return Ok(None);
-        };
-        since = changes.state;
-        for id in &changes.destroyed {
-            present.remove(id);
-        }
-        ids = changes.created;
-        present.extend(ids.iter().cloned());
-        ids.extend(changes.updated);
-        if ids.is_empty() && !changes.more {
-            break;
-        }
-        rounds += 1;
-        if rounds == ROUNDS {
-            return Err(Error::Source(
-                "the account does not stop changing; run again when less mail is moving".into(),
-            ));
-        }
-    }
+    let present =
+        client.every_email(&mut |ids| read_emails(client, store, &mut folders, &mut known, ids))?;
 
     fill_names(client, store, &known, &present)?;
 
@@ -325,7 +285,7 @@ fn read_account(client: &Client, store: &mut Store) -> Result<Option<Vec<i64>>> 
         store.finish_folder(*row)?;
     }
     store.drop_folders_except(&rows)?;
-    Ok(Some(rows))
+    Ok(rows)
 }
 
 /// Brings the inventory up to date for these emails; `known` learns the rows of the new ones.

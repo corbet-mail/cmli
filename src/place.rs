@@ -857,8 +857,10 @@ fn not_moved(failed: u64, moved: u64) -> Result<()> {
     Ok(())
 }
 
-/// Writes into the inventory which services have a folder in the accounts the table files into.
-fn record_found(store: &mut Store, table: &Table, source: &Client) -> Result<()> {
+/// Writes into the inventory which services have a folder in the accounts the table files into. Call it before
+/// sorting and again after folders are made; `source` is a client of any account of the session, the one an
+/// unnamed target account stands for.
+pub fn record_found(store: &mut Store, table: &Table, source: &Client) -> Result<()> {
     let mut accounts: Vec<(&str, Client)> = Vec::new();
     for (name, _) in table.accounts() {
         accounts.push((name, source.for_account(name)?));

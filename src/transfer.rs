@@ -214,35 +214,18 @@ pub(crate) struct Expected {
     pub blob: String,
 }
 
-/// The emails of an account by the id of their content, listed until the server names nothing new.
+/// The emails of an account by the id of their content.
 pub(crate) fn by_blob(client: &Client) -> Result<HashMap<String, String>> {
-    let mut since = client.email_state()?;
-    let mut ids = client.email_ids()?;
-    let mut all = HashMap::new();
-    for _ in 0..ATTEMPTS {
-        for chunk in ids.chunks(client.batch()) {
-            let (_, list) = client.emails_by_id(chunk, &["id", "blobId"])?;
-            for e in list {
-                if let (Some(id), Some(blob)) = (e["id"].as_str(), e["blobId"].as_str()) {
-                    all.insert(blob.to_owned(), id.to_owned());
-                }
-            }
-        }
-        match client.email_changes(&since)? {
-            Some(c) if c.created.is_empty() && c.updated.is_empty() && !c.more => break,
-            Some(c) => {
-                since = c.state;
-                ids = c.created;
-                ids.extend(c.updated);
-            }
-            // the server cannot say: list once more
-            None => {
-                since = client.email_state()?;
-                ids = client.email_ids()?;
-            }
-        }
-    }
-    Ok(all)
+    Ok(client
+        .all_emails(&["id", "blobId"])?
+        .iter()
+        .filter_map(|e| {
+            Some((
+                e["blobId"].as_str()?.to_owned(),
+                e["id"].as_str()?.to_owned(),
+            ))
+        })
+        .collect())
 }
 
 /// Gives the transfers the ids their messages have now: an id the account no longer knows is looked up by the
