@@ -205,6 +205,9 @@ behind an earlier row, the target's folder and size limits, and the messages wai
 `--dry-run` the same decision is recorded in the inventory, one outcome per message, together with the hash of the
 table; the next `sort` replaces the outcomes in one transaction.
 
+Mail in a folder the job leaves out (`skip_roles`, `include`, `exclude`) and mail flagged `\Deleted` is not
+brought, whatever the table says.
+
 ## Mail that is only on a disk: `extract` and `dedupe`
 
 `survey`, `sort` and `run` read a mail server or a mailbox tree. When the only copy of old mail is what a mail

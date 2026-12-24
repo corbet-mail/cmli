@@ -1768,6 +1768,8 @@ pub struct Work {
     pub left: u64,
     /// Messages that wait in review.
     pub review: u64,
+    /// Messages no run brings, whatever the table says: in a folder the job leaves out, or flagged `\Deleted`.
+    pub set_aside: u64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1818,6 +1820,17 @@ pub fn work(store: &Store, table: &Table, limits: &Limits) -> Result<Work> {
         )));
     }
     let (report, decisions) = plan(store, table, limits)?;
+    let aside: HashSet<i64> = {
+        let mut st = db
+            .prepare(
+                "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder
+                 WHERE f.left_out IS NOT NULL
+                    OR instr(' ' || lower(m.flags) || ' ', ' \\deleted ') > 0",
+            )
+            .map_err(sql)?;
+        let ids = st.query_map([], |r| r.get(0)).map_err(sql)?;
+        ids.collect::<std::result::Result<_, _>>().map_err(sql)?
+    };
     let mut kept: HashMap<i64, (Option<usize>, Dest)> = HashMap::new();
     let mut work = Work {
         table_hash: report.table_hash,
@@ -1833,6 +1846,10 @@ pub fn work(store: &Store, table: &Table, limits: &Limits) -> Result<Work> {
         ..Work::default()
     };
     for (id, row, dest) in decisions {
+        if aside.contains(&id) {
+            work.set_aside += 1;
+            continue;
+        }
         match dest {
             Dest::Leave => work.left += 1,
             Dest::Review => work.review += 1,
@@ -2362,6 +2379,15 @@ mod tests {
             })
             .collect();
         store.add_chunk(folder, &recs).unwrap();
+        let mut deleted = recs[0].clone();
+        (deleted.uid, deleted.flags) = (5, "\\Seen \\Deleted".into());
+        store.add_chunk(folder, &[deleted]).unwrap();
+        let mut spam = info.clone();
+        spam.name = "Spam".into();
+        spam.left_out = Some("a role the job skips".into());
+        let spam = store.begin_folder(&spam, 7, 1, false).unwrap().id;
+        store.add_chunk(spam, &recs[..1]).unwrap();
+        store.finish_folder(spam).unwrap();
         let table = Table::parse_with(
             r#"
 version = 1
@@ -2388,7 +2414,7 @@ to = "me+{service}@example.org"
         assert!(unfinished.contains("did not finish"), "{unfinished}");
         store.finish_folder(folder).unwrap();
         let w = work(&store, &table, &limits).unwrap();
-        assert_eq!((w.left, w.review), (1, 1));
+        assert_eq!((w.left, w.review, w.set_aside), (1, 1, 2));
         assert_eq!(w.table_hash, table.hash);
         let uids: Vec<u64> = w.messages.iter().map(|m| m.uid).collect();
         assert_eq!(uids, [1, 4]);
