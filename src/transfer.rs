@@ -563,8 +563,14 @@ impl<'a> Mover<'a> {
                             .claimed
                             .contains(&(open[k].intent.to.clone(), new.clone())) =>
                     {
-                        // after an interruption, one that was not there before is the copy that run made
-                        let ours = open[k].resumed && !open[k].intent.had.contains(&new);
+                        // after an interruption, one that was not there before and has the message's
+                        // arrival date is the copy that run made
+                        let ours = open[k].resumed
+                            && !open[k].intent.had.contains(&new)
+                            && read(to, std::slice::from_ref(&new))?
+                                .1
+                                .get(&new)
+                                .is_some_and(|c| c.received == open[k].intent.received);
                         (new, !ours)
                     }
                     Copied::Exists(_) => {

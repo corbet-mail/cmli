@@ -358,6 +358,7 @@ fn run_three_hundred(tools: &Tools) {
         (("social", "lists"), 20),
     ]
     .into();
+    // `Drafts` and `Sent Items` come from `role` rows that name no account: that mail stays where it is
     assert_eq!(counts(&after), expected, "{text}");
     assert_eq!(content(&after), content(&before));
 
@@ -483,6 +484,59 @@ fn a_run_cut_off_at_any_point_finishes_and_never_leaves_a_message_without_a_copy
         }
     }
     assert!(reached.contains(&(true, true)));
+}
+
+#[test]
+fn after_a_cut_an_identical_copy_of_another_date_is_not_taken_for_ours() {
+    let Some(tools) =
+        stalwart::tools("after_a_cut_an_identical_copy_of_another_date_is_not_taken_for_ours")
+    else {
+        return;
+    };
+    let server = Server::start(&tools);
+    let dir = TempDir::new("dated");
+    let own = client(&server, &dir, &name("new"));
+    fill(&server, &[("INBOX", "orders@ebay.test", "", 1)]);
+    server.move_all(&server.new_account(), &["INBOX"], "Import");
+    let job = job_file(&dir, &server, "dated");
+    survey_and_sort(&job);
+    let confirm = plan(&job, false);
+    // cut off with the move written down and no copy made
+    let (cut, text, hit) = carry(&job, false, Some(&confirm), None, 1);
+    assert!(hit && cut.is_err(), "{text}");
+
+    // the same content turns up in the target folder, with another arrival date
+    let shops = own.for_account(&name("shops")).unwrap();
+    let ebay = shops
+        .mailboxes()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.name == "ebay")
+        .expect("made before the cut")
+        .id;
+    let (_, list) = own
+        .emails_by_id(&own.email_ids().unwrap(), &["id", "keywords"])
+        .unwrap();
+    let into: BTreeSet<String> = [ebay].into();
+    let none = BTreeSet::new();
+    shops
+        .copy(
+            &own,
+            &[CopyRequest {
+                id: list[0]["id"].as_str().unwrap(),
+                mailboxes: &into,
+                keywords: &none,
+                received: "2001-02-03T04:05:06Z",
+            }],
+        )
+        .unwrap();
+
+    let (done, text, _) = carry(&job, false, Some(&confirm), None, 0);
+    let done = done.unwrap().unwrap_or_else(|| panic!("{text}"));
+    // the server keeps one email per content and account: the stranger is in the way, so the original stays
+    assert_eq!((done.moved, done.held), (0, 1), "{text}");
+    let accounts: Vec<String> = everything(&own).into_iter().map(|l| l.account).collect();
+    assert_eq!(accounts, ["new", "shops"], "{text}");
 }
 
 #[test]
