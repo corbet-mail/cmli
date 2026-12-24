@@ -255,6 +255,8 @@ pub(super) fn every_email(client: &Client, a: &AccountId) -> Result<Vec<String>>
                 Err(cmll::Error::Method(_)) => break,
                 Err(e) => return Err(target(e)),
             };
+            let gone: HashSet<String> = changes.destroyed.into_iter().collect();
+            ids.retain(|id| !gone.contains(id));
             let before = ids.len();
             for id in changes.created.into_iter().chain(changes.updated) {
                 if known.insert(id.clone()) {
