@@ -218,6 +218,8 @@ pub struct Limits {
     pub max_mailboxes: Option<u64>,
     pub max_mailbox_depth: Option<u64>,
     pub max_mailboxes_per_message: Option<u64>,
+    /// What the source gives out in a day, for the days a plan names (Google: about 2 500 MB over IMAP).
+    pub source_bytes_per_day: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]

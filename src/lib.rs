@@ -16,6 +16,7 @@ pub mod archive;
 pub mod carve;
 pub mod dates;
 pub mod dedupe;
+pub mod direct;
 pub mod empty;
 pub mod engine;
 pub mod error;

@@ -6,6 +6,8 @@
 
 mod across;
 mod backoff;
+#[cfg(unix)]
+mod direct;
 mod empty;
 #[cfg(unix)]
 mod engine;

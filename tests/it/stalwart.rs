@@ -34,6 +34,25 @@ pub struct Tools {
     pub cli: PathBuf,
 }
 
+/// The mail server and its command line tool, for the tests that do not need the importer.
+pub fn server_tools(test: &str) -> Option<Tools> {
+    let get = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+    };
+    let (Some(stalwart), Some(cli)) = (get("CMLI_TEST_STALWART"), get("CMLI_TEST_STALWART_CLI"))
+    else {
+        eprintln!("{test}: skipped (set CMLI_TEST_STALWART and CMLI_TEST_STALWART_CLI to run it)");
+        return None;
+    };
+    Some(Tools {
+        vandelay: PathBuf::new(),
+        stalwart,
+        cli,
+    })
+}
+
 /// The test programs, or `None` after saying why the test does not run.
 pub fn tools(test: &str) -> Option<Tools> {
     let get = |name: &str| {
@@ -163,6 +182,16 @@ fn next_line(reader: &mut impl BufRead, line: &mut String) {
 impl Server {
     /// Starts a server with the accounts `old` (a source) and `new` (a target) on `example.test`.
     pub fn start(tools: &Tools) -> Server {
+        Server::start_groups(tools, &TEAMS.map(str::to_owned))
+    }
+
+    /// The same with the group accounts `team1`.. of which `new` is a member.
+    pub fn start_with_teams(tools: &Tools, teams: usize) -> Server {
+        let teams: Vec<String> = (1..=teams).map(|n| format!("team{n}")).collect();
+        Server::start_groups(tools, &teams)
+    }
+
+    fn start_groups(tools: &Tools, teams: &[String]) -> Server {
         let dir = TempDir::new("stalwart");
         let log = dir.path().join("server.log");
         let (recovery, http, imap, smtp, sieve) = (
@@ -203,7 +232,7 @@ impl Server {
             ("STALWART_RECOVERY_MODE_PORT", recovery.to_string()),
         ]);
         wait_for_port(recovery, Speaks::Http, "the server (recovery mode)", &log);
-        let plan = dir.write("plan.ndjson", plan(http, imap, smtp, sieve));
+        let plan = dir.write("plan.ndjson", plan(http, imap, smtp, sieve, teams));
         let out = Command::new(&tools.cli)
             .args(["apply", "--file"])
             .arg(&plan)
@@ -592,7 +621,7 @@ impl Drop for Server {
     }
 }
 
-fn plan(http: u16, imap: u16, smtp: u16, sieve: u16) -> String {
+fn plan(http: u16, imap: u16, smtp: u16, sieve: u16, teams: &[String]) -> String {
     let listener = |key: &str, name: &str, protocol: &str, port: u16| {
         format!(
             "{{\"@type\":\"create\",\"object\":\"NetworkListener\",\"value\":{{\"{key}\":{{\"name\":\"{name}\",\"protocol\":\"{protocol}\",\"bind\":{{\"127.0.0.1:{port}\":true}},\"implicitTls\":false}}}}}}\n"
@@ -614,18 +643,20 @@ fn plan(http: u16, imap: u16, smtp: u16, sieve: u16) -> String {
     p += &listener("imap1", "imap", "imap", imap);
     p += &listener("smtp1", "smtp", "smtp", smtp);
     p += &listener("sieve1", "sieve", "manageSieve", sieve);
+    let mut accounts: Vec<String> = teams.iter().map(|t| team(t)).collect();
+    accounts.push(user("old", "old-pw-0123456", ""));
+    let member: Vec<String> = teams.iter().map(|t| format!("\"#{t}\":true")).collect();
+    accounts.push(user("new", "new-pw-0123456", &member.join(",")));
     p += &format!(
-        "{{\"@type\":\"create\",\"object\":\"Account\",\"value\":{{{},{},{},{}}}}}\n",
-        team(TEAMS[0]),
-        team(TEAMS[1]),
-        user("old", "old-pw-0123456", ""),
-        user(
-            "new",
-            "new-pw-0123456",
-            &format!("\"#{}\":true,\"#{}\":true", TEAMS[0], TEAMS[1])
-        ),
+        "{{\"@type\":\"create\",\"object\":\"Account\",\"value\":{{{}}}}}\n",
+        accounts.join(",")
     );
-    p += "{\"@type\":\"update\",\"object\":\"Imap\",\"value\":{\"allowPlainTextAuth\":true}}\n";
+    p += "{\"@type\":\"update\",\"object\":\"Imap\",\"value\":{\"allowPlainTextAuth\":true,\"rateLimit\":{\"count\":1000000,\"period\":60000}}}\n";
+    // Requests are not limited; what cmli does when they are is tested with a stand-in in front.
+    p += "{\"@type\":\"update\",\"object\":\"Http\",\"value\":{\"rateLimitAuthenticated\":{\"count\":1000000,\"period\":60000}}}\n";
+    // Uploads as the production server has them (the default is 50 MB and 1000 files an hour).
+    p += "{\"@type\":\"update\",\"object\":\"Jmap\",\"value\":{\"uploadQuota\":1099511627776,\"maxUploadCount\":1000000,\"maxUploadSize\":54525952}}\n";
+    p += "{\"@type\":\"update\",\"object\":\"Email\",\"value\":{\"maxMessageSize\":52428800}}\n";
     // Mail from outside is accepted without a login on this listener, as on a real inbound port.
     p += "{\"@type\":\"update\",\"object\":\"MtaStageAuth\",\"value\":{\"require\":{\"else\":\"false\",\"match\":{}}}}\n";
     p
