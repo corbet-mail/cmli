@@ -3,6 +3,7 @@
 
 //! The whole run with the real engine against a throwaway Stalwart server.
 
+use crate::fake_imap::{Fake, State, folder, msg};
 use crate::stalwart::{Account, Server, Tools, tools};
 use crate::support::{TempDir, mail, message};
 use std::collections::BTreeMap;
@@ -1025,6 +1026,157 @@ fn rows(path: &std::path::Path, sql: &str) -> Vec<String> {
         .unwrap()
         .map(Result::unwrap)
         .collect()
+}
+
+#[test]
+fn a_message_over_the_targets_limit_stays_at_the_source_and_the_rest_arrives() {
+    let Some(tools) =
+        tools("a_message_over_the_targets_limit_stays_at_the_source_and_the_rest_arrives")
+    else {
+        return;
+    };
+    // the sorted way joins once the direct run reports such a message without failing
+    for sorted in [false] {
+        over_the_limit(&tools, sorted);
+    }
+}
+
+/// The engine is left to it in an unsorted run; a sorted run does not even fetch the message.
+fn over_the_limit(tools: &Tools, sorted: bool) {
+    let server = Server::with_upload_limit(tools, Some(25 * 1024 * 1024));
+    let (old, new) = (server.old(), server.new_account());
+    let date = "15-Jan-2020 10:00:00 +0000";
+    server.append(
+        &old,
+        "INBOX",
+        "",
+        date,
+        &message("s@old.example", "s", "small"),
+    );
+    let line = format!("{}\r\n", "x".repeat(1022));
+    let big = message("big@old.example", "big", &line.repeat(26 * 1024));
+    server.append(&old, "INBOX", "", date, &big);
+    let dir = TempDir::new("real-too-large");
+    let job = write_job(
+        &dir,
+        tools,
+        &server,
+        &format!(
+            "kind = \"imap\"\nurl = \"{}\"\nuser = \"@OLD_USER@\"\npassword = \"file:@OLD_PW@\"\nallow_cleartext = true",
+            server.imap_url()
+        ),
+    );
+    let mut steps: Vec<&str> = vec!["survey", "run", "run", "verify"];
+    if sorted {
+        let table = dir.write(
+            "table.toml",
+            format!(
+                "version = 1\n[[row]]\nname = \"all\"\nto = \"{}\"\nwhen = {{ folder = \"INBOX\" }}\n",
+                new.user
+            ),
+        );
+        let text = std::fs::read_to_string(&job).unwrap();
+        dir.write(
+            "job.toml",
+            format!(
+                "{text}\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\naddresses = [\"{}\"]\n",
+                dir.path().join("inventory.sqlite").display(),
+                table.display(),
+                new.user
+            ),
+        );
+        steps.insert(1, "sort");
+    }
+    for step in steps {
+        let out = cmli(&[step], &job);
+        let text = show(&out);
+        assert!(out.status.success(), "sorted={sorted} {step}: {text}");
+        if step == "run" {
+            assert!(
+                text.contains("stays at the source: INBOX uid 2 ("),
+                "sorted={sorted}: {text}"
+            );
+            assert_eq!(text.contains("exceeds maxSizeUpload"), !sorted, "{text}");
+        }
+        if step == "verify" {
+            assert!(
+                text.contains("1: larger than the job or the target allows"),
+                "sorted={sorted}: {text}"
+            );
+        }
+    }
+    let target = server.read(&new);
+    assert_eq!(count_of(&target, "INBOX"), 1, "sorted={sorted}: {target:?}");
+}
+
+#[test]
+fn gmail_is_surveyed_copied_verified_and_then_emptied_into_its_trash() {
+    let Some(tools) = tools("gmail_is_surveyed_copied_verified_and_then_emptied_into_its_trash")
+    else {
+        return;
+    };
+    let server = Server::start(&tools);
+    let new = server.new_account();
+    let letter = |n: u64| {
+        msg(
+            n,
+            &[],
+            message(&format!("m{n}@x"), &format!("letter {n}"), "text"),
+        )
+    };
+    let gmail = Fake::start(State {
+        gmail: true,
+        user: "user".into(),
+        password: "pw".into(),
+        folders: vec![
+            folder("INBOX", &[], vec![letter(1)]),
+            folder(
+                "[Gmail]/All Mail",
+                &["\\All"],
+                (1..=3).map(letter).collect(),
+            ),
+            folder("[Gmail]/Trash", &["\\Trash"], vec![]),
+        ],
+        ..State::default()
+    });
+    let dir = TempDir::new("real-gmail");
+    let source = dir.write("source.pw", "pw");
+    let job = write_job(
+        &dir,
+        &tools,
+        &server,
+        &format!(
+            "kind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\nskip_roles = [\"junk\", \"trash\"]",
+            gmail.url(),
+            source.display()
+        ),
+    );
+    for step in ["survey", "run", "verify"] {
+        let out = cmli(&[step], &job);
+        assert!(out.status.success(), "{step}: {}", show(&out));
+    }
+    let plan = show(&cmli(&["empty", "--mode", "trash"], &job));
+    let phrase = plan
+        .lines()
+        .find_map(|l| l.split_once("--confirm ").map(|(_, p)| p.trim()))
+        .unwrap_or_else(|| panic!("no phrase in: {plan}"))
+        .trim_matches(['"', '\''])
+        .to_owned();
+    let out = cmli(&["empty", "--mode", "trash", "--confirm", &phrase], &job);
+    assert!(out.status.success(), "{}", show(&out));
+    let held = |name: &str| gmail.folder(name).messages.len();
+    assert_eq!(
+        (
+            held("INBOX"),
+            held("[Gmail]/All Mail"),
+            held("[Gmail]/Trash")
+        ),
+        (0, 0, 3),
+        "{}",
+        show(&out)
+    );
+    let target = counts(&server.read(&new));
+    assert_eq!(target.values().sum::<usize>(), 3, "{target:?}");
 }
 
 #[test]

@@ -437,7 +437,7 @@ fn a_message_above_the_declared_limit_is_left_at_the_source() {
     empty::run(&c.job, Mode::Delete, None, None, quick(), &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
     assert!(
-        text.contains("too large for the target (left alone)")
+        text.contains("too large for the job or the target (left alone)")
             && text.contains("never touched: 3")
             && text.contains("total to remove: 0"),
         "{text}"

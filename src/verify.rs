@@ -550,7 +550,7 @@ pub fn render(r: &Report) -> String {
         (r.refused_by_target, "refused by the target"),
         (
             r.too_large,
-            "larger than the target accepts: not imported, left at the source, never emptied (not counted above)",
+            "larger than the job or the target allows: left at the source, never emptied (not counted above)",
         ),
         (
             r.placement_differs,

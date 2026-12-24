@@ -3,18 +3,18 @@
 
 //! Emptying Gmail. A folder there is a label on one message, so removing from a folder is not deleting.
 //!
+//! * Nothing is ever removed for good: the only thing done is a `UID MOVE` from All Mail into the folder the
+//!   server declares as Trash. Google deletes it there after 30 days, or the owner empties the Trash.
 //! * A message is the one `verify` proved only when its uid in All Mail, its `X-GM-MSGID` and its size agree.
-//! * The only way out is a `UID MOVE` from All Mail into the folder the server declares as Trash.
-//! * Deleting is that move and then `UID EXPUNGE` in the Trash folder, on exactly the messages moved by this
-//!   tool (recorded in a journal first). What the owner had in Trash is never touched.
-//! * Google does not document what these commands do, so nothing is assumed: after every batch both folders
-//!   are read back, and the first thing that is not as expected stops the run. The first batch is one message.
+//! * A message the owner took back out of the Trash is left alone from then on (the journal remembers).
+//! * Google does not document what the move does, so nothing is assumed: after every batch both folders are
+//!   read back, and the first thing that is not as expected stops the run. The first batch is one message.
 
-use super::{Done, FolderPlan, Mode, Plan, uid_set};
+use super::{Done, FolderPlan, Plan, uid_set};
 use crate::error::{Error, Result};
 use crate::imap::{Connection, Folder, Msg, Role, Selected};
 use crate::job::Job;
-use crate::journal::{Entry, Journal, State};
+use crate::journal::{Journal, State};
 use crate::receipt::Receipt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -25,7 +25,7 @@ type ByUid = HashMap<u64, (u64, u64)>;
 
 #[derive(Debug, Clone, Copy)]
 struct Item {
-    /// In All Mail for a message to move, in the Trash folder for one already there.
+    /// In All Mail.
     uid: u64,
     size: u64,
     gm: u64,
@@ -38,14 +38,6 @@ pub(super) struct Work {
     trash: String,
     trash_validity: u64,
     moves: Vec<Item>,
-    /// Moved by an earlier run and still in the Trash folder.
-    pending: Vec<Item>,
-}
-
-impl Work {
-    pub(super) fn waiting(&self) -> usize {
-        self.pending.len()
-    }
 }
 
 fn journal(job: &Job) -> Result<Journal> {
@@ -113,7 +105,7 @@ pub(super) fn plan(
 
     let mut proven: Vec<Item> = Vec::new();
     let mut all_plan = FolderPlan::empty(&all, 0);
-    let mut recorded = None;
+    let mut recorded = BTreeSet::new();
     for rf in &receipt.folders {
         if rf.name != all {
             let mut f = FolderPlan::empty(&rf.name, rf.uidvalidity);
@@ -121,7 +113,7 @@ pub(super) fn plan(
             plan.folders.push(f);
             continue;
         }
-        recorded = Some(rf.uidvalidity);
+        recorded.insert(rf.uidvalidity);
         for (uid, size) in &rf.messages {
             let Some(gm) = rf.gm_msgids.get(uid) else {
                 return Err(Error::Refused(
@@ -138,60 +130,52 @@ pub(super) fn plan(
     proven.sort_by_key(|i| i.uid);
 
     let (all_sel, in_all) = contents(conn, &all)?;
-    if recorded.is_some_and(|v| v != all_sel.uidvalidity) {
+    if recorded.iter().any(|v| *v != all_sel.uidvalidity) {
         return Err(Error::Refused(format!(
             "the folder {all} was renumbered since verify: its UIDs name other messages now, run verify again"
         )));
     }
     all_plan.uidvalidity = all_sel.uidvalidity;
     let (trash_sel, in_trash) = contents(conn, &trash)?;
-    let trash_by_gm: HashMap<u64, (u64, u64)> = in_trash
-        .iter()
-        .map(|(uid, (size, gm))| (*gm, (*uid, *size)))
-        .collect();
-    let all_gms: BTreeSet<u64> = in_all.values().map(|(_, gm)| *gm).collect();
-    let ours = journal(job)?.pending()?;
-    // A journaled message that is in the Trash folder, unchanged, and nowhere in All Mail.
-    let waiting = |gm: u64, size: u64| -> Option<Item> {
-        let (uid, now) = *trash_by_gm.get(&gm)?;
-        // Where it was seen to arrive must still be where it is: restored and trashed again by the owner,
-        // it has another uid and is not ours any more.
-        let known = ours.get(&gm).is_some_and(|e| {
-            e.size == size && e.at.is_none_or(|at| at == (trash_sel.uidvalidity, uid))
-        });
-        (plan.mode == Mode::Delete && known && now == size && !all_gms.contains(&gm))
-            .then_some(Item { uid, size, gm })
-    };
+    let trash_ids: BTreeSet<u64> = in_trash.values().map(|(_, gm)| *gm).collect();
+    let all_ids: BTreeSet<u64> = in_all.values().map(|(_, gm)| *gm).collect();
 
-    // Moved under an older receipt, so no longer in this one. These come first.
-    let in_receipt: BTreeSet<u64> = proven.iter().map(|i| i.gm).collect();
-    let mut pending: Vec<Item> = ours
+    // A move that was announced and is found done counts as moved from now on.
+    let journal = journal(job)?;
+    let mut known = journal.read()?;
+    let arrived: Vec<u64> = known
+        .moving
         .iter()
-        .filter(|(gm, _)| !in_receipt.contains(gm))
-        .filter_map(|(gm, e)| waiting(*gm, e.size))
+        .copied()
+        .filter(|gm| trash_ids.contains(gm) && !all_ids.contains(gm))
         .collect();
-    let limit = plan.limit.unwrap_or(usize::MAX);
-    pending.truncate(limit);
+    if !arrived.is_empty() {
+        journal.record(State::Moved, &arrived)?;
+        known.moved.extend(arrived);
+    }
+
     let mut moves = Vec::new();
-    for p in proven.into_iter().take(limit - pending.len()) {
+    for p in proven.into_iter().take(plan.limit.unwrap_or(usize::MAX)) {
+        // Whatever its uid is now: once moved and back again, it is the owner's decision.
+        if known.moved.contains(&p.gm) && all_ids.contains(&p.gm) {
+            all_plan.taken_back += 1;
+            continue;
+        }
         match in_all.get(&p.uid) {
             Some((_, gm)) if *gm != p.gm => all_plan.other_id += 1,
             Some((size, _)) if *size != p.size => all_plan.changed += 1,
             Some(_) if job.limits.max_message_size.is_some_and(|max| p.size > max) => {
                 all_plan.too_large += 1
             }
-            Some(_) if trash_by_gm.contains_key(&p.gm) => all_plan.other_id += 1,
+            Some(_) if trash_ids.contains(&p.gm) => all_plan.other_id += 1,
             Some(_) => {
                 all_plan.uids.push(p.uid);
                 moves.push(p);
             }
-            None => match waiting(p.gm, p.size) {
-                Some(item) => pending.push(item),
-                None => all_plan.gone += 1,
-            },
+            None => all_plan.gone += 1,
         }
     }
-    plan.total = (moves.len() + pending.len()) as u64;
+    plan.total = moves.len() as u64;
     plan.folders.insert(0, all_plan);
     plan.gmail = Some(Work {
         all,
@@ -199,7 +183,6 @@ pub(super) fn plan(
         trash,
         trash_validity: trash_sel.uidvalidity,
         moves,
-        pending,
     });
     Ok(())
 }
@@ -241,8 +224,8 @@ fn arrivals(conn: &mut Connection, before: Selected, now: Selected) -> Result<Ve
     Ok(found)
 }
 
-/// Moves one batch out of All Mail and reads both folders back. Returns the batch as it now is in Trash.
-fn move_batch(conn: &mut Connection, work: &Work, batch: &[Item]) -> Result<Vec<Item>> {
+/// Moves one batch out of All Mail and reads both folders back.
+fn move_batch(conn: &mut Connection, work: &Work, batch: &[Item]) -> Result<()> {
     let trash_before = look(conn, &work.trash, work.trash_validity, false)?;
     let all_before = look(conn, &work.all, work.all_validity, true)?;
     let uids: Vec<u64> = batch.iter().map(|i| i.uid).collect();
@@ -280,73 +263,20 @@ fn move_batch(conn: &mut Connection, work: &Work, batch: &[Item]) -> Result<Vec<
 
     let trash_after = look(conn, &work.trash, work.trash_validity, false)?;
     let arrived = arrivals(conn, trash_before, trash_after)?;
-    let mut by_gm: BTreeMap<u64, (u64, u64)> = arrived
+    let by_gm: BTreeMap<u64, u64> = arrived
         .iter()
-        .filter_map(|m| Some((gm_id(m)?, (m.uid, m.size))))
+        .filter_map(|m| Some((gm_id(m)?, m.size)))
         .collect();
-    let mut moved = Vec::new();
-    for i in batch {
-        match by_gm.remove(&i.gm) {
-            Some((uid, size)) if size == i.size => moved.push(Item { uid, ..*i }),
-            _ => {
-                return Err(surprise(
-                    "a moved message did not arrive in the Trash folder",
-                ));
-            }
-        }
+    if batch.iter().any(|i| by_gm.get(&i.gm) != Some(&i.size)) {
+        return Err(surprise(
+            "a moved message did not arrive in the Trash folder",
+        ));
     }
     if arrived.len() != batch.len()
         || trash_after.exists != trash_before.exists + batch.len() as u64
     {
         return Err(surprise(
             "the Trash folder holds other changes than the messages just moved",
-        ));
-    }
-    Ok(moved)
-}
-
-/// Removes one batch from the Trash folder for good, and reads both folders back.
-fn remove_batch(conn: &mut Connection, work: &Work, batch: &[Item]) -> Result<()> {
-    let all_before = look(conn, &work.all, work.all_validity, false)?;
-    let trash_before = look(conn, &work.trash, work.trash_validity, true)?;
-    let mut uids: Vec<u64> = batch.iter().map(|i| i.uid).collect();
-    uids.sort_unstable();
-    let set = uid_set(&uids);
-    let now: BTreeMap<u64, (u64, Option<u64>)> = conn
-        .uid_identities(&set)?
-        .iter()
-        .map(|m| (m.uid, (m.size, gm_id(m))))
-        .collect();
-    if batch
-        .iter()
-        .any(|i| now.get(&i.uid) != Some(&(i.size, Some(i.gm))))
-    {
-        return Err(surprise("the Trash folder changed since it was read"));
-    }
-    conn.uid_store_deleted(&set)?;
-    conn.uid_expunge(&set)?;
-
-    let trash_after = look(conn, &work.trash, work.trash_validity, false)?;
-    if trash_after.exists > 0 && !conn.uid_identities(&set)?.is_empty() {
-        return Err(surprise("removed messages are still in the Trash folder"));
-    }
-    let new = arrivals(conn, trash_before, trash_after)?;
-    if trash_after.exists + batch.len() as u64 != trash_before.exists + new.len() as u64 {
-        return Err(surprise(
-            "the Trash folder lost more or fewer messages than were removed",
-        ));
-    }
-    let all_after = look(conn, &work.all, work.all_validity, false)?;
-    let back = arrivals(conn, all_before, all_after)?;
-    if back
-        .iter()
-        .any(|m| batch.iter().any(|i| gm_id(m) == Some(i.gm)))
-    {
-        return Err(surprise("a removed message came back into All Mail"));
-    }
-    if all_after.exists != all_before.exists + back.len() as u64 {
-        return Err(surprise(
-            "All Mail lost messages while the Trash folder was cleared",
         ));
     }
     Ok(())
@@ -360,32 +290,14 @@ fn batches(items: &[Item]) -> impl Iterator<Item = &[Item]> {
         .chain(rest.chunks(BATCH))
 }
 
-pub(super) fn execute(conn: &mut Connection, job: &Job, mode: Mode, work: &Work) -> Result<Done> {
+pub(super) fn execute(conn: &mut Connection, job: &Job, work: &Work) -> Result<Done> {
     let journal = journal(job)?;
-    let entries = |items: &[Item], validity: Option<u64>| {
-        items
-            .iter()
-            .map(|i| Entry {
-                gm: i.gm,
-                size: i.size,
-                at: validity.map(|v| (v, i.uid)),
-            })
-            .collect::<Vec<_>>()
-    };
     let mut done = Done::default();
     for batch in batches(&work.moves) {
-        journal.record(State::Moving, &entries(batch, None))?;
-        let moved = move_batch(conn, work, batch)?;
-        journal.record(State::Moved, &entries(&moved, Some(work.trash_validity)))?;
-        if mode == Mode::Delete {
-            remove_batch(conn, work, &moved)?;
-            journal.record(State::Removed, &entries(&moved, None))?;
-        }
-        done.removed += batch.len() as u64;
-    }
-    for batch in batches(&work.pending) {
-        remove_batch(conn, work, batch)?;
-        journal.record(State::Removed, &entries(batch, None))?;
+        let ids: Vec<u64> = batch.iter().map(|i| i.gm).collect();
+        journal.record(State::Moving, &ids)?;
+        move_batch(conn, work, batch)?;
+        journal.record(State::Moved, &ids)?;
         done.removed += batch.len() as u64;
     }
     Ok(done)

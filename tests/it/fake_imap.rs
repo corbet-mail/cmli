@@ -85,11 +85,14 @@ pub struct State {
     pub no_move: bool,
     /// Where a Gmail-flavoured server departs from what is expected of it.
     pub hostile: Option<Hostile>,
-    /// Gmail's Auto-Expunge: a message flagged in Trash is gone at once.
-    pub auto_expunge: bool,
-    /// Drop the connection instead of answering the n-th `UID MOVE` (after doing it) or `UID EXPUNGE` (before).
+    /// Drop the connection instead of answering the n-th `UID MOVE`, after doing it or without doing it.
     pub cut_after_move: Option<u32>,
-    pub cut_before_expunge: bool,
+    pub cut_before_move: Option<u32>,
+    /// A new message arrives in All Mail: while a move is done, or just before the new arrivals are asked for.
+    pub mail_on_move: bool,
+    pub mail_on_listing: bool,
+    /// Name no UIDNEXT.
+    pub no_uidnext: bool,
     pub moves: u32,
     /// `verb folder uid-set` of every command that changes something.
     pub changes: Vec<String>,
@@ -99,16 +102,30 @@ pub struct State {
 pub enum Hostile {
     /// MOVE answers OK and leaves the message in All Mail (only a label changed).
     MoveKeepsInAll,
+    /// The same, and another message of All Mail is gone instead.
+    MoveKeepsAndTakesAnother,
     /// MOVE takes the message out of All Mail and it never shows up in Trash.
     MoveLoses,
     /// MOVE drags another message of All Mail along.
     MoveTakesMore,
-    /// EXPUNGE in Trash puts the message back into All Mail.
-    ExpungeArchives,
-    /// EXPUNGE in Trash also removes what else is there.
-    ExpungeEmptiesTrash,
-    /// EXPUNGE in Trash answers OK and does nothing.
-    ExpungeIgnored,
+    /// Another message of All Mail is gone after a MOVE.
+    MoveDropsAnother,
+    /// The moved message is in Trash and back in All Mail as well.
+    MoveCopiesBack,
+    /// What arrives in Trash has another size.
+    MoveAlters,
+    /// Another message arrives in Trash instead of the moved one.
+    MoveSwaps,
+    /// A message the Trash folder held is gone after a MOVE.
+    TrashLosesOther,
+    /// The same, and yet another one has arrived in its place.
+    TrashTradesOther,
+    /// The first message of All Mail is another one once the folder is opened for writing.
+    ChangesBeforeMove,
+    /// All Mail is renumbered once it is opened for writing.
+    RenumbersAll,
+    /// The Trash folder is renumbered by a MOVE.
+    RenumbersTrash,
 }
 
 pub struct Fake {
@@ -280,63 +297,89 @@ fn arrive(st: &mut State, dest: &str, mut m: FakeMsg) {
 
 /// MOVE. On Gmail a move into Trash takes the message out of every label too (matched by its id).
 fn move_messages(st: &mut State, from: &str, dest: &str, set: &str) {
+    let hostile = st.hostile;
     let Some(src) = folder_at(st, from) else {
         return;
     };
     let present: Vec<u64> = src.messages.iter().map(|m| m.uid).collect();
     let mut wanted = uid_set(set, &present);
-    let hostile = st.hostile;
-    if hostile == Some(Hostile::MoveTakesMore)
-        && let Some(other) = present.iter().find(|u| !wanted.contains(u))
-    {
-        wanted.push(*other);
-    }
-    let Some(src) = folder_at(st, from) else {
-        return;
-    };
+    let other = present.iter().rev().copied().find(|u| !wanted.contains(u));
     let moved: Vec<FakeMsg> = src
         .messages
         .iter()
         .filter(|m| wanted.contains(&m.uid))
         .cloned()
         .collect();
-    if hostile != Some(Hostile::MoveKeepsInAll) {
-        src.messages.retain(|m| !wanted.contains(&m.uid));
-        if st.gmail {
-            let trash = with_attr(st, "\\Trash");
-            for f in st.folders.iter_mut().filter(|f| f.name != trash) {
-                f.messages
-                    .retain(|m| !moved.iter().any(|x| x.gm_msgid == m.gm_msgid));
+    let keeps = matches!(
+        hostile,
+        Some(Hostile::MoveKeepsInAll | Hostile::MoveKeepsAndTakesAnother)
+    );
+    if keeps {
+        wanted.clear();
+    }
+    let mut dragged = None;
+    if let Some(other) = other {
+        match hostile {
+            Some(Hostile::MoveTakesMore) => {
+                dragged = src.messages.iter().find(|m| m.uid == other).cloned();
+                wanted.push(other);
             }
+            Some(Hostile::MoveKeepsAndTakesAnother | Hostile::MoveDropsAnother) => {
+                wanted.push(other)
+            }
+            _ => {}
         }
     }
-    if hostile != Some(Hostile::MoveLoses) {
-        for m in moved {
-            arrive(st, dest, m);
+    src.messages.retain(|m| !wanted.contains(&m.uid));
+    if st.gmail && !keeps {
+        let trash = with_attr(st, "\\Trash");
+        let all = with_attr(st, "\\All");
+        for f in st
+            .folders
+            .iter_mut()
+            .filter(|f| f.name != trash && f.name != all)
+        {
+            f.messages
+                .retain(|m| !moved.iter().any(|x| x.gm_msgid == m.gm_msgid));
         }
+    }
+    if matches!(
+        hostile,
+        Some(Hostile::TrashLosesOther | Hostile::TrashTradesOther)
+    ) && let Some(t) = folder_at(st, dest)
+    {
+        t.messages.remove(0);
+    }
+    if hostile == Some(Hostile::RenumbersTrash)
+        && let Some(t) = folder_at(st, dest)
+    {
+        t.uidvalidity += 1;
+    }
+    if matches!(
+        hostile,
+        Some(Hostile::MoveSwaps | Hostile::TrashTradesOther)
+    ) {
+        let stranger = msg(503, &[], b"Subject: stranger\r\n\r\nx".to_vec());
+        arrive(st, dest, stranger);
+    }
+    if hostile == Some(Hostile::MoveKeepsInAll) {
+        return;
+    }
+    for mut m in moved.into_iter().chain(dragged) {
+        match hostile {
+            Some(Hostile::MoveLoses | Hostile::MoveSwaps) => continue,
+            Some(Hostile::MoveAlters) => m.raw.push(b'x'),
+            Some(Hostile::MoveCopiesBack) => arrive(st, from, m.clone()),
+            _ => {}
+        }
+        arrive(st, dest, m);
     }
 }
 
 fn expunge(st: &mut State, name: &str, wanted: &[u64]) {
-    let trash = with_attr(st, "\\Trash");
-    let all = with_attr(st, "\\All");
-    let hostile = st.hostile.filter(|_| name == trash);
-    if hostile == Some(Hostile::ExpungeIgnored) {
-        return;
-    }
-    let Some(f) = folder_at(st, name) else {
-        return;
-    };
-    let gone = |m: &FakeMsg| {
-        hostile == Some(Hostile::ExpungeEmptiesTrash)
-            || (wanted.contains(&m.uid) && m.flags.iter().any(|x| x == "\\Deleted"))
-    };
-    let removed: Vec<FakeMsg> = f.messages.iter().filter(|m| gone(m)).cloned().collect();
-    f.messages.retain(|m| !gone(m));
-    if hostile == Some(Hostile::ExpungeArchives) {
-        for m in removed {
-            arrive(st, &all, m);
-        }
+    if let Some(f) = folder_at(st, name) {
+        f.messages
+            .retain(|m| !(wanted.contains(&m.uid) && m.flags.iter().any(|x| x == "\\Deleted")));
     }
 }
 
@@ -434,13 +477,24 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
             }
             "EXAMINE" | "SELECT" => {
                 let name = rest.trim().trim_matches('"').to_owned();
+                if verb == "SELECT" && name == with_attr(&st, "\\All") {
+                    let hostile = st.hostile;
+                    if let Some(f) = folder_at(&mut st, &name) {
+                        match hostile {
+                            Some(Hostile::RenumbersAll) => f.uidvalidity += 1,
+                            Some(Hostile::ChangesBeforeMove) => f.messages[0].gm_msgid += 500,
+                            _ => {}
+                        }
+                    }
+                }
                 match st.folders.iter().find(|f| f.name == name) {
                     Some(f) => {
                         say!(
                             out,
-                            "* {} EXISTS\r\n* OK [UIDVALIDITY {}] valid\r\n* OK [UIDNEXT {}] next\r\n{tag} OK [{}] done\r\n",
+                            "* {} EXISTS\r\n* OK [UIDVALIDITY {}] valid\r\n* OK [{} {}] next\r\n{tag} OK [{}] done\r\n",
                             f.messages.len(),
                             f.uidvalidity,
+                            if st.no_uidnext { "UIDFREE" } else { "UIDNEXT" },
                             f.messages
                                 .iter()
                                 .map(|m| m.uid)
@@ -497,7 +551,7 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                             continue;
                         }
                         let hdr = wanted_headers(&m.raw, &fields);
-                        let gm_part = if gm {
+                        let gm_part = if gm && m.gm_msgid != 0 {
                             let labels = m
                                 .labels
                                 .iter()
@@ -564,6 +618,14 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                             say!(out, "{tag} NO [{code}] {text}\r\n");
                             continue;
                         }
+                        if st.mail_on_listing
+                            && set.ends_with(":*")
+                            && name == with_attr(&st, "\\All")
+                        {
+                            st.mail_on_listing = false;
+                            let late = msg(502, &[], b"Subject: late\r\n\r\nx".to_vec());
+                            arrive(&mut st, &name, late);
+                        }
                         let folder = st.folders.iter().find(|f| f.name == name).cloned();
                         let gm = st.gmail;
                         if let Some(ref f) = folder
@@ -573,7 +635,7 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                             let wanted = uid_set(&set, &present);
                             for (i, m) in f.messages.iter().enumerate() {
                                 if wanted.contains(&m.uid) {
-                                    let id = if gm {
+                                    let id = if gm && m.gm_msgid != 0 {
                                         format!(" X-GM-MSGID {}", m.gm_msgid)
                                     } else {
                                         String::new()
@@ -627,28 +689,28 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                                 }
                             }
                         }
-                        if st.auto_expunge {
-                            expunge(&mut st, &name, &wanted);
-                        }
                         say!(out, "{tag} OK done\r\n");
                     }
                     "MOVE" => {
                         st.moves += 1;
                         st.changes.push(format!("MOVE {name} {set}"));
+                        if st.cut_before_move == Some(st.moves) {
+                            return;
+                        }
                         let dest = args.trim().trim_matches('"').to_owned();
                         move_messages(&mut st, &name, &dest, &set);
+                        if st.mail_on_move {
+                            st.mail_on_move = false;
+                            let new = msg(501, &[], b"Subject: new\r\n\r\nx".to_vec());
+                            arrive(&mut st, &name, new);
+                        }
                         if st.cut_after_move == Some(st.moves) {
-                            st.cut_after_move = None;
                             return;
                         }
                         say!(out, "{tag} OK done\r\n");
                     }
                     "EXPUNGE" => {
                         st.changes.push(format!("EXPUNGE {name} {set}"));
-                        if st.cut_before_expunge {
-                            st.cut_before_expunge = false;
-                            return;
-                        }
                         let present: Vec<u64> = st
                             .folders
                             .iter()

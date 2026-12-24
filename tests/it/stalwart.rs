@@ -182,16 +182,21 @@ fn next_line(reader: &mut impl BufRead, line: &mut String) {
 impl Server {
     /// Starts a server with the accounts `old` (a source) and `new` (a target) on `example.test`.
     pub fn start(tools: &Tools) -> Server {
-        Server::start_groups(tools, &TEAMS.map(str::to_owned))
+        Server::start_groups(tools, &TEAMS.map(str::to_owned), None)
     }
 
     /// The same with the group accounts `team1`.. of which `new` is a member.
     pub fn start_with_teams(tools: &Tools, teams: usize) -> Server {
         let teams: Vec<String> = (1..=teams).map(|n| format!("team{n}")).collect();
-        Server::start_groups(tools, &teams)
+        Server::start_groups(tools, &teams, None)
     }
 
-    fn start_groups(tools: &Tools, teams: &[String]) -> Server {
+    /// As `start`, with a limit on the size of one upload, which is what a message is to the target.
+    pub fn with_upload_limit(tools: &Tools, upload: Option<u64>) -> Server {
+        Server::start_groups(tools, &TEAMS.map(str::to_owned), upload)
+    }
+
+    fn start_groups(tools: &Tools, teams: &[String], upload: Option<u64>) -> Server {
         let dir = TempDir::new("stalwart");
         let log = dir.path().join("server.log");
         let (recovery, http, imap, smtp, sieve) = (
@@ -232,7 +237,13 @@ impl Server {
             ("STALWART_RECOVERY_MODE_PORT", recovery.to_string()),
         ]);
         wait_for_port(recovery, Speaks::Http, "the server (recovery mode)", &log);
-        let plan = dir.write("plan.ndjson", plan(http, imap, smtp, sieve, teams));
+        let mut text = plan(http, imap, smtp, sieve, teams);
+        if let Some(n) = upload {
+            text += &format!(
+                "{{\"@type\":\"update\",\"object\":\"Jmap\",\"value\":{{\"maxUploadSize\":{n}}}}}\n"
+            );
+        }
+        let plan = dir.write("plan.ndjson", text);
         let out = Command::new(&tools.cli)
             .args(["apply", "--file"])
             .arg(&plan)

@@ -50,18 +50,6 @@ fn db(e: rusqlite::Error) -> Error {
     Error::Io(format!("the archive could not be read: {e}"))
 }
 
-/// What the engine could not export and will try again: the object type and its local id.
-pub fn export_failures(path: &Path) -> Result<Vec<(String, i64)>> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(db)?;
-    let mut st = conn
-        .prepare("SELECT type_name, local_id FROM export_retry")
-        .map_err(db)?;
-    let rows = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(db)?;
-    rows.collect::<std::result::Result<_, _>>().map_err(db)
-}
-
 /// The header block of a message: everything up to the first empty line, at most 64 KiB.
 pub fn header_block(data: &[u8]) -> &[u8] {
     let head = &data[..data.len().min(64 * 1024)];

@@ -100,11 +100,11 @@ fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut 
 }
 
 /// Plans, then carries the plan out.
-fn carry_out(c: &Case, mode: Mode, limit: Option<usize>) -> Result<u64, Error> {
-    let p = empty::plan(&c.job, mode, limit, quick(), receipt::now())?;
+fn carry_out(c: &Case, limit: Option<usize>) -> Result<u64, Error> {
+    let p = empty::plan(&c.job, Mode::Trash, limit, quick(), receipt::now())?;
     let done = empty::run(
         &c.job,
-        mode,
+        Mode::Trash,
         limit,
         Some(&p.phrase),
         quick(),
@@ -113,10 +113,20 @@ fn carry_out(c: &Case, mode: Mode, limit: Option<usize>) -> Result<u64, Error> {
     Ok(done.map_or(0, |d| d.removed))
 }
 
+fn shown(c: &Case) -> String {
+    let mut out = Vec::new();
+    empty::run(&c.job, Mode::Trash, None, None, quick(), &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
 /// The Gmail ids in a folder, which stay when a message moves.
 fn ids(c: &Case, name: &str) -> Vec<u64> {
     let f: FakeFolder = c.fake.folder(name);
-    let mut out: Vec<u64> = f.messages.iter().map(|m| m.gm_msgid - 9_000_000).collect();
+    let mut out: Vec<u64> = f
+        .messages
+        .iter()
+        .map(|m| m.gm_msgid.saturating_sub(9_000_000))
+        .collect();
     out.sort_unstable();
     out
 }
@@ -125,88 +135,160 @@ fn changes(c: &Case) -> Vec<String> {
     c.fake.state.lock().unwrap().changes.clone()
 }
 
+/// The owner takes a message out of the Trash: it is in All Mail again, under a new uid.
+fn take_back(c: &Case, id: u64) {
+    let mut st = c.fake.state.lock().unwrap();
+    let at = st.folders[3]
+        .messages
+        .iter()
+        .position(|m| m.gm_msgid == 9_000_000 + id)
+        .unwrap();
+    let mut m = st.folders[3].messages.remove(at);
+    m.uid = 4000 + id;
+    st.folders[2].messages.push(m);
+}
+
+/// A later `verify` lists a message that was taken back, under its new uid.
+fn verified_again(c: &Case, id: u64) {
+    let path = c.job.receipt_path().unwrap();
+    let mut r = Receipt::read(&path).unwrap();
+    let size = r.folders[0].messages[1].1;
+    r.folders[0].messages = vec![(4000 + id, size)];
+    r.folders[0].gm_msgids = [(4000 + id, 9_000_000 + id)].into_iter().collect();
+    r.write(&path).unwrap();
+}
+
+fn journal(c: &Case) -> std::path::PathBuf {
+    let mut path = c.job.receipt_path().unwrap().into_os_string();
+    path.push(".journal");
+    path.into()
+}
+
 #[test]
 fn moving_takes_the_proven_messages_from_all_mail_into_the_trash_role_folder() {
     let c = case(|_| {}, |_| {});
-    assert_eq!(carry_out(&c, Mode::Trash, None).unwrap(), 3);
+    assert_eq!(carry_out(&c, None).unwrap(), 3);
     assert_eq!(ids(&c, ALL), [4]);
     assert_eq!(ids(&c, TRASH), [1, 2, 3, 90]);
     assert_eq!(ids(&c, "Receipts"), Vec::<u64>::new(), "labels go with it");
-    let changed = changes(&c);
     assert_eq!(
-        changed,
+        changes(&c),
         [format!("MOVE {ALL} 1"), format!("MOVE {ALL} 2:3")],
         "one message first, then the rest, and nothing but MOVE"
     );
-    assert_eq!(carry_out(&c, Mode::Trash, None).unwrap(), 0);
+    assert!(shown(&c).contains("3 already gone"));
+    assert_eq!(carry_out(&c, None).unwrap(), 0);
     assert_eq!(changes(&c).len(), 2, "nothing is touched twice");
 }
 
 #[test]
-fn deleting_removes_from_trash_only_what_was_moved_by_us() {
-    for auto_expunge in [false, true] {
-        let c = case(|s| s.auto_expunge = auto_expunge, |_| {});
-        assert_eq!(carry_out(&c, Mode::Delete, None).unwrap(), 3);
-        assert_eq!(ids(&c, ALL), [4]);
-        assert_eq!(ids(&c, TRASH), [90], "the owner's own trash stays");
-        assert!(
-            changes(&c)
-                .iter()
-                .all(|l| !l.starts_with("STORE [Gmail]/All")
-                    && !l.starts_with("EXPUNGE [Gmail]/All")),
-            "All Mail is only ever moved out of"
-        );
+fn delete_is_refused_and_nothing_is_removed_for_good() {
+    let c = case(|_| {}, |_| {});
+    let err = empty::plan(&c.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
+    assert!(
+        err.to_string().contains(empty::GMAIL_NEVER_DELETES),
+        "{err}"
+    );
+    assert_eq!(changes(&c), Vec::<String>::new());
+}
+
+#[test]
+fn a_message_the_owner_took_back_out_of_the_trash_is_left_alone() {
+    let c = case(|_| {}, |_| {});
+    carry_out(&c, None).unwrap();
+    take_back(&c, 2);
+    assert!(shown(&c).contains("1 taken back out of the Trash"));
+    assert_eq!(carry_out(&c, None).unwrap(), 0);
+    verified_again(&c, 2);
+    assert_eq!(carry_out(&c, None).unwrap(), 0);
+    assert_eq!(ids(&c, ALL), [2, 4]);
+}
+
+#[test]
+fn a_move_that_was_never_done_is_not_taken_for_taken_back() {
+    let c = case(|s| s.cut_before_move = Some(2), |_| {});
+    assert!(carry_out(&c, None).is_err());
+    assert_eq!(ids(&c, ALL), [2, 3, 4]);
+    assert_eq!(carry_out(&c, None).unwrap(), 2);
+    assert_eq!(ids(&c, ALL), [4]);
+}
+
+#[test]
+fn a_move_done_but_not_answered_is_remembered_by_the_next_run() {
+    // Also when an earlier stop left half a line at the end of the journal.
+    for torn in [false, true] {
+        let c = case(|s| s.cut_after_move = Some(1), |_| {});
+        if torn {
+            std::fs::write(journal(&c), "{\"url\":\"imap").unwrap();
+        }
+        assert!(carry_out(&c, None).is_err());
+        assert_eq!(carry_out(&c, None).unwrap(), 2, "nothing is moved twice");
+        take_back(&c, 1);
+        verified_again(&c, 1);
+        assert_eq!(carry_out(&c, None).unwrap(), 0, "torn={torn}");
+        assert_eq!(ids(&c, ALL), [1, 4]);
     }
 }
 
 #[test]
-fn a_delete_after_a_trash_run_finds_the_same_messages_again_by_their_ids() {
+fn another_accounts_journal_entries_say_nothing_about_this_one() {
     let c = case(|_| {}, |_| {});
-    carry_out(&c, Mode::Trash, None).unwrap();
-    // A later verify no longer lists what has left All Mail.
-    let path = c.job.receipt_path().unwrap();
-    let mut r = Receipt::read(&path).unwrap();
-    r.folders.clear();
-    r.write(&path).unwrap();
-    assert_eq!(carry_out(&c, Mode::Delete, None).unwrap(), 3);
-    assert_eq!(ids(&c, TRASH), [90]);
-    assert_eq!(ids(&c, ALL), [4]);
+    let line = format!(
+        "{{\"url\":\"{}\",\"user\":\"other\",\"gm\":9000001,\"state\":\"moved\"}}\n",
+        c.fake.url()
+    );
+    std::fs::write(journal(&c), line).unwrap();
+    assert_eq!(carry_out(&c, None).unwrap(), 3);
+}
+
+/// Only a message seen in Trash and not in All Mail counts as moved after a run that was cut off.
+#[test]
+fn an_announced_move_counts_only_when_it_is_seen_done() {
+    // Never moved, and at the next run in both folders.
+    let both = case(|s| s.cut_before_move = Some(1), |_| {});
+    // Never moved, and at the next run in neither.
+    let neither = case(|s| s.cut_before_move = Some(1), |_| {});
+    for (c, in_trash) in [(both, true), (neither, false)] {
+        assert!(carry_out(&c, None).is_err());
+        let held = {
+            let mut st = c.fake.state.lock().unwrap();
+            let m = st.folders[2].messages[0].clone();
+            if in_trash {
+                st.folders[3].messages.push(FakeMsg {
+                    uid: 2000,
+                    ..m.clone()
+                });
+            } else {
+                st.folders[2].messages.remove(0);
+            }
+            m
+        };
+        carry_out(&c, None).unwrap();
+        {
+            let mut st = c.fake.state.lock().unwrap();
+            if in_trash {
+                st.folders[3].messages.retain(|m| m.uid != 2000);
+            } else {
+                st.folders[2].messages.insert(0, held);
+            }
+        }
+        assert_eq!(carry_out(&c, None).unwrap(), 1, "in_trash={in_trash}");
+        assert_eq!(ids(&c, ALL), [4]);
+    }
 }
 
 #[test]
 fn a_limit_stops_after_the_first_messages() {
     let c = case(|_| {}, |_| {});
-    let p = empty::plan(&c.job, Mode::Delete, Some(2), quick(), receipt::now()).unwrap();
+    let p = empty::plan(&c.job, Mode::Trash, Some(2), quick(), receipt::now()).unwrap();
     assert!(p.phrase.contains("only the first 2 proven"), "{}", p.phrase);
-    assert_eq!(carry_out(&c, Mode::Delete, Some(2)).unwrap(), 2);
-    assert_eq!(carry_out(&c, Mode::Delete, Some(2)).unwrap(), 0);
+    assert_eq!(carry_out(&c, Some(2)).unwrap(), 2);
+    assert_eq!(carry_out(&c, Some(2)).unwrap(), 0);
     assert_eq!(ids(&c, ALL), [3, 4]);
-    assert_eq!(ids(&c, TRASH), [90]);
 }
 
 #[test]
-fn a_run_cut_off_is_finished_by_the_next_one() {
-    // Cut after the second move was done but before it was answered; and before the first expunge.
-    let after_move = case(|s| s.cut_after_move = Some(2), |_| {});
-    let before_expunge = case(|s| s.cut_before_expunge = true, |_| {});
-    for c in [after_move, before_expunge] {
-        assert!(carry_out(&c, Mode::Delete, None).is_err());
-        carry_out(&c, Mode::Delete, None).unwrap();
-        assert_eq!(ids(&c, ALL), [4]);
-        assert_eq!(ids(&c, TRASH), [90]);
-        let moved: Vec<String> = changes(&c)
-            .into_iter()
-            .filter(|l| l.starts_with("MOVE"))
-            .collect();
-        let mut unique = moved.clone();
-        unique.dedup();
-        assert_eq!(moved, unique, "no message was moved twice");
-        assert_eq!(carry_out(&c, Mode::Delete, None).unwrap(), 0);
-    }
-}
-
-#[test]
-fn a_message_is_identified_by_uid_id_and_size_together() {
+fn a_message_is_identified_by_uid_id_and_size_and_the_declared_limit_counts() {
     let c = case(
         |s| {
             let all = &mut s.folders[2].messages;
@@ -215,34 +297,51 @@ fn a_message_is_identified_by_uid_id_and_size_together() {
         },
         |_| {},
     );
-    let mut out = Vec::new();
-    empty::run(&c.job, Mode::Delete, None, None, quick(), &mut out).unwrap();
-    let text = String::from_utf8(out).unwrap();
+    let text = shown(&c);
     assert!(
         text.contains("1 changed since verification") && text.contains("1 with another Gmail id"),
         "{text}"
     );
-    assert_eq!(carry_out(&c, Mode::Delete, None).unwrap(), 1);
+    assert_eq!(carry_out(&c, None).unwrap(), 1);
     assert_eq!(ids(&c, ALL), [2, 4, 77]);
+    let mut c = case(|_| {}, |_| {});
+    c.job.limits.max_message_size = Some(10);
+    let text = shown(&c);
+    assert!(
+        text.contains("3 too large for the job or the target"),
+        "{text}"
+    );
 }
 
 #[test]
-fn what_the_owner_trashed_himself_is_never_removed() {
+fn what_is_in_the_trash_or_outside_all_mail_is_not_moved() {
+    // Message 2 is in both folders, and the receipt names a message of a label folder as well.
     let c = case(
         |s| {
-            let m = s.folders[2].messages.remove(1);
+            let m = s.folders[2].messages[1].clone();
             s.folders[3].messages.push(FakeMsg { uid: 2, ..m });
         },
-        |_| {},
+        |r| {
+            let mut other = r.folders[0].clone();
+            other.name = "Receipts".into();
+            r.folders.push(other);
+        },
     );
-    assert_eq!(carry_out(&c, Mode::Delete, None).unwrap(), 2);
-    assert_eq!(ids(&c, TRASH), [2, 90]);
+    let text = shown(&c);
+    assert!(text.contains("3 outside All Mail"), "{text}");
+    assert_eq!(carry_out(&c, None).unwrap(), 2);
+    assert_eq!(ids(&c, ALL), [2, 4]);
+    assert!(
+        changes(&c)
+            .iter()
+            .all(|l| l.starts_with(&format!("MOVE {ALL} ")))
+    );
 }
 
 #[test]
 fn everything_that_cannot_be_relied_on_is_refused_before_any_change() {
     let refused = |c: Case, words: &str| {
-        let err = empty::plan(&c.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
+        let err = empty::plan(&c.job, Mode::Trash, None, quick(), receipt::now()).unwrap_err();
         assert!(
             matches!(err, Error::Refused(_)) && err.to_string().contains(words),
             "{words}: {err}"
@@ -253,6 +352,10 @@ fn everything_that_cannot_be_relied_on_is_refused_before_any_change() {
     refused(case(|s| s.no_move = true, |_| {}), "MOVE");
     refused(case(|s| s.no_uidplus = true, |_| {}), "UIDPLUS");
     refused(case(|s| s.folders[2].attrs.clear(), |_| {}), "All Mail");
+    refused(
+        case(|s| s.folders[2].attrs.push("\\Noselect".into()), |_| {}),
+        "All Mail",
+    );
     // A folder that is only named like a trash is not the Trash folder.
     refused(
         case(
@@ -265,6 +368,23 @@ fn everything_that_cannot_be_relied_on_is_refused_before_any_change() {
         "no Trash folder",
     );
     refused(case(|s| s.folders[2].uidvalidity = 2, |_| {}), "renumbered");
+    // Of two All Mail entries every one must still be right, not only the last.
+    refused(
+        case(
+            |_| {},
+            |r| {
+                let mut old = r.folders[0].clone();
+                old.uidvalidity = 999;
+                r.folders.insert(0, old);
+                r.folders[1].messages.clear();
+            },
+        ),
+        "renumbered",
+    );
+    refused(
+        case(|s| s.folders[2].messages[3].gm_msgid = 0, |_| {}),
+        "no message id",
+    );
     let mut c = case(|_| {}, |_| {});
     c.job.source.skip_roles.clear();
     refused(c, "skips the trash role");
@@ -274,37 +394,58 @@ fn everything_that_cannot_be_relied_on_is_refused_before_any_change() {
 fn a_server_that_behaves_otherwise_stops_the_run_at_the_first_message() {
     for hostile in [
         Hostile::MoveKeepsInAll,
+        Hostile::MoveKeepsAndTakesAnother,
         Hostile::MoveLoses,
         Hostile::MoveTakesMore,
-        Hostile::ExpungeArchives,
-        Hostile::ExpungeEmptiesTrash,
-        Hostile::ExpungeIgnored,
+        Hostile::MoveDropsAnother,
+        Hostile::MoveCopiesBack,
+        Hostile::MoveAlters,
+        Hostile::MoveSwaps,
+        Hostile::TrashLosesOther,
+        Hostile::TrashTradesOther,
+        Hostile::RenumbersTrash,
     ] {
         let c = case(|s| s.hostile = Some(hostile), |_| {});
-        let err = carry_out(&c, Mode::Delete, None).unwrap_err();
+        let err = carry_out(&c, None).unwrap_err();
         assert!(
             err.to_string().contains("did not behave as expected"),
             "{hostile:?}: {err}"
         );
-        let changed = changes(&c);
         assert_eq!(
-            changed.iter().filter(|l| l.starts_with("MOVE")).count(),
-            1,
-            "{hostile:?} went on: {changed:?}"
-        );
-        assert!(
-            c.fake.folder(ALL).messages.len() >= 2,
-            "{hostile:?}: at most the first message and what the server itself took"
+            changes(&c),
+            [format!("MOVE {ALL} 1")],
+            "{hostile:?} went on"
         );
     }
 }
 
 #[test]
-fn a_message_the_owner_restored_and_trashed_again_is_his() {
-    let c = case(|_| {}, |_| {});
-    carry_out(&c, Mode::Trash, None).unwrap();
-    // Out of Trash and into it again: the same message, another uid there.
-    c.fake.state.lock().unwrap().folders[3].messages[1].uid = 9999;
-    assert_eq!(carry_out(&c, Mode::Delete, None).unwrap(), 2);
-    assert_eq!(ids(&c, TRASH), [1, 90]);
+fn a_folder_that_changed_after_the_plan_is_not_moved_out_of() {
+    for hostile in [Hostile::ChangesBeforeMove, Hostile::RenumbersAll] {
+        let c = case(|s| s.hostile = Some(hostile), |_| {});
+        let err = carry_out(&c, None).unwrap_err();
+        assert!(
+            err.to_string().contains("did not behave as expected"),
+            "{err}"
+        );
+        assert_eq!(changes(&c), Vec::<String>::new(), "{hostile:?}");
+    }
+    let c = case(|s| s.no_uidnext = true, |_| {});
+    let err = carry_out(&c, None).unwrap_err();
+    assert!(err.to_string().contains("no next UID"), "{err}");
+    assert_eq!(changes(&c), Vec::<String>::new());
+}
+
+#[test]
+fn mail_that_arrives_during_a_run_is_no_surprise() {
+    let during = case(|s| s.mail_on_move = true, |_| {});
+    let after = case(|s| s.mail_on_listing = true, |_| {});
+    for c in [during, after] {
+        assert_eq!(carry_out(&c, None).unwrap(), 3);
+        assert_eq!(
+            c.fake.folder(ALL).messages.len(),
+            2,
+            "message 4 and the new one"
+        );
+    }
 }

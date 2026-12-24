@@ -56,6 +56,8 @@ pub struct FolderPlan {
     pub too_large: u64,
     /// Gmail: the uid now names another message id, or the message is in the Trash folder too: left alone.
     pub other_id: u64,
+    /// Gmail: moved to Trash by an earlier run and taken back by the owner: left alone.
+    pub taken_back: u64,
     /// Gmail: not All Mail, the only folder emptied there: left alone.
     pub not_all_mail: u64,
     /// This folder is the Trash folder itself and the mode moves mail there: left alone.
@@ -79,6 +81,10 @@ pub struct Plan {
 
 const DEFAULT_MAX_AGE_HOURS: u64 = 24;
 const CHUNK: usize = 500;
+
+/// Why `--mode delete` is refused on Gmail.
+pub const GMAIL_NEVER_DELETES: &str = "At Gmail nothing is ever removed for good by us: use --mode trash. \
+     Google deletes what is in the Trash after 30 days by itself, or the owner empties the Trash with one click.";
 
 /// `1,2,3,5,9,10` as `1:3,5,9:10`.
 pub fn uid_set(uids: &[u64]) -> String {
@@ -183,8 +189,10 @@ fn plan_on(
             "the server has no UIDPLUS, so it cannot remove exact UIDs; a plain EXPUNGE is never used".into(),
         ));
     }
-    // On Gmail both ways go through the Trash folder.
-    if (mode == Mode::Trash || conn.is_gmail()) && !skips_trash(job) {
+    if mode == Mode::Delete && conn.is_gmail() {
+        return Err(Error::Refused(GMAIL_NEVER_DELETES.into()));
+    }
+    if mode == Mode::Trash && !skips_trash(job) {
         return Err(Error::Refused(
             "moving mail into the Trash folder needs a job that skips the trash role (source.skip_roles), \
              or a later run would copy that mail again"
@@ -288,6 +296,7 @@ impl FolderPlan {
             changed: 0,
             too_large: 0,
             other_id: 0,
+            taken_back: 0,
             not_all_mail: 0,
             is_trash: false,
         }
@@ -310,13 +319,24 @@ pub fn render(plan: &Plan) -> String {
             let _ = write!(s, ", {} changed since verification (left alone)", f.changed);
         }
         if f.too_large > 0 {
-            let _ = write!(s, ", {} too large for the target (left alone)", f.too_large);
+            let _ = write!(
+                s,
+                ", {} too large for the job or the target (left alone)",
+                f.too_large
+            );
         }
         if f.other_id > 0 {
             let _ = write!(
                 s,
                 ", {} with another Gmail id than verified, or in the Trash folder too (left alone)",
                 f.other_id
+            );
+        }
+        if f.taken_back > 0 {
+            let _ = write!(
+                s,
+                ", {} taken back out of the Trash by the owner (left alone)",
+                f.taken_back
             );
         }
         if f.not_all_mail > 0 {
@@ -327,21 +347,10 @@ pub fn render(plan: &Plan) -> String {
         }
         let _ = writeln!(s);
     }
-    if let Some(n) = plan
-        .gmail
-        .as_ref()
-        .map(gmail::Work::waiting)
-        .filter(|n| *n > 0)
-    {
-        let _ = writeln!(
-            s,
-            "  moved into the Trash folder by an earlier run, to be removed from there: {n}"
-        );
-    }
     if plan.too_large > 0 {
         let _ = writeln!(
             s,
-            "too large for the target, never touched: {}",
+            "too large for the job or the target, never touched: {}",
             plan.too_large
         );
     }
@@ -386,7 +395,7 @@ pub fn run(
 fn execute(job: &Job, plan: &Plan, opts: imap::Options) -> Result<Done> {
     let mut conn = open(job, opts)?;
     let result = match &plan.gmail {
-        Some(work) => gmail::execute(&mut conn, job, plan.mode, work),
+        Some(work) => gmail::execute(&mut conn, job, work),
         None => execute_on(&mut conn, plan),
     };
     conn.logout();

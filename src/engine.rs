@@ -13,7 +13,7 @@
 //! * the child can never prompt (its input is closed);
 //! * everything the child prints is shown with the job's secrets masked.
 
-use crate::archive::{self, Archive};
+use crate::archive::Archive;
 use crate::error::{Error, Result};
 use crate::imap::client::{Refusal, classify};
 use crate::inventory::Store;
@@ -23,6 +23,7 @@ use crate::secret::Secret;
 use crate::sorting::Table;
 use crate::survey;
 use crate::verify;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -356,9 +357,11 @@ pub struct RunReport {
     pub skipped: Vec<String>,
     /// Things the person running it should know.
     pub notes: Vec<String>,
-    /// Messages too big for the target, when its limit is known: in a dry run the source's, after an export
-    /// the ones left out of it.
+    /// Messages too big for the job or the target, when a limit is known. They stay at the source: `empty`
+    /// never touches them.
     pub too_large: Option<u64>,
+    /// The same, one line each, after a run.
+    pub stays: Vec<String>,
 }
 
 /// Runs the job: the import, then the export. Both are safe to repeat; a rerun converges.
@@ -422,7 +425,7 @@ fn note_limit(
         let n = count(max)?;
         report.too_large = Some(n);
         report.notes.push(format!(
-            "{n} messages are larger than the {max} bytes the target accepts: they will not be imported or emptied"
+            "{n} messages are larger than the limit of {max} bytes: they will stay at the source"
         ));
     }
     Ok(())
@@ -465,9 +468,10 @@ fn source_over(job: &Job, max: u64) -> Result<u64> {
     Ok(n)
 }
 
-/// Runs the export and accounts for the messages that were too big for the target. The engine skips those
-/// itself; should a target turn one down in other words, the engine ends as partly failed, and that is
-/// accepted only when every failure it recorded is a message above the limit.
+/// Runs the export and accounts for the messages that are too big. The engine cannot leave messages out by
+/// size, and how a target words its refusal is not ours to rely on: when the export ends as partly failed, the
+/// archived messages the target does not hold are read, and the run goes on only if they are exactly the ones
+/// above the limit.
 fn export_step(
     job: &Job,
     export: &Invocation,
@@ -482,37 +486,67 @@ fn export_step(
         report.exported = true;
         return Ok(());
     }
-    let declared = job.limits.max_message_size;
     let path = &job.archive()?.path;
-    // The counting must never turn a good export into a failure: an archive it cannot read gives no count.
-    let held = Archive::open(path).ok();
-    let mut over: std::collections::HashSet<i64> = held
-        .as_ref()
-        .map(verify::refused_for_size)
-        .unwrap_or_default();
-    // The target is asked for its own limit only when a failure has to be explained.
-    let mut limit = declared;
-    if outcome.status == PARTIAL && !outcome.wall {
-        limit = limits::of(job)?.effective();
-        let failed = archive::export_failures(path).unwrap_or_default();
-        let all_too_big = !failed.is_empty()
-            && failed.iter().all(|(kind, local)| {
-                kind.eq_ignore_ascii_case("email")
-                    && held
-                        .as_ref()
-                        .and_then(|a| a.emails.get(local))
-                        .is_some_and(|e| limit.is_some_and(|max| e.size > max))
-            });
-        if !all_too_big {
-            judge(export, &outcome)?;
-        }
-        over.extend(failed.iter().map(|(_, local)| *local));
-    } else {
+    let partial = outcome.status == PARTIAL && !outcome.wall;
+    if !partial {
         judge(export, &outcome)?;
     }
+    // Counting must never turn a good export into a failure: an archive it cannot read gives no count.
+    let held = match Archive::open(path) {
+        Ok(a) => a,
+        Err(_) if !partial => {
+            report.exported = true;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    // The target's own limit is asked for only when a failure has to be explained.
+    let limit = if partial {
+        limits::of(job)?.effective()
+    } else {
+        job.limits.max_message_size
+    };
+    let over: BTreeSet<i64> = held
+        .emails
+        .iter()
+        .filter(|(_, e)| limit.is_some_and(|max| e.size > max))
+        .map(|(id, _)| *id)
+        .collect();
+    if partial {
+        let target: HashSet<[u8; 32]> = verify::read_target(job, &held)?
+            .into_iter()
+            .map(|t| t.sha256)
+            .collect();
+        let missing: BTreeSet<i64> = held
+            .emails
+            .iter()
+            .filter(|(_, e)| !target.contains(&e.sha256))
+            .map(|(id, _)| *id)
+            .collect();
+        if missing.is_empty() || missing != over {
+            judge(export, &outcome)?;
+        }
+    }
     report.exported = true;
-    if limit.is_some() || !over.is_empty() {
-        report.too_large = Some(over.len() as u64);
+    let mut stay = verify::refused_for_size(&held);
+    stay.retain(|id| held.emails.contains_key(id));
+    stay.extend(over);
+    let places: HashMap<i64, String> = held
+        .imap
+        .iter()
+        .map(|((folder, _, uid), id)| (*id, format!("{folder} uid {uid}")))
+        .collect();
+    let mut stay: Vec<i64> = stay.into_iter().collect();
+    stay.sort_unstable();
+    report.stays.extend(stay.iter().map(|id| {
+        let e = &held.emails[id];
+        let name = places.get(id).cloned().unwrap_or_else(|| {
+            format!("message-id <{}>", e.message_id.as_deref().unwrap_or("none"))
+        });
+        format!("{name} ({} bytes)", e.size)
+    }));
+    if limit.is_some() || !report.stays.is_empty() {
+        report.too_large = Some(report.stays.len() as u64);
     }
     Ok(())
 }

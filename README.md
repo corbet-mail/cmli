@@ -433,11 +433,16 @@ reads an IMAP source; Takeout and Maildir sources are not supported by it yet.
   holds, so a repeated or resumed run adds only what is missing.
 * Mail without a label lands in the folder named after the Takeout file it came from; renaming that
   folder is a decision for the person whose mail it is.
-* A message too big for the target is not an error of the run. The limit is the smaller of the JMAP session's
-  `maxSizeUpload` and the job's `limits.max_message_size`. `run --dry-run` names how many source messages
-  are above it (an unsorted IMAP source is listed for this, headers and sizes only). A run prints how many
-  the engine left out. Should the engine end as partly failed, that is accepted only when every failure it
-  recorded is a message above the limit.
+* A message too big for the target is not an error of the run: it stays at the source. The limit is the smaller
+  of the JMAP session's `maxSizeUpload` and the job's `limits.max_message_size`. A run names the messages that
+  stay.
+  * A sorted run does not fetch them.
+  * An unsorted run cannot tell the engine to leave messages out by size. The engine itself skips what is above
+    the target's `maxSizeUpload`; a message above only the job's limit is still imported, but is named, is not
+    listed in the receipt and is never emptied. `run --dry-run` names how many source messages are above the
+    limit (an IMAP source is listed for this, headers and sizes only).
+  * Should the engine end as partly failed, the archived messages the target does not hold are looked up. The
+    run goes on only if they are exactly the ones above the limit; anything else ends it with an error.
 * A dry run still lets the engine create an empty archive file; it copies no mail into it and writes nothing to the target.
 * The archive is a full local copy of the source mail, kept until the owner removes it. It is not a backup.
 
@@ -455,9 +460,9 @@ A source message counts as proven when
 * the target holds a message with the archived copy's SHA-256, in as many copies as the busiest single
   mailbox needs (two identical messages in one folder need two at the target).
 
-A message larger than the target accepts (see above), or refused by the target for its size and not there,
-is counted on a line of its own. It is not expected, does not block the receipt, is not listed in it, and so
-is never emptied.
+A message larger than the job or the target allows (see above), or refused by the engine for its size and not
+at the target, is counted on a line of its own. It is not expected, does not block the receipt, is not listed
+in it, and so is never emptied.
 
 A message at the target in another mailbox than the archive names is still proven (its content is safe) and
 is reported as a placement difference. Mail flagged `\Deleted` at the source is not imported and not expected.
@@ -501,10 +506,11 @@ is refused.
   Running it again with the same receipt takes nothing further;
 * `trash` moves into the source's Trash folder with `UID MOVE` where the server offers it. Without it, it
   copies first and removes from the folder only after the copy was accepted; a run stopped between those two
-  steps leaves a second copy in Trash when it is run again. `delete` removes at once (Gmail: see below);
-* removal is `UID STORE` plus `UID EXPUNGE` on exact UIDs. A plain `EXPUNGE` is never sent, and a server without
-  UIDPLUS is refused;
-* after the removal the folder is read again and must no longer hold those UIDs;
+  steps leaves a second copy in Trash when it is run again. `delete` removes at once. Gmail knows `trash`
+  only (see below);
+* where mail is removed and not moved, that is `UID STORE` plus `UID EXPUNGE` on exact UIDs. A plain `EXPUNGE`
+  is never sent. A server without UIDPLUS is refused;
+* afterwards the folder is read again and must no longer hold those UIDs;
 * a run that was stopped is finished by running the command again;
 * a Takeout or Maildir tree is never touched.
 
@@ -516,30 +522,31 @@ Gmail shows labels as folders: one message is in "All Mail" and in one folder pe
 a folder therefore need not delete it, and what it does depends on settings of the account. `empty` does not
 rely on them:
 
+* nothing is ever removed for good by this tool. `--mode delete` is refused. The one change `empty` makes is a
+  `UID MOVE` from All Mail into the Trash folder. Google deletes what is in the Trash after 30 days by itself,
+  or the owner empties the Trash with one click;
 * a message is the one that was proven only when its UID in All Mail, its `X-GM-MSGID` and its size all agree.
-  A mismatch leaves it alone and is counted. Only All Mail is emptied;
+  A mismatch leaves it alone and is counted. Only All Mail is emptied; a message moved to Trash leaves its
+  label folders with it;
+* a message the owner takes back out of the Trash is left alone by later runs, also after another `verify`.
+  For this the moves are recorded in a journal beside the receipt (`<receipt>.journal`). Keep it as long as the
+  mailbox is being emptied: without it such a message is moved again. A message taken back before any later
+  run saw it arrive (the moving run was cut off) is moved again;
 * the job must skip the trash role, and the server must offer `MOVE` and `UIDPLUS` and declare the All Mail and
   Trash folders (whatever their localized names; a name alone is not trusted);
-* `trash` is `UID MOVE` from All Mail into the Trash folder. Gmail itself deletes what is in Trash after 30 days;
-* `delete` is the same move first, then `UID EXPUNGE` in the Trash folder of exactly the messages this tool
-  moved. They are recorded, before the move, in a journal beside the receipt (`<receipt>.journal`), and found
-  again by their Gmail id. What the owner had put in Trash is never touched, and neither is a moved message
-  the owner took out and trashed again. A `delete` after a `trash` run removes what that run moved. Keep the
-  journal as long as the mailbox is being emptied;
 * the first batch is one message, the following ones are 100. After each, both folders are read back: the moved
   messages must have left All Mail and arrived in Trash, and nothing else may have gone or appeared but new
   mail. The first surprise stops the run;
 * Gmail limits IMAP traffic per day (published: 2500 MB down, 500 MB up). `empty` reads headers and sizes, never
   bodies; a refusal for bandwidth ends the run with status 75 and a later run goes on.
 
-Google does not document what `MOVE` and `EXPUNGE` do to a message in All Mail or Trash, which is why the
-folders are read back rather than assumed. Try a new account with `--limit` first and look at it in the web
-interface.
+Google does not document what `MOVE` does to a message in All Mail, which is why the folders are read back
+rather than assumed. Try a new account with `--limit` first and look at it in the web interface.
 
 ## Safety properties
 
 * The source is read-only except in `empty`, and `empty` is a separate command
-  that needs a fresh receipt and a typed confirmation. It removes exact UIDs
+  that needs a fresh receipt and a typed confirmation. It touches exact UIDs
   only; a bare `EXPUNGE` is never sent.
 * cmli sets no rate limit and no thread cap of its own. A provider that cuts a
   session off (Gmail does, once a daily bandwidth budget is spent) ends the

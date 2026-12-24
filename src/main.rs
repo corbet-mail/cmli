@@ -30,9 +30,10 @@ struct Cli {
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum EmptyMode {
-    /// Copy into the source's Trash folder, then remove from the folder.
+    /// Move into the source's Trash folder; on a server without MOVE, copy there and then remove from the
+    /// folder.
     Trash,
-    /// Remove at once.
+    /// Remove at once. Refused on Gmail, where nothing is ever removed for good by this tool.
     Delete,
 }
 
@@ -442,7 +443,10 @@ fn dispatch(cli: Cli) -> Result<()> {
                 println!("skipped {note}");
             }
             if let Some(n) = report.too_large {
-                println!("too large for the target: {n} (not imported, left at the source)");
+                println!("stay at the source (too large for the job or the target): {n}");
+                for line in &report.stays {
+                    println!("  stays at the source: {line}");
+                }
             }
             for note in &report.notes {
                 println!("note: {note}");

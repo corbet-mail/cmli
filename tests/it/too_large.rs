@@ -108,7 +108,6 @@ fn archive(path: &std::path::Path, messages: &[Vec<u8>]) {
          CREATE TABLE emails(id INTEGER PRIMARY KEY, mailbox_ids TEXT, blob_id INTEGER);
          CREATE TABLE sync_id_imap(type_name TEXT, folder TEXT, uidvalidity INTEGER, uid INTEGER, local_id INTEGER);
          CREATE TABLE export_refused(type_name TEXT, local_id INTEGER, reason TEXT);
-         CREATE TABLE export_retry(type_name TEXT, local_id INTEGER);
          INSERT INTO mailboxes VALUES(1, 'INBOX', NULL, 'inbox');",
     )
     .unwrap();
@@ -205,7 +204,7 @@ fn verify_counts_them_and_leaves_them_out_of_the_receipt() {
             (report.too_large, report.expected, report.verified),
             (2, 1, 1)
         );
-        assert!(verify::render(&report).contains("2: larger than the target accepts"));
+        assert!(verify::render(&report).contains("2: larger than the job or the target allows"));
         let r = Receipt::read(&j.receipt_path().unwrap()).unwrap();
         assert_eq!(r.folders[0].messages.len(), 1);
         assert_eq!(r.folders[0].messages[0].0, 1);
@@ -231,16 +230,14 @@ fn a_dry_run_names_how_many_there_are() {
     );
 }
 
-/// The engine is a stand-in whose export ends partly failed, with `failures` recorded in the archive.
-fn export_that_fails(failures: &[i64]) -> (cmli::error::Result<engine::RunReport>, Case) {
+/// The engine is a stand-in whose export ends partly failed; the target holds `at_target` of the messages.
+fn export_that_fails(at_target: &[usize]) -> (cmli::error::Result<engine::RunReport>, Case) {
     let c = case();
     archive(&c.dir.path().join("archive.sqlite"), &c.messages);
-    let db = Connection::open(c.dir.path().join("archive.sqlite")).unwrap();
-    for id in failures {
-        db.execute("INSERT INTO export_retry VALUES('Email', ?1)", [id])
-            .unwrap();
-    }
-    let target = jmap(300, Vec::new());
+    let target = jmap(
+        300,
+        at_target.iter().map(|i| c.messages[*i].clone()).collect(),
+    );
     let program = c.dir.executable(
         "engine",
         "#!/bin/sh\n[ \"$1\" = export ] && exit 5\nexit 0\n",
@@ -250,14 +247,19 @@ fn export_that_fails(failures: &[i64]) -> (cmli::error::Result<engine::RunReport
 }
 
 #[test]
-fn a_run_that_failed_only_on_messages_too_big_counts_them_instead() {
-    let (report, _c) = export_that_fails(&[2]);
+fn a_run_that_failed_only_on_messages_too_big_counts_and_names_them() {
+    let (report, _c) = export_that_fails(&[0, 2]);
     let report = report.unwrap();
     assert!(report.exported);
     assert_eq!(report.too_large, Some(1));
-    // Any other failure still ends the run.
-    for failures in [&[2, 3][..], &[]] {
-        let (report, _c) = export_that_fails(failures);
-        assert!(report.is_err(), "{failures:?}");
+    assert!(
+        report.stays[0].starts_with("INBOX uid 2 ("),
+        "{:?}",
+        report.stays
+    );
+    // Anything else missing, or nothing missing at all, still ends the run.
+    for at_target in [&[0][..], &[0, 1, 2], &[1, 2]] {
+        let (report, _c) = export_that_fails(at_target);
+        assert!(report.is_err(), "{at_target:?}");
     }
 }
