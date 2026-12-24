@@ -5,9 +5,10 @@
 //! at the target. What the owner did there stays.
 
 use super::target::{Target, every_email, held, target};
-use super::{Item, Work, carried, sql};
+use super::{carried, sql};
 use crate::error::{Error, Result};
 use crate::inventory::Store;
+use crate::sorting::{Item, Work};
 use cmll::{Set, Value};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, json};
@@ -24,14 +25,15 @@ struct Change<'a> {
 fn changed<'a>(store: &Store, items: impl Iterator<Item = &'a Item>) -> Result<Vec<Change<'a>>> {
     let mut st = store
         .db()
-        .prepare("SELECT blob, flags FROM arrived WHERE message = ?1 AND uidvalidity = ?2 AND state = 'done'")
+        .prepare("SELECT blob, flags FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3 AND state = 'done'")
         .map_err(sql)?;
     let mut out = Vec::new();
     for item in items {
         let row: Option<(String, String)> = st
-            .query_row(params![item.message, item.uidvalidity as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                params![item.folder, item.uidvalidity as i64, item.uid as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()
             .map_err(sql)?;
         let Some((blob, then)) = row else { continue };
@@ -98,8 +100,8 @@ pub(super) fn carry(store: &mut Store, t: &Target, work: &Work) -> Result<u64> {
             store
                 .db()
                 .execute(
-                    "UPDATE arrived SET flags = ?3 WHERE message = ?1 AND uidvalidity = ?2",
-                    params![c.item.message, c.item.uidvalidity as i64, c.now],
+                    "UPDATE arrived SET flags = ?4 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                    params![c.item.folder, c.item.uidvalidity as i64, c.item.uid as i64, c.now],
                 )
                 .map_err(sql)?;
             count += 1;

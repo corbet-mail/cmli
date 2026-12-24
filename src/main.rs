@@ -3,11 +3,12 @@
 
 use clap::{Parser, Subcommand};
 use cmli::dedupe;
+use cmli::direct;
 use cmli::empty;
 use cmli::engine;
 use cmli::error::{Result, exit};
 use cmli::extract;
-use cmli::job::Job;
+use cmli::job::{Job, SourceKind};
 use cmli::place;
 use cmli::report;
 use cmli::sorting;
@@ -162,15 +163,12 @@ enum Command {
         json: bool,
     },
     /// Decide, for every message of the inventory, where the owner's sorting table sends it (an address and so
-    /// a folder, a special folder, left where it is, or review). Reads the local inventory only; with
-    /// `--dry-run` nothing is written, without it the outcomes are recorded in the inventory.
+    /// a folder, a special folder, left where it is, or review). Only shows the plan: `run` and `place` sort
+    /// by themselves right before they act.
     Sort {
         /// The job file (its `[inventory]` and `[sorting]` tables are used).
         #[arg(long, short, env = "CMLI_JOB")]
         job: PathBuf,
-        /// Show what the table would do and write nothing.
-        #[arg(long)]
-        dry_run: bool,
         /// Print the result as JSON.
         #[arg(long)]
         json: bool,
@@ -212,7 +210,8 @@ enum Command {
         #[arg(long, value_name = "JOURNAL")]
         undo: Option<PathBuf>,
     },
-    /// Copy the source into the target: the import into the archive, then the export. Safe to repeat.
+    /// Copy the source into the target. With a `[sorting]` table: survey, sort and import each message straight
+    /// into its account and folder; without one, the import into the archive, then the export. Safe to repeat.
     Run {
         /// The job file.
         #[arg(long, short, env = "CMLI_JOB")]
@@ -343,17 +342,12 @@ fn dispatch(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Sort { job, dry_run, json } => {
+        Command::Sort { job, json } => {
             let job = Job::load(&job)?;
             let sorting_job = job.sorting()?;
             let table = sorting::Table::for_job(sorting_job)?;
-            let r = if dry_run {
-                let store = cmli::inventory::Store::open_existing(job.inventory_path()?)?;
-                sorting::dry_run(&store, &table, &job.sort_limits())?
-            } else {
-                let mut store = cmli::inventory::Store::open_existing_rw(job.inventory_path()?)?;
-                sorting::record(&mut store, &table, &job.sort_limits())?
-            };
+            let store = cmli::inventory::Store::open_existing(job.inventory_path()?)?;
+            let r = sorting::dry_run(&store, &table, &job.sort_limits())?;
             if json {
                 println!(
                     "{}",
@@ -417,6 +411,13 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Run { job, dry_run } => {
             let job = Job::load(&job)?;
+            if job.sorting.is_some() && job.source.kind != SourceKind::Jmap {
+                let opts = cmli::imap::Options {
+                    allow_cleartext: job.source.allow_cleartext,
+                    ..cmli::imap::Options::default()
+                };
+                return direct::command::run(&job, dry_run, opts, &mut std::io::stdout());
+            }
             let report = engine::run(
                 &job,
                 &engine::RunOptions { dry_run },
@@ -424,21 +425,6 @@ fn dispatch(cli: Cli) -> Result<()> {
             )?;
             for note in &report.skipped {
                 println!("skipped {note}");
-            }
-            if let Some(plan) = &report.plan {
-                print!("{}", cmli::fetch::render(plan));
-            }
-            if let Some(f) = &report.fetched {
-                println!(
-                    "fetched {} messages ({} bytes) in {} seconds; {} were already in the staging tree",
-                    f.fetched, f.bytes, f.seconds, f.already
-                );
-                if let Some(t) = &f.traffic {
-                    println!(
-                        "source traffic: {} bytes received, {} bytes sent, {} commands",
-                        t.received, t.sent, t.commands
-                    );
-                }
             }
             for note in &report.notes {
                 println!("note: {note}");

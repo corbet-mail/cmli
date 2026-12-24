@@ -383,7 +383,7 @@ fn the_sort_command_works_from_the_files_alone_and_a_job_without_sorting_says_so
             .unwrap()
     };
     let before = std::fs::read(&path).unwrap();
-    let out = run(&["sort", "--dry-run"]);
+    let out = run(&["sort"]);
     assert!(
         out.status.success(),
         "{}",
@@ -402,9 +402,10 @@ fn the_sort_command_works_from_the_files_alone_and_a_job_without_sorting_says_so
         String::from_utf8_lossy(&out.stderr)
     );
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(json["recorded"], true);
+    // the command only shows the plan
+    assert_eq!(json["recorded"], false);
     assert_eq!(json["totals"]["to_fetch_messages"], 7);
-    assert_eq!(count(&path, "SELECT COUNT(*) FROM outcomes"), 10);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 
     // no [sorting] table: a usage error that names the table
     let plain = dir.write(
@@ -412,7 +413,7 @@ fn the_sort_command_works_from_the_files_alone_and_a_job_without_sorting_says_so
         job_text(&dir, "imap://127.0.0.1:1", "user", ""),
     );
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_cmli"))
-        .args(["sort", "--dry-run", "--job"])
+        .args(["sort", "--job"])
         .arg(&plain)
         .output()
         .unwrap();

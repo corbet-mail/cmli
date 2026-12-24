@@ -53,8 +53,6 @@ pub struct Report {
     pub refused_by_target: u64,
     /// At the target, but not in the mailbox the archive names (not blocking: the content is safe).
     pub placement_differs: u64,
-    /// A sorted run: kept messages whose staged file is missing, changed or not fetched yet.
-    pub not_staged: u64,
     /// A sorted run: at the target, but not in the folder the sorter chose.
     pub misplaced: u64,
     /// A sorted run: kept, but gone from the source when they were asked for (reported, not blocking).
@@ -63,10 +61,12 @@ pub struct Report {
     pub left: u64,
     /// A sorted run: messages waiting for a decision, not imported.
     pub review: u64,
-    /// A sorted run: fetched earlier, though the table no longer keeps them (they stay at the target).
-    pub no_longer_kept: u64,
-    /// A sorted run: the size the source listed differs from the size of what it delivered.
-    pub size_differs: u64,
+    /// A sorted run: the source's keywords changed since they were brought over.
+    pub flags_differ: u64,
+    /// A sorted run: brought by an earlier run, gone from the source since, and no longer at the target.
+    pub lost: u64,
+    /// A sorted run: too large for the target; not imported and not in the receipt.
+    pub too_large: u64,
     pub archive_emails: u64,
     pub target_emails: u64,
     /// The first problems, in words.
@@ -330,6 +330,7 @@ fn by_folder(proven: Vec<(String, u64, u64, u64)>) -> Vec<receipt::Folder> {
                 name,
                 uidvalidity,
                 messages,
+                gm_msgids: Default::default(),
             }
         })
         .collect()
@@ -337,8 +338,8 @@ fn by_folder(proven: Vec<(String, u64, u64, u64)>) -> Vec<receipt::Folder> {
 
 /// Verifies the job. On success an IMAP source gets a receipt; on any problem a stale receipt is removed.
 pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
-    if let Some(sorting) = &job.sorting {
-        sorting.one_account("verify")?;
+    if job.sorting.is_some() && job.source.kind != SourceKind::Jmap {
+        return crate::direct::command::verify(job, opts);
     }
     let target = job.target()?;
     if target.tls_pin.is_some() {
@@ -355,11 +356,6 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
             return Err(Error::Config(
                 "a jmap source is at the target already: there is no copy to verify".into(),
             ));
-        }
-        SourceKind::Imap if job.sorting.is_some() => {
-            let (r, proven) = crate::verify_sorted::run(job)?;
-            report = r;
-            folders = by_folder(proven);
         }
         SourceKind::Imap => {
             let source = list_imap(job, opts)?;
@@ -386,6 +382,8 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
                 who: target.account.clone(),
             },
             folders,
+            target_limit: None,
+            too_large: 0,
         };
         receipt.write(&path)?;
         report.receipt = Some(path.display().to_string());
@@ -491,7 +489,6 @@ pub fn render(r: &Report) -> String {
             r.placement_differs,
             "at the target, in a different mailbox than the archive names",
         ),
-        (r.not_staged, "kept, but not in the staging tree as fetched"),
         (
             r.misplaced,
             "at the target, but not in the folder the table names",
@@ -501,12 +498,13 @@ pub fn render(r: &Report) -> String {
             "kept, but gone from the source when they were asked for (not counted above)",
         ),
         (
-            r.no_longer_kept,
-            "fetched earlier, but the table no longer keeps them (they stay at the target)",
+            r.flags_differ,
+            "keywords changed at the source since they were brought over (run again)",
         ),
+        (r.lost, "brought earlier and no longer at the target"),
         (
-            r.size_differs,
-            "the source listed another size than it delivered (the delivered bytes are the ones proven)",
+            r.too_large,
+            "too large for the target (they stay at the source)",
         ),
         (
             r.left,

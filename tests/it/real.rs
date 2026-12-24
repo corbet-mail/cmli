@@ -751,7 +751,7 @@ when = {{ folder = "Receipts" }}
 
     let dry = cmli(&["run", "--dry-run"], &job);
     assert!(dry.status.success(), "{}", show(&dry));
-    assert!(show(&dry).contains("10 to fetch"), "{}", show(&dry));
+    assert!(show(&dry).contains("brings 10 messages"), "{}", show(&dry));
     assert!(
         server.read(&new).values().all(Vec::is_empty),
         "a dry run writes nothing to the target"
@@ -828,11 +828,7 @@ when = {{ folder = "Receipts" }}
         show(&again),
         server.log_tail()
     );
-    assert!(
-        show(&again).contains("fetched 0 messages"),
-        "{}",
-        show(&again)
-    );
+    assert!(show(&again).contains("0 in this run"), "{}", show(&again));
     assert_eq!(
         counts(&server.read(&new)),
         expected,
@@ -892,14 +888,7 @@ when = {{ folder = "Receipts" }}
         "27-Jan-2023 12:00:00 +0000",
         &from("shop", "<m13@old.example>"),
     );
-    let surveyed = cmli(&["survey"], &job);
-    assert!(surveyed.status.success(), "{}", show(&surveyed));
-    // the survey ran after the sort: the new message has no outcome yet, so a run refuses
-    let refused = cmli(&["run"], &job);
-    assert_eq!(refused.status.code(), Some(1), "{}", show(&refused));
-    assert!(show(&refused).contains("no outcome"), "{}", show(&refused));
-    let sorted = cmli(&["sort"], &job);
-    assert!(sorted.status.success(), "{}", show(&sorted));
+    // the run sees it itself: it surveys and sorts right before it acts
     let third = cmli(&["run"], &job);
     assert!(
         third.status.success(),
@@ -907,11 +896,7 @@ when = {{ folder = "Receipts" }}
         show(&third),
         server.log_tail()
     );
-    assert!(
-        show(&third).contains("fetched 1 messages"),
-        "{}",
-        show(&third)
-    );
+    assert!(show(&third).contains("1 in this run"), "{}", show(&third));
     let target = server.read(&new);
     assert_eq!(count_of(&target, "shop"), 2, "{target:?}");
     assert_eq!(count_of(&target, "INBOX"), 1);
@@ -1110,7 +1095,7 @@ fn a_jmap_account_is_surveyed_without_touching_it_and_sorted_as_it_is() {
     assert_eq!(
         rows(
             &inventory,
-            "SELECT m.subject FROM messages m WHERE id NOT IN (SELECT message FROM outcomes)"
+            "SELECT subject FROM messages WHERE subject = 'new'"
         ),
         ["new"]
     );

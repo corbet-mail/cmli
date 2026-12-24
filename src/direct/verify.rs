@@ -4,12 +4,14 @@
 //! `verify` of a sorted import: every target account is listed anew, and each email there proves one source
 //! message at most.
 
+use super::plan::largest_taken;
 use super::target::{Held, Target, digests, every_email, held, mailbox_of, target, target_key};
-use super::{Item, SCHEMA, Work, carried, sql};
+use super::{Key, SCHEMA, carried, key, sql};
 use crate::error::Result;
 use crate::inventory::Store;
 use crate::job::Job;
-use cmll::mail;
+use crate::sorting::{Item, Work};
+use cmll::{AccountId, mail};
 use std::collections::{HashMap, HashSet};
 
 /// What the fresh listing of the target says about everything that was brought.
@@ -27,8 +29,14 @@ pub struct Proof {
     pub vanished: u64,
     /// The source's keywords changed since they were last brought over.
     pub flags_differ: u64,
-    /// The messages proven, by their inventory id.
-    pub proven: Vec<i64>,
+    /// Too large for the target.
+    pub too_large: u64,
+    /// The largest message the target takes.
+    pub target_limit: u64,
+    /// Brought by an earlier run, gone from the source since, and no longer at the target.
+    pub lost: u64,
+    /// The messages proven: source folder, `UIDVALIDITY`, uid and the size the source lists.
+    pub proven: Vec<(String, u64, u64, u64)>,
 }
 
 impl Proof {
@@ -37,32 +45,39 @@ impl Proof {
             && self.discarded == 0
             && self.bad == 0
             && self.flags_differ == 0
+            && self.lost == 0
             && self.verified == self.expected
     }
 }
 
 struct Row {
     state: String,
+    account: String,
     sha: String,
     blob: String,
     flags: String,
 }
 
-fn rows(store: &Store) -> Result<HashMap<(i64, u64), Row>> {
+fn rows(store: &Store) -> Result<HashMap<Key, Row>> {
     let mut st = store
         .db()
         .prepare(
-            "SELECT message, uidvalidity, state, sha256, blob, flags FROM arrived WHERE state != 'open'",
+            "SELECT folder, uidvalidity, uid, state, account, sha256, blob, flags FROM arrived WHERE state != 'open'",
         )
         .map_err(sql)?;
     st.query_map([], |r| {
         Ok((
-            (r.get(0)?, r.get::<_, i64>(1)? as u64),
+            (
+                r.get(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+            ),
             Row {
-                state: r.get(2)?,
-                sha: r.get(3)?,
-                blob: r.get(4)?,
-                flags: r.get(5)?,
+                state: r.get(3)?,
+                account: r.get(4)?,
+                sha: r.get(5)?,
+                blob: r.get(6)?,
+                flags: r.get(7)?,
             },
         ))
     })
@@ -71,23 +86,73 @@ fn rows(store: &Store) -> Result<HashMap<(i64, u64), Row>> {
     .map_err(sql)
 }
 
+/// What an account holds, asked now.
+struct Listed {
+    there: Vec<Held>,
+    sha: HashMap<String, String>,
+    /// Blob ids that already stand for a source message.
+    used: HashSet<String>,
+}
+
+impl Listed {
+    fn of(t: &Target, a: &AccountId) -> Result<Listed> {
+        let there = held(&t.client, a, &every_email(&t.client, a)?)?;
+        let blobs: Vec<String> = there.iter().map(|h| h.blob.clone()).collect();
+        let sha = digests(&t.client, a, &blobs)?;
+        Ok(Listed {
+            there,
+            sha,
+            used: HashSet::new(),
+        })
+    }
+
+    fn free(&self, h: &Held, sha: &str) -> bool {
+        self.sha.get(&h.blob).is_some_and(|s| s == sha) && !self.used.contains(&h.blob)
+    }
+
+    /// Claims the email of this blob id, if its content is still the one brought.
+    fn claim_blob(&mut self, row: &Row) -> Option<usize> {
+        let i = self
+            .there
+            .iter()
+            .position(|h| h.blob == row.blob && self.free(h, &row.sha))?;
+        self.used.insert(row.blob.clone());
+        Some(i)
+    }
+}
+
 /// Asks every target account anew.
 pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
     store.db().execute_batch(SCHEMA).map_err(sql)?;
     let names: Vec<String> = work.accounts.iter().map(|a| a.name.clone()).collect();
     let t = Target::connect(job, &names)?;
     let rows = rows(store)?;
-    let mut proof = Proof::default();
+    let largest = largest_taken(job, &t.client);
+    let mut proof = Proof {
+        target_limit: largest,
+        ..Proof::default()
+    };
+    let now: HashSet<Key> = work.messages.iter().map(key).collect();
+    // Every message ever brought that the source no longer lists: `empty` or the owner took it from there.
+    let mut old: HashMap<&str, Vec<&Row>> = HashMap::new();
+    for (at, row) in &rows {
+        if row.state == "done" && !now.contains(at) {
+            old.entry(&row.account).or_default().push(row);
+        }
+    }
+    let mut listed: Vec<(String, Listed)> = Vec::new();
+    let mut unfound: Vec<&Row> = Vec::new();
     for (i, a) in t.accounts.iter().enumerate() {
         let mut items: Vec<(&Item, &Row)> = Vec::new();
         for item in work.messages.iter().filter(|m| m.account == i) {
-            match rows.get(&(item.message, item.uidvalidity)) {
+            match rows.get(&key(item)) {
                 Some(row) if row.state == "gone" => proof.vanished += 1,
                 Some(row) if row.state == "done" => {
                     proof.expected += 1;
                     proof.flags_differ += u64::from(carried(&item.flags) != row.flags);
                     items.push((item, row));
                 }
+                None if item.size > largest => proof.too_large += 1,
                 row => {
                     proof.expected += 1;
                     proof.bad += u64::from(row.is_some());
@@ -95,68 +160,124 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
                 }
             }
         }
-        if items.is_empty() {
+        let earlier = old.remove(t.names[i].as_str()).unwrap_or_default();
+        if items.is_empty() && earlier.is_empty() {
             continue;
         }
-        let there = held(&t.client, a, &every_email(&t.client, a)?)?;
-        let blobs: Vec<String> = there.iter().map(|h| h.blob.clone()).collect();
-        let sha = digests(&t.client, a, &blobs)?;
-        let folders = mail::folders(&t.client, a).map_err(target)?;
-        let discard: HashSet<&str> = folders
-            .list
-            .iter()
-            .filter(|f| matches!(f.role.as_deref(), Some("trash" | "junk")))
-            .map(|f| f.id.as_str())
-            .collect();
-        let by_blob: HashMap<&str, &Held> = there.iter().map(|h| (h.blob.as_str(), h)).collect();
-        let mut used: HashSet<&str> = HashSet::new();
-        let mut found: Vec<(&Item, Option<&Held>)> = Vec::new();
-        let mut later: Vec<(&Item, &Row)> = Vec::new();
-        // First each by the blob id it got; the digest confirms.
-        for (item, row) in items {
-            match by_blob
-                .get(row.blob.as_str())
-                .filter(|h| sha.get(&h.blob) == Some(&row.sha) && used.insert(&h.blob))
-            {
-                Some(h) => found.push((item, Some(*h))),
-                None => later.push((item, row)),
+        let mut account = Listed::of(&t, a)?;
+        prove(&t, a, work, &mut account, &items, &mut proof)?;
+        for row in earlier {
+            let found = account.claim_blob(row).is_some()
+                || account
+                    .there
+                    .iter()
+                    .find(|h| account.free(h, &row.sha))
+                    .map(|h| h.blob.clone())
+                    .is_some_and(|blob| account.used.insert(blob));
+            if !found {
+                unfound.push(row);
             }
         }
-        // Then by content, for what was copied and deleted since: one email for one message.
-        for (item, row) in later {
-            let wanted = mailbox_of(&folders, &target_key(work, item)?);
-            let free =
-                |h: &&Held| sha.get(&h.blob) == Some(&row.sha) && !used.contains(h.blob.as_str());
-            let one = there
-                .iter()
-                .find(|h| free(h) && wanted.as_ref().is_some_and(|w| h.mailboxes.contains(w)))
-                .or_else(|| {
-                    there
-                        .iter()
-                        .filter(free)
-                        .max_by_key(|h| h.mailboxes.iter().any(|m| !discard.contains(m.as_str())))
-                });
-            if let Some(h) = one {
-                used.insert(&h.blob);
+        listed.push((t.names[i].clone(), account));
+    }
+    // In accounts the work names no more.
+    for (name, earlier) in old {
+        match t.client.account(name) {
+            Ok(a) => {
+                let mut account = Listed::of(&t, &a)?;
+                unfound.extend(
+                    earlier
+                        .into_iter()
+                        .filter(|r| account.claim_blob(r).is_none()),
+                );
+                listed.push((name.to_owned(), account));
             }
-            found.push((item, one));
-        }
-        for (item, one) in found {
-            let Some(h) = one else {
-                proof.missing += 1;
-                continue;
-            };
-            let wanted = mailbox_of(&folders, &target_key(work, item)?);
-            if !wanted.is_some_and(|w| h.mailboxes.contains(&w)) {
-                if h.mailboxes.iter().all(|m| discard.contains(m.as_str())) {
-                    proof.discarded += 1;
-                    continue;
-                }
-                proof.misplaced += 1;
-            }
-            proof.verified += 1;
-            proof.proven.push(item.message);
+            Err(_) => unfound.extend(earlier),
         }
     }
+    // `place` may have moved one into another account, where it has another blob id.
+    for row in unfound {
+        let found = listed.iter_mut().find_map(|(_, account)| {
+            let blob = account
+                .there
+                .iter()
+                .find(|h| account.free(h, &row.sha))?
+                .blob
+                .clone();
+            Some(account.used.insert(blob))
+        });
+        proof.lost += u64::from(found.is_none());
+    }
     Ok(proof)
+}
+
+/// Matches the messages of one account with its emails, one for one.
+fn prove(
+    t: &Target,
+    a: &AccountId,
+    work: &Work,
+    account: &mut Listed,
+    items: &[(&Item, &Row)],
+    proof: &mut Proof,
+) -> Result<()> {
+    let folders = mail::folders(&t.client, a).map_err(target)?;
+    let discard: HashSet<&str> = folders
+        .list
+        .iter()
+        .filter(|f| matches!(f.role.as_deref(), Some("trash" | "junk")))
+        .map(|f| f.id.as_str())
+        .collect();
+    let mut found: Vec<(&Item, Option<usize>)> = Vec::new();
+    let mut later: Vec<(&Item, &Row)> = Vec::new();
+    // First each by the blob id it got; the digest confirms.
+    for &(item, row) in items {
+        match account.claim_blob(row) {
+            Some(i) => found.push((item, Some(i))),
+            None => later.push((item, row)),
+        }
+    }
+    // Then by content, for what was copied and deleted since.
+    for (item, row) in later {
+        let wanted = mailbox_of(&folders, &target_key(work, item)?);
+        let free = |i: &usize| account.free(&account.there[*i], &row.sha);
+        let held = &account.there;
+        let one = (0..held.len())
+            .find(|i| {
+                free(i)
+                    && wanted
+                        .as_ref()
+                        .is_some_and(|w| held[*i].mailboxes.contains(w))
+            })
+            .or_else(|| {
+                (0..held.len()).filter(free).max_by_key(|i| {
+                    held[*i]
+                        .mailboxes
+                        .iter()
+                        .any(|m| !discard.contains(m.as_str()))
+                })
+            });
+        if let Some(i) = one {
+            account.used.insert(account.there[i].blob.clone());
+        }
+        found.push((item, one));
+    }
+    for (item, one) in found {
+        let Some(h) = one.map(|i| &account.there[i]) else {
+            proof.missing += 1;
+            continue;
+        };
+        let wanted = mailbox_of(&folders, &target_key(work, item)?);
+        if !wanted.is_some_and(|w| h.mailboxes.contains(&w)) {
+            if h.mailboxes.iter().all(|m| discard.contains(m.as_str())) {
+                proof.discarded += 1;
+                continue;
+            }
+            proof.misplaced += 1;
+        }
+        proof.verified += 1;
+        proof
+            .proven
+            .push((item.folder.clone(), item.uidvalidity, item.uid, item.size));
+    }
+    Ok(())
 }

@@ -6,7 +6,7 @@
 use super::resume::taken_over;
 use super::target::{Target, digests, every_email, target};
 use super::{
-    BATCH_BYTES, BATCH_MESSAGES, BUDGET, Item, LONGEST_WAIT, Summary, Work, carried, keywords, sql,
+    BATCH_BYTES, BATCH_MESSAGES, BUDGET, Key, LONGEST_WAIT, Summary, carried, key, keywords, sql,
     target_key, utc,
 };
 use crate::error::{Error, Result};
@@ -14,6 +14,7 @@ use crate::headers;
 use crate::imap::{Connection, Options};
 use crate::inventory::Store;
 use crate::job::Job;
+use crate::sorting::{Item, Work};
 use crate::stage;
 use cmll::{AccountId, Client, Value, mail};
 use rusqlite::params;
@@ -142,7 +143,7 @@ pub(super) fn import(
     name: &str,
     mailboxes: &HashMap<String, String>,
     messages: &[&Message],
-    listed: &HashSet<(i64, u64)>,
+    listed: &HashSet<Key>,
     summary: &mut Summary,
 ) -> Result<()> {
     let client = &t.client;
@@ -169,17 +170,18 @@ pub(super) fn import(
     for (m, blob) in messages.iter().zip(&blobs) {
         let mailbox = &mailboxes[&m.target];
         tx.execute(
-            "INSERT OR REPLACE INTO arrived(message, state, sha256, account, target, mailbox, since, size, uidvalidity, flags, received)
-             VALUES(?1, 'open', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT OR REPLACE INTO arrived(folder, uidvalidity, uid, state, sha256, account, target, mailbox, since, size, flags, received)
+             VALUES(?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
-                m.item.message,
+                m.item.folder,
+                m.item.uidvalidity as i64,
+                m.item.uid as i64,
                 m.sha,
                 name,
                 m.target,
                 mailbox,
                 since,
                 m.raw.len() as i64,
-                m.item.uidvalidity as i64,
                 carried(&m.flags),
                 m.item.received.unwrap_or(0),
             ],
@@ -209,8 +211,13 @@ pub(super) fn import(
     for m in messages {
         if let Some(blob) = blob_of(m) {
             tx.execute(
-                "UPDATE arrived SET blob = ?3 WHERE message = ?1 AND uidvalidity = ?2",
-                params![m.item.message, m.item.uidvalidity as i64, blob],
+                "UPDATE arrived SET blob = ?4 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                params![
+                    m.item.folder,
+                    m.item.uidvalidity as i64,
+                    m.item.uid as i64,
+                    blob
+                ],
             )
             .map_err(sql)?;
         }
@@ -253,8 +260,8 @@ pub(super) fn import(
     for m in messages {
         let Some(blob) = blob_of(m) else {
             tx.execute(
-                "DELETE FROM arrived WHERE message = ?1 AND uidvalidity = ?2",
-                params![m.item.message, m.item.uidvalidity as i64],
+                "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                params![m.item.folder, m.item.uidvalidity as i64, m.item.uid as i64],
             )
             .map_err(sql)?;
             summary.refused += 1;
@@ -273,13 +280,8 @@ pub(super) fn import(
         });
         let id = email.and_then(|e| e["id"].as_str()).unwrap_or_default();
         tx.execute(
-            "UPDATE arrived SET state = ?3, email = ?4 WHERE message = ?1 AND uidvalidity = ?2",
-            params![
-                m.item.message,
-                m.item.uidvalidity as i64,
-                if proven { "done" } else { "bad" },
-                id
-            ],
+            "UPDATE arrived SET state = ?4, email = ?5 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+            params![m.item.folder, m.item.uidvalidity as i64, m.item.uid as i64, if proven { "done" } else { "bad" }, id],
         )
         .map_err(sql)?;
         if proven {
@@ -341,13 +343,9 @@ pub(super) fn transfer(
         .ok_or_else(|| Error::Config("source.password is required".into()))?
         .resolve()?;
     let budget = Budget::new();
-    let mut vanished: Vec<(i64, u64)> = Vec::new();
+    let mut vanished: Vec<Key> = Vec::new();
     let (send, receive) = mpsc::channel::<Batch>();
-    let listed: HashSet<(i64, u64)> = work
-        .messages
-        .iter()
-        .map(|i| (i.message, i.uidvalidity))
-        .collect();
+    let listed: HashSet<Key> = work.messages.iter().map(key).collect();
     let adopted_before = summary.adopted;
     let too_large = summary.refused;
     let gone = &mut vanished;
@@ -391,12 +389,12 @@ pub(super) fn transfer(
         imported.and(read)
     });
     summary.read_time += read_time;
-    for (message, uidvalidity) in &vanished {
+    for (folder, uidvalidity, uid) in &vanished {
         store
             .db()
             .execute(
-                "INSERT OR REPLACE INTO arrived(message, state, uidvalidity) VALUES(?1, 'gone', ?2)",
-                params![message, *uidvalidity as i64],
+                "INSERT OR REPLACE INTO arrived(folder, uidvalidity, uid, state) VALUES(?1, ?2, ?3, 'gone')",
+                params![folder, *uidvalidity as i64, *uid as i64],
             )
             .map_err(sql)?;
     }
@@ -414,7 +412,7 @@ pub(super) fn read_source(
     todo: &[&Item],
     budget: &Budget,
     send: &mpsc::Sender<Batch>,
-    vanished: &mut Vec<(i64, u64)>,
+    vanished: &mut Vec<Key>,
     spent: &mut Duration,
 ) -> Result<()> {
     let mut examined: Option<&str> = None;
@@ -449,7 +447,7 @@ pub(super) fn read_source(
         let mut messages = Vec::with_capacity(part.len());
         let mut answered = HashSet::new();
         let started = Instant::now();
-        conn.bodies(&crate::fetch::uid_set(&uids), &mut |m| {
+        conn.bodies(&crate::imap::client::uid_set(&uids), &mut |m| {
             let Some(item) = wanted.get(&m.uid) else {
                 return Ok(());
             };
@@ -476,7 +474,7 @@ pub(super) fn read_source(
         *spent += started.elapsed();
         for item in part {
             if !answered.contains(&item.uid) {
-                vanished.push((item.message, item.uidvalidity));
+                vanished.push(key(item));
             }
         }
         if send.send(Batch { messages, held }).is_err() {

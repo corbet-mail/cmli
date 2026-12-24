@@ -101,14 +101,18 @@ fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut 
             receipt::Folder {
                 name: "INBOX".into(),
                 uidvalidity: 1000,
+                gm_msgids: Default::default(),
                 messages: vec![(1, sizes.0), (2, sizes.1), (3, sizes.2)],
             },
             receipt::Folder {
                 name: "Receipts".into(),
                 uidvalidity: 1000,
+                gm_msgids: Default::default(),
                 messages: vec![(1, sizes.3)],
             },
         ],
+        target_limit: None,
+        too_large: 0,
     };
     mutate_receipt(&mut r);
     r.write(&job.receipt_path().unwrap()).unwrap();

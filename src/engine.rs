@@ -14,13 +14,11 @@
 //! * everything the child prints is shown with the job's secrets masked.
 
 use crate::error::{Error, Result};
-use crate::fetch;
 use crate::imap::client::{Refusal, classify};
 use crate::inventory::Store;
 use crate::job::{Job, SourceKind};
 use crate::secret::Secret;
 use crate::sorting::Table;
-use crate::stage::Staging;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -151,24 +149,6 @@ pub fn import_invocation(job: &Job, dry_run: bool) -> Result<Invocation> {
         program: job.engine.program.clone(),
         args,
         password,
-    })
-}
-
-/// The import step of a sorted run: the staging tree into the archive. It is the same engine, reading a
-/// Maildir++ tree that this tool wrote, so the sorter's decision is made before the engine sees a message.
-pub fn staged_import_invocation(job: &Job, dry_run: bool) -> Result<Invocation> {
-    let mut args: Vec<OsString> = Vec::new();
-    push(&mut args, &["import", "maildir"]);
-    if dry_run {
-        push(&mut args, &["--dry-run"]);
-    }
-    args.push(job.staging()?.into());
-    args.push(job.archive()?.path.clone().into());
-    Ok(Invocation {
-        step: Step::Import,
-        program: job.engine.program.clone(),
-        args,
-        password: None,
     })
 }
 
@@ -370,10 +350,6 @@ pub struct RunReport {
     pub exported: bool,
     /// Steps not run, with the reason.
     pub skipped: Vec<String>,
-    /// A sorted run: what was fetched from the source into the staging tree.
-    pub fetched: Option<fetch::FetchReport>,
-    /// A sorted run: what is still to be fetched (shown by a dry run).
-    pub plan: Option<fetch::Plan>,
     /// Things the person running it should know.
     pub notes: Vec<String>,
 }
@@ -386,13 +362,10 @@ pub fn run(job: &Job, opts: &RunOptions, out: &mut dyn Write) -> Result<RunRepor
                 .into(),
         ));
     }
-    if let Some(sorting) = &job.sorting {
-        sorting.one_account("run")?;
-        let imap = crate::imap::Options {
-            allow_cleartext: job.source.allow_cleartext,
-            ..crate::imap::Options::default()
-        };
-        return run_sorted(job, opts, imap, out);
+    if job.sorting.is_some() {
+        return Err(Error::Config(
+            "a job with a sorting table is run by `direct`, without this engine".into(),
+        ));
     }
     preflight(job)?;
     // Both secrets are read before anything starts, so a missing one fails now and not after hours.
@@ -467,92 +440,6 @@ pub(crate) fn check_outcomes(store: &Store, table: &Table) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-/// A run that follows the sorter: fetch only the messages it kept into the staging tree, then the engine's
-/// import of that tree and its export to the target. Every step can be repeated.
-pub fn run_sorted(
-    job: &Job,
-    opts: &RunOptions,
-    imap: crate::imap::Options,
-    out: &mut dyn Write,
-) -> Result<RunReport> {
-    if job.source.kind != SourceKind::Imap {
-        return Err(Error::Config(
-            "a sorted run reads an IMAP source; a Takeout or Maildir tree is not supported by it yet".into(),
-        ));
-    }
-    preflight(job)?;
-    let sorting = job.sorting()?;
-    let table = Table::for_job(sorting)?;
-    let mut store = Store::open_existing_rw(job.inventory_path()?)?;
-    check_outcomes(&store, &table)?;
-    let staging_path = job.staging()?;
-    let staging = Staging::at(&staging_path);
-    let plan = fetch::plan(&store, &staging)?;
-    if plan.moved > 0 {
-        return Err(Error::Refused(format!(
-            "{} messages were fetched into another folder than the sorting table now names. They are at the target \
-             already and a run does not move mail there: change the table back, or move them at the target by hand",
-            plan.moved
-        )));
-    }
-    let mut report = RunReport::default();
-    let review: i64 = store
-        .db()
-        .query_row(
-            "SELECT COUNT(*) FROM outcomes WHERE kind = 'review'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| Error::Io(format!("the inventory: {e}")))?;
-    if review > 0 {
-        report.notes.push(format!(
-            "{review} messages wait in review: nothing is fetched or imported for them"
-        ));
-    }
-    // Both secrets are read before anything starts, so a missing one fails now and not after hours.
-    let import = staged_import_invocation(job, opts.dry_run)?;
-    let export = export_invocation(job, opts.dry_run)?;
-    job.source
-        .password
-        .as_ref()
-        .ok_or_else(|| Error::Config("source.password is required".into()))?
-        .resolve()?;
-    let secrets: Vec<&str> = export.password.iter().map(|p| p.expose()).collect();
-
-    if opts.dry_run {
-        report.skipped.push(format!(
-            "fetch: {} messages ({} bytes) would be read into {}, {} are already there",
-            plan.todo,
-            plan.todo_bytes,
-            staging_path.display(),
-            plan.done
-        ));
-        report.skipped.push(format!("import: {}", import.display()));
-        report.skipped.push(format!("export: {}", export.display()));
-        report.plan = Some(plan);
-        return Ok(report);
-    }
-
-    let staging = Staging::open(&staging_path)?;
-    let fetched = fetch::run(job, &mut store, &plan, &staging, imap, out)?;
-    if fetched.vanished > 0 {
-        report.notes.push(format!(
-            "{} kept messages were no longer at the source when they were asked for; run the survey and sort again to account for them",
-            fetched.vanished
-        ));
-    }
-    report.fetched = Some(fetched);
-    drop(store);
-
-    let _ = writeln!(out, "import: {}", import.display());
-    judge(&import, &execute(&import, &secrets, out)?)?;
-    report.imported = true;
-    let _ = writeln!(out, "export: {}", export.display());
-    judge(&export, &execute(&export, &secrets, out)?)?;
-    report.exported = true;
-    Ok(report)
 }
 
 fn preflight(job: &Job) -> Result<()> {

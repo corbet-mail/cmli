@@ -3,9 +3,10 @@
 
 //! The mail server that receives: signing in, folders, listings.
 
-use super::{Item, Work, hex};
+use super::hex;
 use crate::error::{Error, Result};
 use crate::job::Job;
+use crate::sorting::{Item, Work};
 use cmll::{AccountId, Client, Login, Secret, Set, Value, mail};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};

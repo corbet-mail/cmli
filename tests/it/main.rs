@@ -14,7 +14,6 @@ mod engine;
 mod extract;
 mod fake_imap;
 mod fake_jmap;
-mod fetch;
 mod inventory;
 #[cfg(unix)]
 mod real;

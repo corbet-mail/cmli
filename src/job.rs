@@ -182,10 +182,6 @@ pub struct Place {
 pub struct Archive {
     /// The engine's working file: a full local copy of the source mail. Stays until the owner removes it.
     pub path: PathBuf,
-    /// Where a sorted run puts the mail it fetched, laid out as a Maildir++ tree for the engine to read.
-    /// Defaults to the archive's path with `.maildir` added. It stays until the owner removes it, and the
-    /// engine records its path: the path must not change between runs.
-    pub staging: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -371,16 +367,6 @@ impl Job {
         })
     }
 
-    /// The folder a sorted run fetches into.
-    pub fn staging(&self) -> Result<PathBuf> {
-        let archive = self.archive()?;
-        Ok(archive.staging.clone().unwrap_or_else(|| {
-            let mut name = archive.path.clone().into_os_string();
-            name.push(".maildir");
-            PathBuf::from(name)
-        }))
-    }
-
     /// The `[sorting]` table, for the commands that sort.
     pub fn sorting(&self) -> Result<&Sorting> {
         self.sorting.as_ref().ok_or_else(|| {
@@ -408,7 +394,12 @@ impl Job {
         match &self.receipt.path {
             Some(path) => Ok(path.clone()),
             None => {
-                let mut name = self.archive()?.path.as_os_str().to_owned();
+                // Beside the archive; a sorted job needs none, so there beside the inventory.
+                let beside = match &self.archive {
+                    None if self.sorting.is_some() => self.inventory_path()?,
+                    _ => &self.archive()?.path,
+                };
+                let mut name = beside.as_os_str().to_owned();
                 name.push(".receipt.json");
                 Ok(PathBuf::from(name))
             }

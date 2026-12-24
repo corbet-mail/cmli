@@ -4,10 +4,11 @@
 //! What a run would do, and what it refuses before anything is read.
 
 use super::target::{Target, mailbox_of, target, target_key};
-use super::{Item, SCHEMA, Work, handled, sql};
+use super::{SCHEMA, handled, key, sql};
 use crate::error::{Error, Result};
 use crate::inventory::Store;
 use crate::job::Job;
+use crate::sorting::{Item, Work};
 use cmll::{AccountId, Client, mail};
 
 /// What a run would do in one account.
@@ -149,7 +150,7 @@ pub fn plan(job: &Job, store: &Store, work: &Work) -> Result<Plan> {
     let todo: Vec<&Item> = work
         .messages
         .iter()
-        .filter(|i| !done.contains(&(i.message, i.uidvalidity)))
+        .filter(|i| !done.contains(&key(i)))
         .collect();
     plan_for(job, &t, work, &todo)
 }

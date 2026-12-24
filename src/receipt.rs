@@ -6,6 +6,7 @@
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,12 @@ pub struct Receipt {
     pub source: Place,
     pub target: Place,
     pub folders: Vec<Folder>,
+    /// The largest message the target accepts, as `verify` knew it.
+    #[serde(default)]
+    pub target_limit: Option<u64>,
+    /// Source messages larger than that. They are in no folder list here, so `empty` never touches them.
+    #[serde(default)]
+    pub too_large: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +41,9 @@ pub struct Folder {
     pub uidvalidity: u64,
     /// `[uid, size]` of every message proven to be at the target.
     pub messages: Vec<(u64, u64)>,
+    /// Gmail: `X-GM-MSGID` by uid. A receipt without them cannot empty a Gmail source.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gm_msgids: BTreeMap<u64, u64>,
 }
 
 pub fn now() -> u64 {
@@ -109,7 +119,10 @@ mod tests {
                 name: "INBOX".into(),
                 uidvalidity: 7,
                 messages: vec![(1, 100), (2, 200)],
+                gm_msgids: BTreeMap::new(),
             }],
+            target_limit: None,
+            too_large: 0,
         }
     }
 

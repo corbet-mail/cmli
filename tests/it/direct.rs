@@ -7,10 +7,11 @@
 use crate::stalwart::{self, DOMAIN, Server};
 use crate::support::TempDir;
 use base64::Engine as _;
-use cmli::direct::{self, AccountWork, Item, Summary, Work};
+use cmli::direct::{self, Summary};
 use cmli::imap::client::Options;
 use cmli::inventory::Store;
 use cmli::job::Job;
+use cmli::sorting::{AccountWork, Item, Work};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -323,6 +324,7 @@ fn work(specs: &[Spec], source: &[AtSource], accounts: usize) -> Work {
                 account: s.account,
                 target: if s.role { 0 } else { s.target },
                 role: s.role.then(|| ROLES[s.target].to_owned()),
+                ..Item::default()
             }
         })
         .collect();
@@ -334,6 +336,7 @@ fn work(specs: &[Spec], source: &[AtSource], accounts: usize) -> Work {
             })
             .collect(),
         messages,
+        ..Work::default()
     }
 }
 
@@ -969,11 +972,12 @@ fn what_an_interruption_and_a_later_change_leave_is_put_right() {
     assert_eq!(proof.misplaced, moved);
 
     // A source that numbers its messages anew brings nothing twice.
-    let mut renumbered = unnamed.clone();
-    for item in &mut renumbered.messages {
-        item.message += 1000;
-    }
-    let (summary, done) = world.run(&through, "lost", &renumbered);
+    // What the inventory holds is as if written under an older numbering.
+    rusqlite::Connection::open(world.dir.path().join("lost"))
+        .unwrap()
+        .execute("UPDATE arrived SET uidvalidity = uidvalidity + 1", [])
+        .unwrap();
+    let (summary, done) = world.run(&through, "lost", &unnamed);
     done.unwrap();
     assert_eq!((summary.imported, summary.adopted), (0, 14), "{summary:?}");
     assert_eq!(jmap.everything(accounts).values().sum::<usize>(), 14);

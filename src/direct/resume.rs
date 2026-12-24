@@ -8,17 +8,19 @@
 
 use super::target::{Held, Target, digests, every_email, held, target};
 use super::transfer::Message;
-use super::{Item, sql, utc};
+use super::{Key, key, sql, utc};
 use crate::error::{Error, Result};
 use crate::inventory::Store;
+use crate::sorting::{Item, Work};
 use cmll::AccountId;
 use rusqlite::params;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// One message that was about to be imported.
 struct Open {
-    message: i64,
+    folder: String,
     uidvalidity: i64,
+    uid: i64,
     account: String,
     mailbox: String,
     since: String,
@@ -41,21 +43,22 @@ pub(super) fn resume(store: &mut Store, t: &Target) -> Result<u64> {
         let mut st = store
             .db()
             .prepare(
-                "SELECT message, uidvalidity, account, mailbox, since, sha256, size, received, blob
+                "SELECT folder, uidvalidity, uid, account, mailbox, since, sha256, size, received, blob
                  FROM arrived WHERE state = 'open'",
             )
             .map_err(sql)?;
         st.query_map([], |r| {
             Ok(Open {
-                message: r.get(0)?,
+                folder: r.get(0)?,
                 uidvalidity: r.get(1)?,
-                account: r.get(2)?,
-                mailbox: r.get(3)?,
-                since: r.get(4)?,
-                sha: r.get(5)?,
-                size: r.get::<_, i64>(6)?.max(0) as u64,
-                received: r.get(7)?,
-                blob: r.get(8)?,
+                uid: r.get(2)?,
+                account: r.get(3)?,
+                mailbox: r.get(4)?,
+                since: r.get(5)?,
+                sha: r.get(6)?,
+                size: r.get::<_, i64>(7)?.max(0) as u64,
+                received: r.get(8)?,
+                blob: r.get(9)?,
             })
         })
         .map_err(sql)?
@@ -140,16 +143,16 @@ fn resume_account(store: &mut Store, t: &Target, name: &str, rows: &[&Open]) -> 
         match found {
             Some(h) => {
                 tx.execute(
-                    "UPDATE arrived SET state = 'done', email = ?3, blob = ?4 WHERE message = ?1 AND uidvalidity = ?2",
-                    params![o.message, o.uidvalidity, h.email, h.blob],
+                    "UPDATE arrived SET state = 'done', email = ?4, blob = ?5 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                    params![o.folder, o.uidvalidity, o.uid, h.email, h.blob],
                 )
                 .map_err(sql)?;
                 adopted += 1;
             }
             None => {
                 tx.execute(
-                    "DELETE FROM arrived WHERE message = ?1 AND uidvalidity = ?2",
-                    params![o.message, o.uidvalidity],
+                    "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                    params![o.folder, o.uidvalidity, o.uid],
                 )
                 .map_err(sql)?;
             }
@@ -166,6 +169,95 @@ fn made_since(t: &Target, a: &AccountId, state: &str) -> Result<Vec<String>> {
         Err(cmll::Error::Method(_)) => every_email(&t.client, a),
         Err(e) => Err(target(e)),
     }
+}
+
+/// A proven message of the work whose content left its account: moved or copied within the job's accounts it
+/// is followed, gone altogether it is forgotten here and so brought again (the source still has it).
+pub(super) fn missing(store: &mut Store, t: &Target, work: &Work) -> Result<u64> {
+    let done: HashMap<Key, (String, String, String)> = {
+        let mut st = store
+            .db()
+            .prepare(
+                "SELECT folder, uidvalidity, uid, account, sha256, blob FROM arrived WHERE state = 'done'",
+            )
+            .map_err(sql)?;
+        st.query_map([], |r| {
+            Ok((
+                (
+                    r.get(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                ),
+                (r.get(3)?, r.get(4)?, r.get(5)?),
+            ))
+        })
+        .map_err(sql)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(sql)?
+    };
+    let current: Vec<(&Item, &(String, String, String))> = work
+        .messages
+        .iter()
+        .filter_map(|m| Some((m, done.get(&key(m))?)))
+        .collect();
+    if current.is_empty() {
+        return Ok(0);
+    }
+    let mut listed: Vec<(&str, Vec<Held>)> = Vec::new();
+    for (name, a) in t.names.iter().zip(&t.accounts) {
+        listed.push((name, held(&t.client, a, &every_email(&t.client, a)?)?));
+    }
+    let there: HashSet<&str> = listed
+        .iter()
+        .flat_map(|(_, l)| l.iter().map(|h| h.blob.as_str()))
+        .collect();
+    let gone: Vec<_> = current
+        .iter()
+        .filter(|(_, (_, _, blob))| !there.contains(blob.as_str()))
+        .collect();
+    if gone.is_empty() {
+        return Ok(0);
+    }
+    // Where else the content may be: every email that stands for no message yet.
+    let mut used: HashSet<String> = done.values().map(|d| d.2.clone()).collect();
+    let mut free: Vec<(&str, String, String)> = Vec::new();
+    for ((name, list), a) in listed.iter().zip(&t.accounts) {
+        let blobs: Vec<String> = list
+            .iter()
+            .filter(|h| !used.contains(&h.blob))
+            .map(|h| h.blob.clone())
+            .collect();
+        for (blob, sha) in digests(&t.client, a, &blobs)? {
+            free.push((name, blob, sha));
+        }
+    }
+    let mut forgotten = 0;
+    let tx = store.db_mut().transaction().map_err(sql)?;
+    for (item, (_, sha, _)) in gone {
+        match free
+            .iter()
+            .find(|(_, blob, s)| s == sha && !used.contains(blob))
+        {
+            Some((account, blob, _)) => {
+                used.insert(blob.clone());
+                tx.execute(
+                    "UPDATE arrived SET account = ?4, blob = ?5 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                    params![item.folder, item.uidvalidity as i64, item.uid as i64, account, blob],
+                )
+                .map_err(sql)?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                    params![item.folder, item.uidvalidity as i64, item.uid as i64],
+                )
+                .map_err(sql)?;
+                forgotten += 1;
+            }
+        }
+    }
+    tx.commit().map_err(sql)?;
+    Ok(forgotten)
 }
 
 /// Writes down what the accounts of this run hold before anything is imported.
@@ -196,34 +288,42 @@ pub(super) fn snapshot(store: &mut Store, t: &Target, todo: &[&Item]) -> Result<
 /// again: a proven row that no message of the work has any more is taken over by one with the same content.
 pub(super) fn taken_over(
     store: &Store,
-    listed: &HashSet<(i64, u64)>,
+    listed: &HashSet<Key>,
     account: &str,
     m: &Message,
 ) -> Result<bool> {
     let mut st = store
         .db()
         .prepare_cached(
-            "SELECT message, uidvalidity FROM arrived WHERE state = 'done' AND sha256 = ?1 AND account = ?2 AND target = ?3",
+            "SELECT folder, uidvalidity, uid FROM arrived WHERE state = 'done' AND sha256 = ?1 AND account = ?2 AND target = ?3",
         )
         .map_err(sql)?;
-    let rows: Vec<(i64, i64)> = st
+    let rows: Vec<Key> = st
         .query_map(params![m.sha, account, m.target], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok((
+                r.get(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+            ))
         })
         .map_err(sql)?
         .collect::<std::result::Result<_, _>>()
         .map_err(sql)?;
-    let Some((message, uidvalidity)) = rows
-        .into_iter()
-        .find(|(message, v)| !listed.contains(&(*message, *v as u64)))
-    else {
+    let Some(old) = rows.into_iter().find(|row| !listed.contains(row)) else {
         return Ok(false);
     };
     store
         .db()
         .execute(
-            "UPDATE arrived SET message = ?3, uidvalidity = ?4 WHERE message = ?1 AND uidvalidity = ?2",
-            params![message, uidvalidity, m.item.message, m.item.uidvalidity as i64],
+            "UPDATE arrived SET folder = ?4, uidvalidity = ?5, uid = ?6 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+            params![
+                old.0,
+                old.1 as i64,
+                old.2 as i64,
+                m.item.folder,
+                m.item.uidvalidity as i64,
+                m.item.uid as i64
+            ],
         )
         .map_err(sql)?;
     Ok(true)

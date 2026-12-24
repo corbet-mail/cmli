@@ -1,0 +1,267 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! What `cmli run` and `cmli verify` do for a job with a sorting table: survey what is new, sort, and then
+//! import or prove. No command acts on a decision an earlier one stored.
+
+use super::{Plan, Proof, Summary, plan};
+use crate::error::{Error, Result};
+use crate::imap::Options;
+use crate::inventory::Store;
+use crate::job::{Job, SourceKind};
+use crate::receipt::{self, Receipt};
+use crate::sorting::{self, Table, Work};
+use crate::survey;
+use crate::verify::{Report, note};
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+
+/// Surveys and sorts. `record` keeps the outcomes in the inventory, for `report`.
+fn sorted(job: &Job, opts: Options, record: bool) -> Result<(Store, Work, Vec<String>)> {
+    if job.source.kind != SourceKind::Imap {
+        return Err(Error::Config(
+            "a sorted run reads an IMAP source; a Takeout or Maildir tree is not supported by it yet"
+                .into(),
+        ));
+    }
+    let path = job.inventory_path()?;
+    survey::run_with(job, opts)?;
+    let table = Table::for_job(job.sorting()?)?;
+    let limits = job.sort_limits();
+    let mut store = Store::open_existing_rw(path)?;
+    let warnings = if record {
+        sorting::record(&mut store, &table, &limits)?.warnings
+    } else {
+        Vec::new()
+    };
+    let work = sorting::work(&store, &table, &limits)?;
+    Ok((store, work, warnings))
+}
+
+pub fn run(job: &Job, dry_run: bool, opts: Options, out: &mut dyn Write) -> Result<()> {
+    let (mut store, work, warnings) = sorted(job, opts.clone(), true)?;
+    let bytes: u64 = work.messages.iter().map(|m| m.size).sum();
+    let _ = writeln!(
+        out,
+        "the table brings {} messages ({}), leaves {} at the source and holds {} in review",
+        work.messages.len(),
+        survey::human(bytes),
+        work.left,
+        work.review
+    );
+    for warning in warnings {
+        let _ = writeln!(out, "note: {warning}");
+    }
+    if dry_run {
+        let planned = plan(job, &store, &work)?;
+        let _ = write!(out, "{}", render(&planned));
+        return Ok(());
+    }
+    let mut summary = Summary::default();
+    let done = super::run(job, &mut store, &work, opts, out, &mut summary);
+    let _ = write!(out, "{}", report(&summary));
+    done?;
+    let open = summary.refused + summary.bad + summary.left_to_do;
+    if open > 0 {
+        return Err(Error::Mismatch(format!(
+            "{open} messages did not arrive as they should"
+        )));
+    }
+    Ok(())
+}
+
+fn render(p: &Plan) -> String {
+    use std::fmt::Write;
+    let mut s = String::from("still to bring:\n");
+    for a in &p.accounts {
+        let limit = a
+            .max_mailboxes
+            .map_or(String::new(), |n| format!(" of at most {n}"));
+        let _ = writeln!(
+            s,
+            "  {}: {} messages ({}), largest {}; {} folders there, {} to make{limit}",
+            a.name,
+            a.messages,
+            survey::human(a.bytes),
+            survey::human(a.largest),
+            a.folders_there,
+            a.folders_new.len()
+        );
+        if a.too_large > 0 {
+            let _ = writeln!(s, "    {} too large for the target: they stay", a.too_large);
+        }
+    }
+    if let Some(days) = p.source_days {
+        let _ = writeln!(s, "days at the source's daily limit: {days}");
+    }
+    s
+}
+
+fn report(r: &Summary) -> String {
+    use std::fmt::Write;
+    let mut s = format!(
+        "arrived: {} ({} in this run, {} found from an interrupted one)\n",
+        r.arrived, r.imported, r.adopted
+    );
+    for (n, label) in [
+        (r.left_to_do, "still to bring: run again"),
+        (r.refused, "refused by the target or too large for it"),
+        (r.bad, "arrived otherwise than they were sent"),
+        (r.vanished, "gone from the source when they were asked for"),
+        (
+            r.flags_carried,
+            "keywords changed at the source and carried over",
+        ),
+        (
+            r.restored,
+            "deleted at the target since they arrived: brought again",
+        ),
+        (
+            r.elsewhere,
+            "brought earlier to another folder than the table names now: `place` moves them",
+        ),
+    ] {
+        if n > 0 {
+            let _ = writeln!(s, "  {n}: {label}");
+        }
+    }
+    for (keyword, n) in &r.not_carried {
+        let _ = writeln!(s, "  keyword not carried: {keyword} ({n})");
+    }
+    s
+}
+
+/// The `X-GM-MSGID` of each uid of a Gmail source, by folder, as this survey read them.
+fn gm_msgids(store: &Store) -> Result<HashMap<(String, u64), u64>> {
+    let sql = |e: rusqlite::Error| Error::Io(format!("the inventory: {e}"));
+    let mut st = store
+        .db()
+        .prepare(
+            "SELECT f.name, m.uid, m.gm_msgid FROM messages m JOIN folders f ON f.id = m.folder
+             WHERE m.gm_msgid IS NOT NULL",
+        )
+        .map_err(sql)?;
+    let rows = st
+        .query_map([], |r| {
+            Ok((
+                (r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64),
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(sql)?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (at, id) = row.map_err(sql)?;
+        if let Ok(id) = id.parse() {
+            out.insert(at, id);
+        }
+    }
+    Ok(out)
+}
+
+/// One entry per source folder, under the numbering uid and content were read with.
+fn folders(
+    proven: Vec<(String, u64, u64, u64)>,
+    gm: &HashMap<(String, u64), u64>,
+) -> Result<Vec<receipt::Folder>> {
+    let mut out: BTreeMap<String, receipt::Folder> = BTreeMap::new();
+    for (name, uidvalidity, uid, size) in proven {
+        let folder = out.entry(name.clone()).or_insert_with(|| receipt::Folder {
+            name: name.clone(),
+            uidvalidity,
+            messages: Vec::new(),
+            gm_msgids: BTreeMap::new(),
+        });
+        if folder.uidvalidity != uidvalidity {
+            return Err(Error::Refused(
+                "a source folder was read under two numberings: run verify again".into(),
+            ));
+        }
+        folder.messages.push((uid, size));
+        match gm.get(&(name, uid)) {
+            Some(id) => {
+                folder.gm_msgids.insert(uid, *id);
+            }
+            // A Gmail receipt names every message by Google's id too, or it is none.
+            None if !gm.is_empty() => {
+                return Err(Error::Refused(
+                    "a message of a Gmail source has no X-GM-MSGID: no receipt".into(),
+                ));
+            }
+            None => {}
+        }
+    }
+    for folder in out.values_mut() {
+        folder.messages.sort_unstable();
+    }
+    Ok(out.into_values().collect())
+}
+
+pub fn verify(job: &Job, opts: Options) -> Result<Report> {
+    let path = job.receipt_path()?;
+    // An older receipt does not outlive a check that does not succeed.
+    Receipt::discard(&path);
+    let (store, work, _) = sorted(job, opts, false)?;
+    let proof = super::verify(job, &store, &work)?;
+    let mut out = as_report(&proof, &work);
+    if !out.ok() {
+        return Ok(out);
+    }
+    let gm = gm_msgids(&store)?;
+    let target = job.target()?;
+    Receipt {
+        version: receipt::VERSION,
+        created: receipt::now(),
+        source: receipt::Place {
+            url: job.source.url.clone().unwrap_or_default(),
+            who: job.source.user.clone().unwrap_or_default(),
+        },
+        target: receipt::Place {
+            url: target.url.clone(),
+            who: target.account.clone(),
+        },
+        folders: folders(proof.proven, &gm)?,
+        target_limit: Some(proof.target_limit),
+        too_large: proof.too_large,
+    }
+    .write(&path)?;
+    out.receipt = Some(path.display().to_string());
+    Ok(out)
+}
+
+fn as_report(p: &Proof, work: &Work) -> Report {
+    let mut r = Report {
+        source: "imap".into(),
+        expected: p.expected,
+        verified: p.verified,
+        not_at_target: p.missing,
+        misplaced: p.discarded,
+        differs_from_archive: p.bad,
+        placement_differs: p.misplaced,
+        vanished: p.vanished,
+        flags_differ: p.flags_differ,
+        lost: p.lost,
+        too_large: p.too_large,
+        left: work.left,
+        review: work.review,
+        ..Report::default()
+    };
+    for (n, what) in [
+        (p.missing, "messages are not at the target"),
+        (p.discarded, "messages are only in the trash or spam folder"),
+        (p.bad, "messages arrived otherwise than they were sent"),
+        (
+            p.flags_differ,
+            "messages have other keywords at the source than brought: run again",
+        ),
+        (
+            p.lost,
+            "messages brought earlier are no longer at the target",
+        ),
+    ] {
+        if n > 0 {
+            note(&mut r, format!("{n} {what}"));
+        }
+    }
+    r
+}

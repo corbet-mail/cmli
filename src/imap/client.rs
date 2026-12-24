@@ -1040,3 +1040,37 @@ mod tests {
         assert_eq!(m.gm_msgid.as_deref(), Some("1278455344230334865"));
     }
 }
+
+/// Uids as IMAP writes a set: `1:3,7`.
+pub fn uid_set(uids: &[u64]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < uids.len() {
+        let mut j = i;
+        while j + 1 < uids.len() && uids[j + 1] == uids[j] + 1 {
+            j += 1;
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        if j > i {
+            out.push_str(&format!("{}:{}", uids[i], uids[j]));
+        } else {
+            out.push_str(&uids[i].to_string());
+        }
+        i = j + 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod uid_set_tests {
+    use super::uid_set;
+
+    #[test]
+    fn uid_sets_collapse_neighbours_into_ranges() {
+        assert_eq!(uid_set(&[]), "");
+        assert_eq!(uid_set(&[7]), "7");
+        assert_eq!(uid_set(&[1, 2, 3, 7, 9, 10]), "1:3,7,9:10");
+    }
+}
