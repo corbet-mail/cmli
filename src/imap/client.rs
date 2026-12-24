@@ -782,16 +782,16 @@ impl Connection {
         Ok(())
     }
 
-    /// The uids the open folder holds now, in one command: by uid, so that a removal meanwhile shifts nothing.
-    pub fn uids(&mut self) -> Result<HashSet<u64>> {
-        let reply = self.run_ok("UID FETCH 1:* (UID)")?;
+    /// Every uid the open folder holds now (`UID SEARCH ALL`): by uid, so that a removal meanwhile shifts
+    /// nothing. The caller compares the count with what the folder says it holds.
+    pub fn search_all(&mut self) -> Result<HashSet<u64>> {
+        let reply = self.run_ok("UID SEARCH ALL")?;
         Ok(reply
             .data
             .iter()
-            .filter(|d| d.len() == 3 && d[1].is_atom("FETCH"))
-            .filter_map(|d| d[2].list())
-            .map(|items| parse_fetch(items).uid)
-            .filter(|uid| *uid > 0)
+            .filter(|d| d.first().is_some_and(|v| v.is_atom("SEARCH")))
+            .flat_map(|d| d.iter().skip(1))
+            .filter_map(|v| v.number())
             .collect())
     }
 

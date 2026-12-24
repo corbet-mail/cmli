@@ -5,6 +5,7 @@ use crate::fake_imap::{Fake, State, folder, msg};
 use crate::support::{TempDir, message};
 use cmli::error::Error;
 use cmli::imap::Options;
+use cmli::inventory::Store;
 use cmli::job::Job;
 use cmli::survey;
 use std::time::Duration;
@@ -183,6 +184,56 @@ fn a_plain_imap_survey_reads_every_folder_it_is_allowed_to() {
         (2, 1, 1)
     );
     assert!(!s.folders.iter().find(|f| f.name == "Old").unwrap().imported);
+}
+
+#[test]
+fn only_a_whole_listing_of_the_folder_drops_a_message_from_the_inventory() {
+    let dir = TempDir::new("vanished");
+    let state = State {
+        user: "user".into(),
+        password: "pw".into(),
+        folders: vec![folder(
+            "INBOX",
+            &[],
+            (1..=4)
+                .map(|n| msg(n, &[], message(&format!("m{n}@x"), "s", "1")))
+                .collect(),
+        )],
+        ..State::default()
+    };
+    let fake = Fake::start(state);
+    let kept = format!("[inventory]\npath = {:?}", dir.path().join("inv.sqlite"));
+    let job = imap_job(&dir, &fake.url(), "", &kept);
+    survey::run_with(&job, quick()).unwrap();
+    let uids = || -> Vec<i64> {
+        let store = Store::open_existing(job.inventory_path().unwrap()).unwrap();
+        let mut st = store
+            .db()
+            .prepare("SELECT uid FROM messages ORDER BY uid")
+            .unwrap();
+        let rows = st.query_map([], |r| r.get(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    };
+    // a uid that FETCH leaves out, with nothing removed: it stays
+    fake.state.lock().unwrap().fetch_omits = Some(2);
+    survey::run_with(&job, quick()).unwrap();
+    assert_eq!(uids(), [1, 2, 3, 4]);
+
+    // one is removed at the source, and the listing is cut, then refused: the run fails and drops nothing
+    fake.state.lock().unwrap().folders[0].messages.remove(2);
+    fake.state.lock().unwrap().search_short = 1;
+    let cut = survey::run_with(&job, quick()).unwrap_err().to_string();
+    assert!(cut.contains("nothing was dropped"), "{cut}");
+    assert_eq!(uids(), [1, 2, 3, 4]);
+    fake.state.lock().unwrap().search_short = 0;
+    fake.state.lock().unwrap().refuse_search = true;
+    assert!(survey::run_with(&job, quick()).is_err());
+    assert_eq!(uids(), [1, 2, 3, 4]);
+
+    // the whole listing: only the removed one goes, also while FETCH still leaves another out
+    fake.state.lock().unwrap().refuse_search = false;
+    survey::run_with(&job, quick()).unwrap();
+    assert_eq!(uids(), [1, 2, 4]);
 }
 
 #[test]

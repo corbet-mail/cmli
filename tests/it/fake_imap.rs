@@ -68,6 +68,12 @@ pub struct State {
     /// Every command verb received, in order (`UID STORE` counts as `UID STORE`).
     pub verbs: Vec<String>,
     pub next_uid: u64,
+    /// Answer `UID SEARCH` with this many uids too few (a listing that was cut).
+    pub search_short: usize,
+    /// Refuse `UID SEARCH` for good.
+    pub refuse_search: bool,
+    /// Leave this uid out of every answer to `FETCH` and `UID FETCH`.
+    pub fetch_omits: Option<u64>,
     /// Offer no UIDPLUS.
     pub no_uidplus: bool,
     /// Refuse `UID COPY` for good (not a transient answer).
@@ -359,7 +365,7 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                 if let Some(f) = folder {
                     for (i, m) in f.messages.iter().enumerate() {
                         let seq = i + 1;
-                        if seq < a || seq > b {
+                        if seq < a || seq > b || (a < b && st.fetch_omits == Some(m.uid)) {
                             continue;
                         }
                         let hdr = wanted_headers(&m.raw, &fields);
@@ -407,6 +413,19 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                 let args = w.next().unwrap_or("").to_owned();
                 let name = selected.clone().unwrap_or_default();
                 match sub.as_str() {
+                    "SEARCH" => {
+                        if st.refuse_search {
+                            say!(out, "{tag} NO search refused\r\n");
+                            continue;
+                        }
+                        if let Some(f) = st.folders.iter().find(|f| f.name == name) {
+                            let uids: Vec<String> =
+                                f.messages.iter().map(|m| m.uid.to_string()).collect();
+                            let n = uids.len().saturating_sub(st.search_short);
+                            say!(out, "* SEARCH {}\r\n", uids[..n].join(" "));
+                        }
+                        say!(out, "{tag} OK done\r\n");
+                    }
                     "FETCH" => {
                         st.uid_fetches += 1;
                         let n = st.uid_fetches;
@@ -422,7 +441,7 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                             let present: Vec<u64> = f.messages.iter().map(|m| m.uid).collect();
                             let wanted = uid_set(&set, &present);
                             for (i, m) in f.messages.iter().enumerate() {
-                                if !wanted.contains(&m.uid) {
+                                if !wanted.contains(&m.uid) || st.fetch_omits == Some(m.uid) {
                                     continue;
                                 }
                                 say!(

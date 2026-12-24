@@ -955,6 +955,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_is_remembered_for_good_stays_when_a_message_is_dropped() {
+        let mut store = Store::open(None, "imap:test").unwrap();
+        let info = FolderInfo {
+            name: "Sent".into(),
+            read: true,
+            sent: true,
+            ..FolderInfo::default()
+        };
+        let folder = store.begin_folder(&info, 7, 1, true).unwrap().id;
+        let sent = Rec {
+            uid: 1,
+            sent: true,
+            thread: Some("t1".into()),
+            header: HEADER.to_vec(),
+            ..Rec::default()
+        };
+        store.add_chunk(folder, &[sent]).unwrap();
+        store
+            .db()
+            .execute("INSERT INTO own_folders(name) VALUES('shop')", [])
+            .unwrap();
+        let kept = |store: &Store| -> Vec<i64> {
+            [
+                "written_to",
+                "his_threads",
+                "his_message_ids",
+                "own_folders",
+            ]
+            .iter()
+            .map(|t| {
+                store
+                    .db()
+                    .query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+                    .unwrap()
+            })
+            .collect()
+        };
+        let before = kept(&store);
+        assert!(before.iter().all(|n| *n > 0), "{before:?}");
+        store.keep_uids(folder, &HashSet::new()).unwrap();
+        assert_eq!(store.count(folder).unwrap(), 0);
+        assert_eq!(kept(&store), before);
+    }
+
+    #[test]
     fn a_message_id_is_not_given_out_twice_and_takes_its_records_with_it() {
         let mut store = Store::open(None, "imap:test").unwrap();
         let info = FolderInfo {

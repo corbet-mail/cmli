@@ -15,7 +15,7 @@ use crate::{account, dates, headers, maildir, mbox, utf7};
 use regex::Regex;
 use rusqlite::params;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
@@ -428,6 +428,27 @@ pub fn plan_imap(conn: &mut Connection, source: &Source) -> Result<Plan> {
     Ok(Plan { folders, all_mail })
 }
 
+/// How often a folder that changes while it is listed is listed again.
+const LISTINGS: usize = 3;
+
+/// Every uid of a folder, and only when the listing is whole: the same `UIDVALIDITY`, finished with OK, and as
+/// many uids as the folder says it holds. Nothing is dropped from the inventory on anything less.
+fn complete_listing(conn: &mut Connection, name: &str, uidvalidity: u64) -> Result<HashSet<u64>> {
+    for _ in 0..LISTINGS {
+        let now = conn.examine(name)?;
+        if now.uidvalidity != uidvalidity {
+            break;
+        }
+        let uids = conn.search_all()?;
+        if uids.len() as u64 == now.exists {
+            return Ok(uids);
+        }
+    }
+    Err(Error::Source(
+        "the listing of a folder does not add up to what the folder holds: nothing was dropped from the inventory; run again".into(),
+    ))
+}
+
 /// Reads every folder of the plan into the inventory, continuing where an earlier run stopped.
 /// Returns the folder ids this pass visited and whether Gmail's All Mail enumeration was used.
 fn imap_folders(
@@ -508,7 +529,8 @@ fn imap_folders(
         })?;
         // more rows than the folder holds: some were removed at the source
         if store.count(state.id)? > selected.exists {
-            store.keep_uids(state.id, &conn.uids()?)?;
+            let present = complete_listing(conn, &f.name, selected.uidvalidity)?;
+            store.keep_uids(state.id, &present)?;
         }
         store.set_modseq(state.id, selected.modseq)?;
         store.finish_folder(state.id)?;
