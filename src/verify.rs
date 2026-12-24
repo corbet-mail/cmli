@@ -572,7 +572,7 @@ pub fn render(r: &Report) -> String {
         (r.lost, "brought earlier and no longer at the target"),
         (
             r.set_aside,
-            "in a folder the job leaves out, or deleted (nothing was copied)",
+            "in a folder the job leaves out, deleted, or no longer at the source (not counted above)",
         ),
         (
             r.left,

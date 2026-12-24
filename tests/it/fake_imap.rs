@@ -51,8 +51,20 @@ pub struct FakeFolder {
     pub messages: Vec<FakeMsg>,
 }
 
+/// How the server answers `UID FETCH` for one message.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Odd {
+    /// Not at all.
+    Omit,
+    /// With `BODY[] NIL`.
+    Nil,
+    /// With the body, and a flags line of its own as well.
+    FlagsToo,
+}
+
 #[derive(Default)]
 pub struct State {
+    pub odd: BTreeMap<u64, Odd>,
     pub folders: Vec<FakeFolder>,
     pub gmail: bool,
     pub user: String,
@@ -655,6 +667,26 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                             for (i, m) in f.messages.iter().enumerate() {
                                 if !wanted.contains(&m.uid) || st.fetch_omits == Some(m.uid) {
                                     continue;
+                                }
+                                match st.odd.get(&m.uid) {
+                                    Some(Odd::Omit) => continue,
+                                    Some(Odd::Nil) => {
+                                        say!(
+                                            out,
+                                            "* {} FETCH (UID {} FLAGS () INTERNALDATE \"{}\" BODY[] NIL)\r\n",
+                                            i + 1,
+                                            m.uid,
+                                            m.internal_date
+                                        );
+                                        continue;
+                                    }
+                                    Some(Odd::FlagsToo) => say!(
+                                        out,
+                                        "* {} FETCH (UID {} FLAGS (\\Seen))\r\n",
+                                        i + 1,
+                                        m.uid
+                                    ),
+                                    None => {}
                                 }
                                 say!(
                                     out,

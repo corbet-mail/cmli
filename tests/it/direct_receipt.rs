@@ -301,7 +301,7 @@ fn verify_still_asks_for_a_message_the_source_no_longer_holds() {
     case.done("verify");
 
     case.lose("bank");
-    case.refused("1 messages are not at the target");
+    case.refused("1 messages brought earlier are no longer at the target");
     // a run cannot bring it again, and must not forget that it was brought
     case.done("run");
     assert_eq!(case.at_target(), 6);
@@ -434,7 +434,7 @@ fn empty_takes_the_receipt_and_verify_still_asks_for_what_it_took() {
     // what lies in the source's trash now was brought by this job and is still asked for
     case.done("verify");
     case.lose("bank");
-    case.refused("are not at the target");
+    case.refused("brought earlier are no longer at the target");
 }
 
 #[test]

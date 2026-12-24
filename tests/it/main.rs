@@ -8,6 +8,8 @@ mod across;
 mod backoff;
 #[cfg(unix)]
 mod direct;
+#[cfg(unix)]
+mod direct_odd;
 mod direct_receipt;
 mod empty;
 #[cfg(unix)]

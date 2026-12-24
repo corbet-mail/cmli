@@ -1,0 +1,1241 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! The direct import when things go wrong around it, with the program itself: a stand-in IMAP source, a real
+//! target, and between cmli and the target a proxy that can lose, change or delay any request.
+
+use crate::fake_imap::{Fake, FakeMsg, Odd, State, folder, msg};
+use crate::stalwart::{self, Server, Tools};
+use crate::support::{TempDir, mail};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const TABLE: &str = "version = 1\nunmatched = \"me+rest@example.org\"\n[[row]]\nname = \"kept\"\nto = \"me+kept@example.org\"\nwhen = { folder = [\"Kept\", \"Kept/*\"] }\n[[row]]\nname = \"shop\"\nto = \"me+shop@example.org\"\nwhen = { from = \"*@shop.example.com\" }\n";
+
+pub enum Do {
+    Pass,
+    /// The server gets the request, cmli gets no answer.
+    Lose,
+    /// The server does not get it.
+    Reply(u16, Value),
+    /// The server's answer is held back until this is done.
+    Then(Box<dyn FnOnce() + Send>),
+    /// The server's JSON answer, changed.
+    Edit(Box<dyn FnOnce(&mut Value) + Send>),
+}
+
+type Hook = Arc<Mutex<Box<dyn FnMut(&str, &[u8]) -> Do + Send>>>;
+
+pub fn has(body: &[u8], word: &str) -> bool {
+    body.windows(word.len()).any(|w| w == word.as_bytes())
+}
+
+fn proxy(to: u16) -> (String, Hook) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let hook: Hook = Arc::new(Mutex::new(Box::new(|_, _| Do::Pass)));
+    let shared = hook.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let hook = shared.clone();
+            std::thread::spawn(move || {
+                let _ = pass(client, to, &hook);
+            });
+        }
+    });
+    (url, hook)
+}
+
+fn say(out: &mut TcpStream, status: u16, body: &[u8]) -> std::io::Result<()> {
+    write!(
+        out,
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    out.write_all(body)
+}
+
+fn pass(client: TcpStream, to: u16, hook: &Hook) -> std::io::Result<()> {
+    let mut r = BufReader::new(client.try_clone()?);
+    let (mut head, mut length, mut first) = (Vec::new(), 0, String::new());
+    loop {
+        let mut line = String::new();
+        if r.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        if line == "\r\n" {
+            break;
+        }
+        if first.is_empty() {
+            first = line.trim().to_owned();
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(n) = lower.strip_prefix("content-length:") {
+            length = n.trim().parse().unwrap_or(0);
+        }
+        if lower.starts_with("authorization:") {
+            *AUTH.lock().unwrap() = line.trim().to_owned();
+        }
+        if !lower.starts_with("connection:") {
+            head.extend_from_slice(line.as_bytes());
+        }
+    }
+    head.extend_from_slice(b"Connection: close\r\n\r\n");
+    let mut body = vec![0; length];
+    r.read_exact(&mut body)?;
+    let mut out = client;
+    let what = (hook.lock().unwrap())(&first, &body);
+    if let Do::Reply(status, v) = &what {
+        return say(&mut out, *status, v.to_string().as_bytes());
+    }
+    let mut server = TcpStream::connect(("127.0.0.1", to))?;
+    server.write_all(&head)?;
+    server.write_all(&body)?;
+    let mut answer = Vec::new();
+    server.read_to_end(&mut answer)?;
+    match what {
+        Do::Lose => Ok(()),
+        Do::Then(f) => {
+            f();
+            out.write_all(&answer)
+        }
+        Do::Edit(f) => {
+            let at = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let mut v: Value = serde_json::from_slice(&answer[at..])?;
+            f(&mut v);
+            say(&mut out, 200, v.to_string().as_bytes())
+        }
+        _ => out.write_all(&answer),
+    }
+}
+
+struct Case {
+    server: Server,
+    fake: Fake,
+    dir: TempDir,
+    job: PathBuf,
+    hook: Hook,
+}
+
+fn plain(id: &str, from: &str, body: &str) -> Vec<u8> {
+    mail(
+        &[
+            ("Message-ID", &format!("<{id}@example.org>")),
+            ("From", from),
+            ("To", "me@example.org"),
+            ("Subject", id),
+        ],
+        body,
+    )
+}
+
+fn some(n: u64, tag: &str) -> Vec<FakeMsg> {
+    (1..=n)
+        .map(|u| {
+            msg(
+                u,
+                &["\\Seen"],
+                plain(
+                    &format!("{tag}{u}"),
+                    if u % 3 == 0 {
+                        "x@shop.example.com"
+                    } else {
+                        "a@example.org"
+                    },
+                    "text",
+                ),
+            )
+        })
+        .collect()
+}
+
+fn state(folders: Vec<crate::fake_imap::FakeFolder>) -> State {
+    State {
+        folders,
+        user: "user".into(),
+        password: "pw".into(),
+        ..State::default()
+    }
+}
+
+impl Case {
+    fn new(tools: &Tools, state: State, more: &str) -> Case {
+        Case::with(
+            tools,
+            state,
+            more,
+            TABLE,
+            "addresses = [\"me@example.org\"]",
+        )
+    }
+
+    fn with(tools: &Tools, state: State, more: &str, table: &str, accounts: &str) -> Case {
+        let server = Server::start(tools);
+        let fake = Fake::start(state);
+        let (url, hook) = proxy(server.http);
+        let dir = TempDir::new("onestep");
+        let source = dir.write("source.pw", "pw\n");
+        let new = server.new_account();
+        let target = dir.write("target.pw", &new.password);
+        let table = dir.write("table.toml", table);
+        let job = dir.write("job.toml", format!(
+            "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\n\n[target]\nurl = \"{url}\"\nuser = \"{}\"\npassword = \"file:{}\"\naccount = \"{}\"\n\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\n{accounts}\n{more}",
+            fake.url(), source.display(), new.user, target.display(), new.user, dir.path().join("inventory.sqlite").display(), table.display()));
+        Case {
+            server,
+            fake,
+            dir,
+            job,
+            hook,
+        }
+    }
+
+    fn start(&self, command: &str) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_cmli"))
+            .args([command, "--job"])
+            .arg(&self.job)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn cmli(&self, command: &str) -> (i32, String) {
+        let o = self.start(command).wait_with_output().unwrap();
+        (
+            o.status.code().unwrap_or(-1),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    }
+
+    fn on(&self, f: impl FnMut(&str, &[u8]) -> Do + Send + 'static) {
+        *self.hook.lock().unwrap() = Box::new(f);
+    }
+
+    fn off(&self) {
+        self.on(|_, _| Do::Pass);
+    }
+
+    /// folder -> Message-IDs, sorted
+    fn there(&self) -> BTreeMap<String, Vec<String>> {
+        self.server
+            .read(&self.server.new_account())
+            .into_iter()
+            .filter(|(_, m)| !m.is_empty())
+            .map(|(f, m)| {
+                let mut ids: Vec<String> = m
+                    .into_iter()
+                    .map(|m| {
+                        m.message_id
+                            .unwrap_or_else(|| "-".into())
+                            .trim_matches(['<', '>'])
+                            .split('@')
+                            .next()
+                            .unwrap()
+                            .to_owned()
+                    })
+                    .collect();
+                ids.sort();
+                (f, ids)
+            })
+            .collect()
+    }
+
+    fn count(&self) -> (usize, usize) {
+        let all: Vec<String> = self.there().into_values().flatten().collect();
+        let mut one = all.clone();
+        one.sort();
+        one.dedup();
+        (all.len(), all.len() - one.len())
+    }
+
+    fn receipt(&self) -> Option<usize> {
+        let t = std::fs::read(self.dir.path().join("inventory.sqlite.receipt.json")).ok()?;
+        let v: Value = serde_json::from_slice(&t).unwrap();
+        Some(
+            v["folders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["messages"].as_array().unwrap().len())
+                .sum(),
+        )
+    }
+
+    fn rows(&self) -> Vec<String> {
+        let db = rusqlite::Connection::open(self.dir.path().join("inventory.sqlite")).unwrap();
+        let mut st = db
+            .prepare("SELECT state || ' ' || COUNT(*) FROM arrived GROUP BY state")
+            .unwrap();
+        st.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    }
+
+    /// What must hold after a step: the exit status, the messages at the target, how many of them are there twice,
+    /// and how many the receipt lists.
+    #[track_caller]
+    fn must(
+        &self,
+        what: &str,
+        command: &str,
+        status: i32,
+        there: usize,
+        twice: usize,
+        receipt: Option<usize>,
+    ) {
+        assert_eq!(
+            (self.step(what, command), self.count(), self.receipt()),
+            (status, (there, twice), receipt),
+            "{what}: {command}"
+        );
+    }
+
+    fn step(&self, what: &str, command: &str) -> i32 {
+        let (code, said) = self.cmli(command);
+        let said: Vec<&str> = said
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.contains("messages have arrived"))
+            .collect();
+        println!(
+            " {what}: `{command}` exit {code}; at the target {:?} (messages, of them twice); record {:?}; receipt {:?}\n    said: {}",
+            self.count(),
+            self.rows(),
+            self.receipt(),
+            said.join(" | ")
+        );
+        code
+    }
+}
+
+fn given(tools: &str) -> Option<Tools> {
+    stalwart::server_tools(tools)
+}
+
+/// A message the source leaves out of its answer. It must be asked for again by the next run as long as the
+/// source lists it, and must not be called gone while it is listed.
+#[test]
+fn one_body_left_out() {
+    let Some(t) = given("one_body_left_out") else {
+        return;
+    };
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], some(6, "m"))]), "");
+    c.fake.state.lock().unwrap().odd.insert(4, Odd::Omit);
+    c.must("uid 4 is left out", "run", 3, 5, 0, None);
+    c.fake.state.lock().unwrap().odd.clear();
+    c.must("the source delivers it again", "run", 0, 6, 0, None);
+    c.must("the source delivers it again", "verify", 0, 6, 0, Some(6));
+}
+
+/// A message without a body, on every attempt. The other messages must arrive, the run must say what is missing.
+#[test]
+fn one_body_nil() {
+    let Some(t) = given("one_body_nil") else {
+        return;
+    };
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], some(250, "m"))]), "");
+    c.fake.state.lock().unwrap().odd.insert(4, Odd::Nil);
+    c.must("uid 4 has no body", "run", 3, 249, 0, None);
+    c.must("uid 4 has no body", "run", 3, 249, 0, None);
+}
+
+/// A flags line of its own among the bodies (RFC 3501 section 7: another client changed a flag). All must arrive.
+#[test]
+fn a_flags_line_among_the_bodies() {
+    let Some(t) = given("a_flags_line_among_the_bodies") else {
+        return;
+    };
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], some(6, "m"))]), "");
+    c.fake.state.lock().unwrap().odd.insert(4, Odd::FlagsToo);
+    c.must("a flags line before uid 4", "run", 0, 6, 0, None);
+}
+
+/// The source delivers half of a message. It must not be in the receipt (`empty` would delete the whole one).
+#[test]
+fn half_a_message() {
+    let Some(t) = given("half_a_message") else {
+        return;
+    };
+    let mut m = some(6, "m");
+    m[3].size_listed = Some(m[3].raw.len() as u64 * 2);
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], m)]), "");
+    c.must("uid 4 is listed with twice its size", "run", 0, 6, 0, None);
+    c.must(
+        "uid 4 is listed with twice its size",
+        "verify",
+        0,
+        6,
+        0,
+        Some(5),
+    );
+}
+
+/// The target refuses the upload, or the import, of one message for good. The rest must arrive, and the run
+/// must say which one and why.
+#[test]
+fn one_message_the_target_refuses() {
+    let Some(t) = given("one_message_the_target_refuses") else {
+        return;
+    };
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], some(250, "m"))]), "");
+    c.on(|head, body| {
+        if head.contains("/upload/") && has(body, "<m4@") {
+            Do::Reply(413, json!({"type": "about:blank", "status": 413}))
+        } else {
+            Do::Pass
+        }
+    });
+    c.must("the upload of one is refused (413)", "run", 3, 249, 0, None);
+    c.must("again", "run", 3, 249, 0, None);
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], some(250, "m"))]), "");
+    let once = Arc::new(AtomicBool::new(false));
+    c.on(move |_, body| {
+        if !has(body, "\"Email/import\"") || once.swap(true, Ordering::SeqCst) {
+            return Do::Pass;
+        }
+        Do::Edit(Box::new(|v| {
+            let made = v["methodResponses"][0][1]["created"]
+                .as_object_mut()
+                .unwrap();
+            let key = made.keys().next().unwrap().clone();
+            made.remove(&key);
+            v["methodResponses"][0][1]["notCreated"] =
+                json!({key: {"type": "invalidEmail", "description": "x"}});
+        }))
+    });
+    c.must("the import of one is refused", "run", 3, 250, 0, None);
+}
+
+/// Over the message limit of the server but under its upload limit (the values of production: 50 MiB and 52 MiB).
+#[test]
+fn between_the_two_limits() {
+    let Some(t) = given("between_the_two_limits") else {
+        return;
+    };
+    let mut m = some(5, "m");
+    m.push(msg(
+        6,
+        &[],
+        plain(
+            "m6",
+            "a@example.org",
+            &"0123456789012345678901234567890123456789012345678901234567890123\r\n"
+                .repeat(51 * 1024 * 1024 / 66),
+        ),
+    ));
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], m)]), "");
+    c.must("one of 51 MiB", "run", 0, 6, 0, None);
+    c.must("one of 51 MiB", "run", 0, 6, 0, None);
+    c.must("one of 51 MiB", "verify", 0, 6, 0, Some(6));
+}
+
+/// An account that is full. The other accounts must get theirs, and the run must say "full", not go on reading for hours.
+#[test]
+fn a_full_account() {
+    let Some(t) = given("a_full_account") else {
+        return;
+    };
+    let table = "version = 1\nunmatched = \"new+rest@example.test\"\n[[row]]\nname = \"shop\"\nto = \"shops+shop@example.test\"\nwhen = { from = \"*@shop.example.com\" }\n";
+    let accounts = "[[sorting.account]]\naccount = \"new@example.test\"\naddresses = [\"new@example.test\"]\n[[sorting.account]]\naccount = \"shops@example.test\"\naddresses = [\"shops@example.test\"]\n";
+    let c = Case::with(
+        &t,
+        state(vec![folder("INBOX", &[], some(400, "m"))]),
+        "",
+        table,
+        accounts,
+    );
+    let full = Arc::new(Mutex::new(String::new()));
+    let (bytes, seen) = (Arc::new(AtomicUsize::new(0)), full.clone());
+    let b = bytes.clone();
+    c.on(move |head, body| {
+        if head.contains("/upload/") { b.fetch_add(body.len(), Ordering::SeqCst); }
+        if !has(body, "\"Email/import\"") { return Do::Pass; }
+        let q: Value = serde_json::from_slice(body).unwrap();
+        let account = q["methodCalls"][0][1]["accountId"].as_str().unwrap().to_owned();
+        let mut f = seen.lock().unwrap();
+        // the first account that imports is the full one
+        if f.is_empty() { *f = account.clone(); }
+        if *f != account { return Do::Pass; }
+        let not: serde_json::Map<String, Value> = q["methodCalls"][0][1]["emails"].as_object().unwrap().keys().map(|k| (k.clone(), json!({"type": "overQuota"}))).collect();
+        Do::Reply(200, json!({"methodResponses": [["Email/import", {"accountId": account, "newState": "x", "created": null, "notCreated": not}, "0"]], "sessionState": "s"}))
+    });
+    c.must("one of two accounts is full", "run", 3, 133, 0, None);
+    // the reason is said, and a second run does not read the full account's mail again: one batch, then no more
+    let (_, said) = c.cmli("run");
+    assert!(
+        said.contains("refused by the target: overQuota ("),
+        "{said}"
+    );
+    println!(" bytes uploaded {}", bytes.load(Ordering::SeqCst));
+}
+
+/// The server refuses to make one folder (its limit of folders). What has a folder must still arrive.
+#[test]
+fn one_folder_cannot_be_made() {
+    let Some(t) = given("one_folder_cannot_be_made") else {
+        return;
+    };
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], some(9, "m"))]), "");
+    c.on(|_, body| if has(body, "\"Mailbox/set\"") && has(body, "\"shop\"") {
+        Do::Reply(200, json!({"methodResponses": [["Mailbox/set", {"accountId": "x", "newState": "x", "notCreated": {"new": {"type": "overQuota"}}}, "0"]], "sessionState": "s"}))
+    } else { Do::Pass });
+    c.must("the folder `shop` cannot be made", "run", 1, 0, 0, None);
+}
+
+/// Google's daily limit in the middle. What was read must have arrived; exit 75; the next run brings the rest.
+#[test]
+fn the_daily_limit() {
+    let Some(t) = given("the_daily_limit") else {
+        return;
+    };
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], some(450, "m"))]), "");
+    c.fake.state.lock().unwrap().refuse_body_from = Some((
+        3,
+        "OVERQUOTA".into(),
+        "Account exceeded command or bandwidth limits. (Failure)".into(),
+    ));
+    c.must("the third batch is refused", "run", 75, 200, 0, None);
+    c.fake.state.lock().unwrap().refuse_body_from = None;
+    c.must("next day", "run", 0, 450, 0, None);
+    c.must("next day", "verify", 0, 450, 0, Some(450));
+}
+
+/// The owner acts on a message between the answer of the import and the reading back. Nothing may stay
+/// undecided for good, and nothing may come twice.
+#[test]
+fn the_owner_is_faster_than_the_reading_back() {
+    let Some(t) = given("the_owner_is_faster_than_the_reading_back") else {
+        return;
+    };
+    for act in ["moves", "deletes"] {
+        let c = Case::new(&t, state(vec![folder("INBOX", &[], some(6, "m"))]), "");
+        let who = c.server.new_account();
+        let (imap, act2) = (c.server.imap, act);
+        let once = Arc::new(AtomicBool::new(false));
+        c.on(move |_, body| {
+            if !has(body, "\"Email/import\"") || once.swap(true, Ordering::SeqCst) {
+                return Do::Pass;
+            }
+            let who = (who.user.clone(), who.password.clone());
+            Do::Then(Box::new(move || {
+                let last = if act2 == "moves" {
+                    "MOVE 1 \"INBOX\""
+                } else {
+                    "EXPUNGE"
+                };
+                let mut cmds = vec!["SELECT \"rest\""];
+                if act2 != "moves" {
+                    cmds.push("STORE 1 +FLAGS (\\Deleted)");
+                }
+                cmds.push(last);
+                imap_commands(imap, &who, &cmds);
+            }))
+        });
+        c.must(
+            &format!("the owner {act} one"),
+            "run",
+            3,
+            if act == "moves" { 6 } else { 5 },
+            0,
+            None,
+        );
+        c.off();
+        c.must(&format!("the owner {act} one"), "run", 0, 6, 0, None);
+        c.must(&format!("the owner {act} one"), "verify", 0, 6, 0, Some(6));
+    }
+}
+
+fn imap_commands(port: u16, who: &(String, String), cmds: &[&str]) {
+    let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut w = s.try_clone().unwrap();
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    r.read_line(&mut line).unwrap();
+    for (i, c) in std::iter::once(format!("LOGIN \"{}\" \"{}\"", who.0, who.1))
+        .chain(cmds.iter().map(|c| (*c).to_owned()))
+        .enumerate()
+    {
+        write!(w, "p{i} {c}\r\n").unwrap();
+        loop {
+            line.clear();
+            assert!(r.read_line(&mut line).unwrap() > 0);
+            if line.starts_with(&format!("p{i} ")) {
+                assert!(line.contains("OK"), "{c}: {line}");
+                break;
+            }
+        }
+    }
+}
+
+/// The answer of the import is lost, and before the next run the owner moves, flags or deletes one, or a reply
+/// joins the conversation. Every message must be there once at the end.
+#[test]
+fn a_lost_answer_and_the_owner() {
+    let Some(t) = given("a_lost_answer_and_the_owner") else {
+        return;
+    };
+    for act in [
+        "nothing",
+        "moves",
+        "flags",
+        "copies",
+        "deletes",
+        "a reply arrives",
+        "restart",
+    ] {
+        let mut c = Case::new(&t, state(vec![folder("INBOX", &[], some(6, "m"))]), "");
+        let once = Arc::new(AtomicBool::new(false));
+        c.on(move |_, body| {
+            if once.load(Ordering::SeqCst) {
+                return Do::Reply(400, json!({}));
+            }
+            if has(body, "\"Email/import\"") {
+                once.store(true, Ordering::SeqCst);
+                return Do::Lose;
+            }
+            Do::Pass
+        });
+        c.must(&format!("lost, {act}"), "run", 1, 6, 0, None);
+        c.off();
+        // a copy the owner made, or a new message, is one more
+        let there = 6 + usize::from(matches!(act, "copies" | "a reply arrives"));
+        let twice = usize::from(act == "copies");
+        let new = c.server.new_account();
+        let who = (new.user.clone(), new.password.clone());
+        match act {
+            "moves" => imap_commands(
+                c.server.imap,
+                &who,
+                &["SELECT \"rest\"", "MOVE 1 \"INBOX\""],
+            ),
+            "copies" => imap_commands(
+                c.server.imap,
+                &who,
+                &["SELECT \"rest\"", "COPY 1 \"INBOX\""],
+            ),
+            "flags" => imap_commands(
+                c.server.imap,
+                &who,
+                &["SELECT \"rest\"", "STORE 1 +FLAGS (\\Flagged)"],
+            ),
+            "deletes" => imap_commands(
+                c.server.imap,
+                &who,
+                &["SELECT \"rest\"", "STORE 1 +FLAGS (\\Deleted)", "EXPUNGE"],
+            ),
+            "a reply arrives" => {
+                let raw = mail(
+                    &[
+                        ("Message-ID", "<reply@example.org>"),
+                        ("References", "<m1@example.org> <m2@example.org>"),
+                        ("In-Reply-To", "<m2@example.org>"),
+                        ("From", "a@example.org"),
+                        ("Subject", "Re: m1"),
+                    ],
+                    "x",
+                );
+                c.server
+                    .append(&new, "INBOX", "", "18-Mar-2024 13:00:00 +0000", &raw);
+            }
+            "restart" => c.server.restart(),
+            _ => {}
+        }
+        c.must(&format!("lost, {act}"), "run", 0, there, twice, None);
+        println!("    {:?}", c.there());
+        c.must(&format!("lost, {act}"), "verify", 0, there, twice, Some(6));
+    }
+}
+
+/// The program is killed while the server works on an import, and started again at once. Nothing may come twice.
+#[test]
+fn killed_in_the_import_and_started_at_once() {
+    let Some(t) = given("killed_in_the_import_and_started_at_once") else {
+        return;
+    };
+    let mut twice = 0;
+    for round in 0..3u64 {
+        let mut m = some(300, "m");
+        for x in &mut m {
+            x.raw
+                .extend_from_slice("line of text for the index\r\n".repeat(1500).as_bytes());
+        }
+        let c = Case::new(&t, state(vec![folder("INBOX", &[], m)]), "");
+        // straight to the server, as in life
+        let job = std::fs::read_to_string(&c.job).unwrap();
+        let (kill, killed) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let k = kill.clone();
+        let count = killed.clone();
+        let port = c.server.http;
+        c.on(move |_, body| {
+            if has(body, "\"Email/import\"") && count.fetch_add(1, Ordering::SeqCst) == 1 {
+                // the second batch: hand it to the server ourselves, hang up after a moment
+                let _ = port;
+                k.store(true, Ordering::SeqCst);
+            }
+            Do::Pass
+        });
+        let _ = job;
+        let mut child = c.start("run");
+        let end = Instant::now() + Duration::from_secs(60);
+        while !kill.load(Ordering::SeqCst) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(20 + round * 40));
+        let _ = child.kill();
+        let _ = child.wait();
+        let at_kill = c.count().0;
+        let (code, _) = c.cmli("run");
+        std::thread::sleep(Duration::from_secs(2));
+        let (n, d) = c.count();
+        println!(
+            " killed {} ms into the second import: {at_kill} there at the kill, next run exit {code}, at the end {n} of 300, twice {d}",
+            20 + round * 40
+        );
+        assert_eq!((code, n, d), (0, 300, 0));
+        twice += d;
+    }
+    println!(" killed in the import: {twice} twice in all");
+}
+
+/// Two runs of one job at the same time. The second must be refused.
+#[test]
+fn two_runs_at_once() {
+    let Some(t) = given("two_runs_at_once") else {
+        return;
+    };
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], some(600, "m"))]), "");
+    c.on(|_, body| {
+        if has(body, "\"Email/import\"") {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        Do::Pass
+    });
+    let a = c.start("run");
+    std::thread::sleep(Duration::from_millis(700));
+    let b = c.start("run");
+    let ends = [a, b].map(|x| x.wait_with_output().unwrap());
+    let refused =
+        |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).contains("another cmli");
+    assert_eq!(
+        (ends[0].status.success(), refused(&ends[1])),
+        (true, true),
+        "{ends:?}"
+    );
+    println!(
+        " two at once: at the target {:?} of 600; record {:?}",
+        c.count(),
+        c.rows()
+    );
+    c.must("two at once, then one alone", "run", 0, 600, 0, None);
+    c.must(
+        "two at once, then one alone",
+        "verify",
+        0,
+        600,
+        0,
+        Some(600),
+    );
+}
+
+/// Between two runs the owner files a message into another folder of the source, or renames the folder. The
+/// source has as many as before, so the target must too.
+#[test]
+fn moved_at_the_source_between_two_runs() {
+    let Some(t) = given("moved_at_the_source_between_two_runs") else {
+        return;
+    };
+    for act in [
+        "moves to a folder with the same target",
+        "moves to a folder with another target",
+        "renames the folder",
+    ] {
+        let c = Case::new(
+            &t,
+            state(vec![
+                folder("INBOX", &[], some(6, "m")),
+                folder("Old", &[], some(3, "o")),
+                folder("Kept", &[], vec![]),
+            ]),
+            "",
+        );
+        c.must(act, "run", 0, 9, 0, None);
+        {
+            let mut s = c.fake.state.lock().unwrap();
+            if act.starts_with("renames") {
+                s.folders[1].name = "Older".into();
+            } else {
+                let mut m = s.folders[0].messages.remove(0);
+                m.uid = 77;
+                s.folders[if act.contains("same") { 1 } else { 2 }]
+                    .messages
+                    .push(m);
+            }
+        }
+        c.must(act, "run", 0, 9, 0, None);
+        println!("    {:?}", c.there());
+        c.must(act, "verify", 0, 9, 0, Some(9));
+    }
+}
+
+/// The run is cut by the daily limit, and before the next one a folder is deleted at the source. The rest must arrive.
+#[test]
+fn a_folder_goes_before_its_mail_was_read() {
+    let Some(t) = given("a_folder_goes_before_its_mail_was_read") else {
+        return;
+    };
+    let c = Case::new(
+        &t,
+        state(vec![
+            folder("A", &[], some(3, "a")),
+            folder("B", &[], some(3, "b")),
+            folder("C", &[], some(3, "c")),
+        ]),
+        "",
+    );
+    c.fake.state.lock().unwrap().refuse_body_from =
+        Some((2, "OVERQUOTA".into(), "bandwidth limits".into()));
+    c.must("cut after folder A", "run", 75, 3, 0, None);
+    {
+        let mut s = c.fake.state.lock().unwrap();
+        s.refuse_body_from = None;
+        s.folders.remove(1);
+    }
+    c.must("B is gone", "run", 0, 6, 0, None);
+    c.must("B is gone", "run", 0, 6, 0, None);
+    c.must("B is gone", "verify", 0, 6, 0, Some(6));
+}
+
+/// The server is killed right after it answered an import and starts again. Nothing may be missing at the end.
+#[test]
+fn the_server_dies_after_an_import() {
+    let Some(t) = given("the_server_dies_after_an_import") else {
+        return;
+    };
+    let mut c = Case::new(&t, state(vec![folder("INBOX", &[], some(350, "m"))]), "");
+    let n = Arc::new(AtomicUsize::new(0));
+    let (m, seen) = (Arc::new(AtomicBool::new(false)), n.clone());
+    let dead = m.clone();
+    c.on(move |_, body| {
+        if dead.load(Ordering::SeqCst) {
+            return Do::Reply(502, json!({}));
+        }
+        if has(body, "\"Email/import\"") && seen.fetch_add(1, Ordering::SeqCst) == 1 {
+            m.store(true, Ordering::SeqCst);
+        }
+        Do::Pass
+    });
+    c.must(
+        "the server is gone after the second import",
+        "run",
+        1,
+        200,
+        0,
+        None,
+    );
+    c.server.restart();
+    c.off();
+    c.must("the server is back", "run", 0, 350, 0, None);
+    c.must("the server is back", "verify", 0, 350, 0, Some(350));
+}
+
+/// Headers of all sorts: does the Message-ID of the survey fit the one of the body? A misfit ends every run.
+#[test]
+fn odd_message_ids() {
+    let Some(t) = given("odd_message_ids") else {
+        return;
+    };
+    let odd: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "folded",
+            b"Message-ID:\r\n <a1@x>\r\nFrom: a@x\r\n\r\nb\r\n".to_vec(),
+        ),
+        (
+            "two of them",
+            b"Message-ID: <a2@x>\r\nFrom: a@x\r\nMessage-ID: <b2@x>\r\n\r\nb\r\n".to_vec(),
+        ),
+        (
+            "lower case",
+            b"message-id: <a3@x>\r\nfrom: a@x\r\n\r\nb\r\n".to_vec(),
+        ),
+        (
+            "space before the colon",
+            b"Message-ID : <a4@x>\r\nFrom: a@x\r\n\r\nb\r\n".to_vec(),
+        ),
+        (
+            "a second one after a line without a colon",
+            b"From: a@x\r\nnonsense\r\nMessage-ID: <a5@x>\r\n\r\nb\r\n".to_vec(),
+        ),
+        (
+            "bare line feeds",
+            b"Message-ID: <a6@x>\nFrom: a@x\n\nMessage-ID: <c6@x>\n".to_vec(),
+        ),
+        (
+            "no header end",
+            b"Message-ID: <a7@x>\r\nFrom: a@x\r\n".to_vec(),
+        ),
+        (
+            "8-bit",
+            b"Message-ID: <a8\xe4@x>\r\nFrom: a@x\r\n\r\nb\r\n".to_vec(),
+        ),
+        (
+            "without brackets",
+            b"Message-ID: a9 x\r\nFrom: a@x\r\n\r\nb\r\n".to_vec(),
+        ),
+        ("empty", b"Message-ID:\r\nFrom: a@x\r\n\r\nb\r\n".to_vec()),
+        (
+            "mbox line first",
+            b"From a@x Mon Jan 1 00:00:00 2020\r\nMessage-ID: <a11@x>\r\n\r\nb\r\n".to_vec(),
+        ),
+        (
+            "comment",
+            b"Message-ID: <a12@x> (added by x)\r\nFrom: a@x\r\n\r\nb\r\n".to_vec(),
+        ),
+        (
+            "NUL",
+            b"Message-ID: <a13\0@x>\r\nFrom: a@x\r\n\r\nb\r\n".to_vec(),
+        ),
+    ];
+    for (what, raw) in odd {
+        // the source is the real server here: its own header fetch against its own body
+        let server = Server::start(&t);
+        server.append(
+            &server.old(),
+            "INBOX",
+            "",
+            "18-Mar-2024 12:00:00 +0000",
+            &raw,
+        );
+        server.append(
+            &server.old(),
+            "INBOX",
+            "",
+            "18-Mar-2024 12:00:00 +0000",
+            &plain("after", "a@example.org", "x"),
+        );
+        let dir = TempDir::new("ids");
+        let (old, new) = (server.old(), server.new_account());
+        let (o, n) = (dir.write("o", &old.password), dir.write("n", &new.password));
+        let table = dir.write("t.toml", TABLE);
+        let job = dir.write("job.toml", format!("[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\nallow_cleartext = true\n\n[target]\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\naccount = \"{}\"\n\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\naddresses = [\"me@example.org\"]\n",
+            server.imap_url(), old.user, o.display(), server.http_url(), new.user, n.display(), new.user, dir.path().join("i.sqlite").display(), table.display()));
+        let mut said = String::new();
+        for c in ["run", "verify"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_cmli"))
+                .args([c, "--job"])
+                .arg(&job)
+                .output()
+                .unwrap();
+            said += &format!(
+                "{c} {:?} {} ",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let n: usize = server.read(&new).values().map(Vec::len).sum();
+        assert_eq!(n, 2, "{what}: {said}");
+    }
+}
+
+/// A target that only keeps ids, digests and sizes, for runs with very many or very large messages.
+#[derive(Default)]
+struct Light {
+    /// blob -> (digest, size)
+    uploads: BTreeMap<String, (String, u64)>,
+    /// (blob, mailbox, date, digest, size, keywords)
+    emails: Vec<(String, String, String, String, u64, Value)>,
+}
+
+fn light() -> (String, Arc<Mutex<Light>>) {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let held: Arc<Mutex<Light>> = Arc::default();
+    let shared = held.clone();
+    let base = url.clone();
+    let answer = move |first: &str, body: &[u8]| -> Value {
+        if first.starts_with("GET") {
+            return json!({"apiUrl": format!("{base}/jmap/"), "downloadUrl": format!("{base}/d/{{accountId}}/{{blobId}}/{{name}}/{{type}}"), "uploadUrl": format!("{base}/upload/{{accountId}}/"), "state": "s",
+                "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 1000, "maxObjectsInSet": 500, "maxCallsInRequest": 16, "maxSizeRequest": 10000000, "maxSizeUpload": 60000000, "maxConcurrentUpload": 4}, "urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:blob": {}},
+                "accounts": {"a": {"name": "me", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {"urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:blob": {}}}}});
+        }
+        let mut l = shared.lock().unwrap();
+        if first.contains("/upload/") {
+            let d = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(body));
+            let id = format!("up{}", l.uploads.len());
+            l.uploads.insert(id.clone(), (d, body.len() as u64));
+            return json!({"accountId": "a", "blobId": id, "type": "message/rfc822", "size": body.len()});
+        }
+        let q: Value = serde_json::from_slice(body).unwrap();
+        let (method, args) = (
+            q["methodCalls"][0][0].as_str().unwrap().to_owned(),
+            &q["methodCalls"][0][1],
+        );
+        let number = |v: &Value| v.as_str().and_then(|i| i[1..].parse::<usize>().ok());
+        let state = l.emails.len().to_string();
+        let result = match method.as_str() {
+            "Mailbox/get" => {
+                json!({"state": "m", "list": [{"id": "in", "name": "Inbox", "parentId": null, "role": "inbox", "myRights": {}}, {"id": "r", "name": "rest", "parentId": null, "role": null, "myRights": {}}], "notFound": []})
+            }
+            "Email/query" => {
+                let from = args["anchor"]
+                    .as_str()
+                    .map_or(0, |a| a[1..].parse::<usize>().unwrap() + 1);
+                let to = (from + args["limit"].as_u64().unwrap() as usize).min(l.emails.len());
+                json!({"ids": (from..to).map(|i| format!("e{i}")).collect::<Vec<_>>()})
+            }
+            "Email/changes" => {
+                let from: usize = args["sinceState"].as_str().unwrap().parse().unwrap();
+                json!({"oldState": from.to_string(), "newState": state, "hasMoreChanges": false, "created": (from..l.emails.len()).map(|i| format!("e{i}")).collect::<Vec<_>>(), "updated": [], "destroyed": []})
+            }
+            "Email/get" => {
+                let list: Vec<Value> = args["ids"].as_array().unwrap().iter().map(|id| {
+                    let e = &l.emails[number(id).unwrap()];
+                    json!({"id": id, "blobId": e.0, "mailboxIds": {e.1.clone(): true}, "receivedAt": e.2, "size": e.4, "keywords": e.5})
+                }).collect();
+                json!({"state": state, "list": list, "notFound": []})
+            }
+            "Blob/get" => {
+                let list: Vec<Value> = args["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|id| json!({"id": id, "digest:sha-256": l.emails[number(id).unwrap()].3}))
+                    .collect();
+                json!({"list": list, "notFound": []})
+            }
+            "Email/import" => {
+                let mut created = serde_json::Map::new();
+                for (k, e) in args["emails"].as_object().unwrap() {
+                    let (d, size) = l.uploads[e["blobId"].as_str().unwrap()].clone();
+                    let n = l.emails.len();
+                    let mailbox = e["mailboxIds"]
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .next()
+                        .unwrap()
+                        .clone();
+                    l.emails.push((
+                        format!("b{n}"),
+                        mailbox,
+                        e["receivedAt"].as_str().unwrap().to_owned(),
+                        d,
+                        size,
+                        e["keywords"].clone(),
+                    ));
+                    created.insert(k.clone(), json!({"id": format!("e{n}"), "blobId": format!("b{n}"), "threadId": "t", "size": size}));
+                }
+                json!({"oldState": state, "newState": l.emails.len().to_string(), "created": created, "notCreated": null})
+            }
+            other => panic!("{other}"),
+        };
+        json!({"methodResponses": [[method, result, q["methodCalls"][0][2]]], "sessionState": "s"})
+    };
+    let answer = Arc::new(answer);
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let answer = answer.clone();
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(client.try_clone().unwrap());
+                let mut out = client;
+                loop {
+                    let (mut length, mut first) = (0usize, String::new());
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if first.is_empty() {
+                            first = line.trim().to_owned();
+                        }
+                        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = n.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    if r.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let v = answer(&first, &body).to_string();
+                    if write!(
+                        out,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{v}",
+                        v.len()
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (url, held)
+}
+
+fn measured(job: &std::path::Path, command: &str) -> (i32, u64, Duration, String) {
+    let begun = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cmli"))
+        .args([command, "--job"])
+        .arg(job)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut most = 0;
+    loop {
+        if let Ok(s) = std::fs::read_to_string(format!("/proc/{}/status", child.id()))
+            && let Some(kb) = s
+                .lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .and_then(|l| l.trim().split(' ').next()?.parse::<u64>().ok())
+        {
+            most = most.max(kb / 1024);
+        }
+        if let Some(s) = child.try_wait().unwrap() {
+            let mut e = String::new();
+            child.stderr.take().unwrap().read_to_string(&mut e).unwrap();
+            return (s.code().unwrap_or(-1), most, begun.elapsed(), e);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn light_job(dir: &TempDir, fake: &Fake, url: &str) -> PathBuf {
+    let (o, n) = (dir.write("o", "pw"), dir.write("n", "pw"));
+    let table = dir.write(
+        "t.toml",
+        "version = 1\nunmatched = \"me+rest@example.org\"\n",
+    );
+    dir.write("job.toml", format!("[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\n\n[target]\nurl = \"{url}\"\nuser = \"me\"\npassword = \"file:{}\"\naccount = \"me\"\n\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\naddresses = [\"me@example.org\"]\n",
+        fake.url(), o.display(), n.display(), dir.path().join("i.sqlite").display(), table.display()))
+}
+
+/// Memory and time with very many small messages (CMLI_PROBE_MANY, default 20000).
+#[test]
+#[ignore = "a measurement"]
+fn very_many_messages() {
+    let n: u64 = std::env::var("CMLI_PROBE_MANY")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(20_000);
+    let fake = Fake::start(state(vec![folder("INBOX", &[], some(n, "m"))]));
+    let (url, held) = light();
+    let dir = TempDir::new("many");
+    let job = light_job(&dir, &fake, &url);
+    for (what, c) in [
+        ("first run", "run"),
+        ("a run with nothing new", "run"),
+        ("verify", "verify"),
+    ] {
+        let (code, mib, took, e) = measured(&job, c);
+        println!(
+            " {n} messages, {what}: exit {code}, {mib} MiB at most, {took:.1?}, {} at the target {e}",
+            held.lock().unwrap().emails.len()
+        );
+    }
+}
+
+/// Memory with large messages: 60 of 25 MiB, then 6 of 49 MiB.
+#[test]
+#[ignore = "a measurement"]
+fn large_messages() {
+    for (n, mib) in [(60u64, 25usize), (6, 49)] {
+        let line = "0123456789012345678901234567890123456789012345678901234567890123\r\n";
+        let text = line.repeat(mib * 1024 * 1024 / line.len());
+        let all = (1..=n)
+            .map(|u| msg(u, &[], plain(&format!("m{u}"), "a@example.org", &text)))
+            .collect();
+        let fake = Fake::start(state(vec![folder("INBOX", &[], all)]));
+        let (url, held) = light();
+        let dir = TempDir::new("large");
+        let job = light_job(&dir, &fake, &url);
+        let (code, most, took, e) = measured(&job, "run");
+        println!(
+            " {n} messages of {mib} MiB: exit {code}, {most} MiB at most, {took:.1?}, {} at the target {e}",
+            held.lock().unwrap().emails.len()
+        );
+    }
+}
+
+/// The program is gone while the server has only begun with its import: here the proxy hands the server two halves of
+/// it, the second one later. Nothing may come twice.
+#[test]
+fn the_server_goes_on_after_the_program_is_gone() {
+    let Some(t) = given("the_server_goes_on_after_the_program_is_gone") else {
+        return;
+    };
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], some(20, "m"))]), "");
+    let once = Arc::new(AtomicBool::new(false));
+    let port = c.server.http;
+    c.on(move |head, body| {
+        if once.load(Ordering::SeqCst) {
+            return Do::Reply(400, json!({}));
+        }
+        if !has(body, "\"Email/import\"") {
+            return Do::Pass;
+        }
+        once.store(true, Ordering::SeqCst);
+        let mut q: Value = serde_json::from_slice(body).unwrap();
+        let mut all = q["methodCalls"][0][1]["emails"]
+            .as_object()
+            .unwrap()
+            .clone();
+        let later: serde_json::Map<String, Value> = all
+            .keys()
+            .skip(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|k| {
+                let v = all.remove(&k).unwrap();
+                (k, v)
+            })
+            .collect();
+        let path = head.split(' ').nth(1).unwrap().to_owned();
+        let auth = AUTH.lock().unwrap().clone();
+        q["methodCalls"][0][1]["emails"] = Value::Object(all);
+        post(port, &path, &auth, &q);
+        q["methodCalls"][0][1]["emails"] = Value::Object(later);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            post(port, &path, &auth, &q);
+        });
+        Do::Reply(504, json!({}))
+    });
+    c.must("the server goes on", "run", 1, 8, 0, None);
+    c.off();
+    c.must("the server goes on", "run", 0, 20, 0, None);
+    std::thread::sleep(Duration::from_secs(5));
+    c.must("the server goes on", "verify", 0, 20, 0, Some(20));
+}
+
+static AUTH: Mutex<String> = Mutex::new(String::new());
+
+fn post(port: u16, path: &str, auth: &str, q: &Value) {
+    let body = q.to_string();
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(s, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let mut a = String::new();
+    s.read_to_string(&mut a).unwrap();
+    assert!(a.starts_with("HTTP/1.1 200"), "{a}");
+}

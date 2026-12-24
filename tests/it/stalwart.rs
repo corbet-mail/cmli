@@ -93,6 +93,7 @@ pub struct Server {
     pub smtp: u16,
     pub sieve: u16,
     log: PathBuf,
+    program: PathBuf,
 }
 
 /// The lowest port this process takes for its servers.
@@ -275,7 +276,44 @@ impl Server {
             smtp,
             sieve,
             log,
+            program: tools.stalwart.clone(),
         }
+    }
+
+    /// Kills the server and starts it on the same data.
+    pub fn restart(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        let out = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.log)
+            .unwrap();
+        self.child = Some(
+            Command::new(&self.program)
+                .arg(format!(
+                    "--config={}",
+                    self._dir.path().join("config.json").display()
+                ))
+                .env("STALWART_RECOVERY_ADMIN", ADMIN)
+                .env(
+                    "STALWART_PUBLIC_URL",
+                    format!("http://127.0.0.1:{}", self.http),
+                )
+                .stdin(Stdio::null())
+                .stdout(out.try_clone().unwrap())
+                .stderr(out)
+                .spawn()
+                .unwrap(),
+        );
+        wait_for_port(self.http, Speaks::Http, "the server", &self.log);
+        wait_for_port(
+            self.imap,
+            Speaks::Imap,
+            "the server's IMAP listener",
+            &self.log,
+        );
     }
 
     pub fn old(&self) -> Account {
