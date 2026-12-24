@@ -1,0 +1,157 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! The target as `empty` asks it before each portion: emails and the digests of their content.
+
+use crate::fake_imap::FakeMsg;
+use crate::fake_jmap;
+use base64::Engine as _;
+use cmli::receipt::{Arrived, Folder};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+pub struct State {
+    /// Email id (its blob id too) and its content.
+    pub emails: Vec<(String, Vec<u8>)>,
+    /// The content of destroyed emails, which a server can still be asked about for a while.
+    gone: Vec<(String, Vec<u8>)>,
+    /// Every email id that changed, in order; the state is the length.
+    changed: Vec<String>,
+    /// Destroy this one when the digests are asked for the n-th time.
+    pub destroy_on_ask: Option<(u32, String)>,
+    pub asked: u32,
+}
+
+impl State {
+    pub fn destroy(&mut self, id: &str) {
+        let (gone, emails) = std::mem::take(&mut self.emails)
+            .into_iter()
+            .partition(|(i, _)| i == id);
+        self.emails = emails;
+        let gone: Vec<(String, Vec<u8>)> = gone;
+        self.gone.extend(gone);
+        self.changed.push(id.to_owned());
+    }
+
+    pub fn alter(&mut self, id: &str) {
+        for (_, raw) in self.emails.iter_mut().filter(|(i, _)| i == id) {
+            raw.push(b'x');
+        }
+        self.changed.push(id.to_owned());
+    }
+}
+
+pub struct Held {
+    pub url: String,
+    pub state: Arc<Mutex<State>>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn answer(st: &mut State, name: &str, args: &Value) -> Value {
+    let wanted: Vec<&str> = args["ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let now = st.changed.len().to_string();
+    match name {
+        "Email/get" => {
+            let (mut list, mut gone) = (Vec::new(), Vec::new());
+            for id in wanted {
+                match st.emails.iter().find(|(i, _)| i == id) {
+                    Some((id, _)) => list.push(json!({"id": id, "blobId": id})),
+                    None => gone.push(id),
+                }
+            }
+            json!({"state": now, "list": list, "notFound": gone})
+        }
+        "Email/query" => {
+            let ids: Vec<&String> = if args.get("anchor").is_some() {
+                Vec::new()
+            } else {
+                st.emails.iter().map(|(i, _)| i).collect()
+            };
+            json!({"ids": ids, "position": 0, "queryState": "q", "canCalculateChanges": false})
+        }
+        "Email/changes" => {
+            let since: usize = args["sinceState"].as_str().unwrap().parse().unwrap();
+            let (there, gone): (Vec<&String>, Vec<&String>) = st.changed[since..]
+                .iter()
+                .partition(|id| st.emails.iter().any(|(i, _)| i == *id));
+            json!({"oldState": since.to_string(), "newState": now, "hasMoreChanges": false,
+                   "created": [], "updated": there, "destroyed": gone})
+        }
+        "Blob/get" => {
+            st.asked += 1;
+            if let Some((n, id)) = st.destroy_on_ask.clone()
+                && n == st.asked
+            {
+                st.destroy(&id);
+            }
+            let list: Vec<Value> = wanted
+                .iter()
+                .map(|id| {
+                    let raw = st.emails.iter().chain(&st.gone).find(|(i, _)| i == id);
+                    let raw = raw.map_or(Vec::new(), |(_, r)| r.clone());
+                    let digest =
+                        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&raw));
+                    json!({"id": id, "digest:sha-256": digest})
+                })
+                .collect();
+            json!({"list": list, "notFound": []})
+        }
+        other => panic!("not expected: {other}"),
+    }
+}
+
+impl Held {
+    pub fn start() -> Held {
+        let state = Arc::new(Mutex::new(State::default()));
+        let shared = state.clone();
+        let fake = fake_jmap::start(
+            &["person".to_owned()],
+            Box::new(move |calls| {
+                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(calls
+                    .iter()
+                    .map(|c| {
+                        let name = c[0].as_str().unwrap();
+                        json!([name, answer(&mut st, name, &c[1]), c[2]])
+                    })
+                    .collect())
+            }),
+        );
+        Held {
+            url: fake.url,
+            state,
+        }
+    }
+
+    pub fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes in every message the folder of a receipt lists, and says so in the receipt.
+    pub fn prove(&self, folder: &mut Folder, messages: &[FakeMsg]) {
+        let mut st = self.state();
+        for (uid, _) in &folder.messages {
+            let Some(m) = messages.iter().find(|m| m.uid == *uid) else {
+                continue;
+            };
+            let id = format!("{}-{uid}", folder.name.replace(' ', "-"));
+            st.emails.push((id.clone(), m.raw.clone()));
+            let copy = Arrived {
+                account: "person".into(),
+                blob: id,
+                sha256: hex(&Sha256::digest(&m.raw)),
+            };
+            folder.arrived.insert(*uid, copy);
+        }
+    }
+}

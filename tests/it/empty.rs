@@ -4,6 +4,7 @@
 //! The emptying command, against the fake IMAP source only: it never runs against anything real in a test.
 
 use crate::fake_imap::{Fake, State, folder, msg};
+use crate::held::Held;
 use crate::support::{TempDir, message};
 use cmli::empty::{self, Mode};
 use cmli::error::Error;
@@ -62,6 +63,7 @@ struct Case {
     dir: TempDir,
     fake: Fake,
     job: Job,
+    held: Held,
 }
 
 /// A job, a receipt that proves INBOX 1-3 and Receipts 1 (INBOX 4 arrived after verification), a running fake.
@@ -78,10 +80,12 @@ fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut 
     let fake = Fake::start(state);
     let secret = dir.write("source.pw", "pw");
     let target = dir.write("target.pw", "tp");
+    let held = Held::start();
     let text = format!(
-        "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\nskip_roles = [\"trash\"]\n\n[target]\nurl = \"https://mail.example.net\"\nuser = \"admin\"\npassword = \"file:{}\"\naccount = \"person\"\n\n[archive]\npath = \"{}\"\n",
+        "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\nskip_roles = [\"trash\"]\n\n[target]\nurl = \"{}\"\nuser = \"admin\"\npassword = \"file:{}\"\naccount = \"person\"\n\n[archive]\npath = \"{}\"\n",
         fake.url(),
         secret.display(),
+        held.url,
         target.display(),
         dir.path().join("archive.sqlite").display()
     );
@@ -92,10 +96,12 @@ fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut 
         source: receipt::Place {
             url: fake.url(),
             who: "user".into(),
+            act_as: None,
         },
         target: receipt::Place {
-            url: "https://mail.example.net".into(),
+            url: held.url.clone(),
             who: "person".into(),
+            act_as: None,
         },
         folders: vec![
             receipt::Folder {
@@ -103,20 +109,32 @@ fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut 
                 uidvalidity: 1000,
                 messages: vec![(1, sizes.0), (2, sizes.1), (3, sizes.2)],
                 gm_msgids: Default::default(),
+                arrived: Default::default(),
             },
             receipt::Folder {
                 name: "Receipts".into(),
                 uidvalidity: 1000,
                 messages: vec![(1, sizes.3)],
                 gm_msgids: Default::default(),
+                arrived: Default::default(),
             },
         ],
         target_limit: None,
         too_large: 0,
     };
+    let originals = source();
+    for f in &mut r.folders {
+        let there = originals.folders.iter().find(|o| o.name == f.name).unwrap();
+        held.prove(f, &there.messages);
+    }
     mutate_receipt(&mut r);
     r.write(&job.receipt_path().unwrap()).unwrap();
-    Case { dir, fake, job }
+    Case {
+        dir,
+        fake,
+        job,
+        held,
+    }
 }
 
 fn plan_phrase(c: &Case, mode: Mode) -> String {
@@ -406,7 +424,7 @@ fn a_limit_takes_only_the_first_proven_messages_and_the_phrase_names_it() {
     let c = case(|_| {}, |_| {});
     let p = empty::plan(&c.job, Mode::Delete, Some(2), quick(), receipt::now()).unwrap();
     assert_eq!(p.total, 2);
-    assert!(p.phrase.contains("only the first 2 proven"), "{}", p.phrase);
+    assert!(p.phrase.contains("only the next 2"), "{}", p.phrase);
     // The phrase of the unlimited plan does not carry out the limited one, nor the other way round.
     let whole = plan_phrase(&c, Mode::Delete);
     let refused = empty::run(
@@ -418,7 +436,7 @@ fn a_limit_takes_only_the_first_proven_messages_and_the_phrase_names_it() {
         &mut Vec::new(),
     );
     assert!(refused.is_err());
-    for expected in [2, 0] {
+    for expected in [2, 2, 0] {
         let mut out = Vec::new();
         let p = empty::plan(&c.job, Mode::Delete, Some(2), quick(), receipt::now()).unwrap();
         let done = empty::run(
@@ -430,14 +448,10 @@ fn a_limit_takes_only_the_first_proven_messages_and_the_phrase_names_it() {
             &mut out,
         )
         .unwrap();
-        assert_eq!(
-            done.unwrap().removed,
-            expected,
-            "a second trial takes nothing more"
-        );
+        assert_eq!(done.unwrap().removed, expected, "equal portions go on");
     }
-    assert_eq!(uids(&c, "INBOX"), [3, 4]);
-    assert_eq!(uids(&c, "Receipts"), [1]);
+    assert_eq!(uids(&c, "INBOX"), [4]);
+    assert_eq!(uids(&c, "Receipts"), Vec::<u64>::new());
 }
 
 #[test]
@@ -484,9 +498,10 @@ fn the_command_needs_an_explicit_way_and_only_shows_the_plan_without_the_phrase(
     let job_file = c.dir.write(
         "job.toml",
         format!(
-            "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\nskip_roles = [\"trash\"]\n\n[target]\nurl = \"https://mail.example.net\"\nuser = \"admin\"\npassword = \"file:{}\"\naccount = \"person\"\n\n[archive]\npath = \"{}\"\n",
+            "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\nskip_roles = [\"trash\"]\n\n[target]\nurl = \"{}\"\nuser = \"admin\"\npassword = \"file:{}\"\naccount = \"person\"\n\n[archive]\npath = \"{}\"\n",
             c.fake.url(),
             c.dir.path().join("source.pw").display(),
+            c.held.url,
             c.dir.path().join("target.pw").display(),
             c.dir.path().join("archive.sqlite").display()
         ),
@@ -529,4 +544,76 @@ fn the_command_needs_an_explicit_way_and_only_shows_the_plan_without_the_phrase(
     );
     assert!(String::from_utf8_lossy(&carried.stdout).contains("removed 4 messages"));
     assert_eq!(uids(&c, "INBOX"), [4]);
+}
+
+#[test]
+fn without_labels_too_the_copy_is_asked_for_and_what_left_is_on_record() {
+    for offer_move in [true, false] {
+        let c = case(|s| s.offer_move = offer_move, |_| {});
+        let id = c.held.state().emails[0].0.clone();
+        c.held.state().destroy(&id);
+        let mode = Mode::Trash;
+        let p = empty::plan(&c.job, mode, None, quick(), receipt::now()).unwrap();
+        let carry = |c: &Case| {
+            empty::run(
+                &c.job,
+                mode,
+                None,
+                Some(&p.phrase),
+                quick(),
+                &mut Vec::new(),
+            )
+        };
+        assert!(matches!(carry(&c).unwrap_err(), Error::Mismatch(_)));
+        // the folder was opened, and nothing was done in it
+        assert_eq!(write_verbs(&c), ["SELECT"]);
+        assert_eq!(uids(&c, "INBOX"), [1, 2, 3, 4]);
+        assert!(cmli::journal::records(&c.job).unwrap().is_empty());
+    }
+    let c = case(|_| {}, |_| {});
+    let p = empty::plan(&c.job, Mode::Delete, None, quick(), receipt::now()).unwrap();
+    empty::run(
+        &c.job,
+        Mode::Delete,
+        None,
+        Some(&p.phrase),
+        quick(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let records = cmli::journal::records(&c.job).unwrap();
+    let mut places: Vec<(&str, u64)> = records.iter().map(|r| (r.folder.as_str(), r.uid)).collect();
+    places.sort_unstable();
+    assert_eq!(
+        places,
+        [("INBOX", 1), ("INBOX", 2), ("INBOX", 3), ("Receipts", 1)]
+    );
+    assert!(
+        records
+            .iter()
+            .all(|r| r.gm.is_none() && r.sha256.len() == 64)
+    );
+}
+
+#[test]
+fn without_labels_the_move_is_announced_first_and_a_damaged_journal_stops_the_plan() {
+    let c = case(|s| s.refuse_copy = true, |_| {});
+    let p = empty::plan(&c.job, Mode::Trash, None, quick(), receipt::now()).unwrap();
+    let carried = empty::run(
+        &c.job,
+        Mode::Trash,
+        None,
+        Some(&p.phrase),
+        quick(),
+        &mut Vec::new(),
+    );
+    assert!(carried.is_err());
+    // on record although the server then refused: what was about to be done
+    assert_eq!(cmli::journal::records(&c.job).unwrap().len(), 3);
+
+    let mut path = c.job.receipt_path().unwrap().into_os_string();
+    path.push(".journal");
+    std::fs::write(path, "nonsense\n").unwrap();
+    let err = empty::plan(&c.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
+    assert!(err.to_string().contains("damaged"), "{err}");
 }

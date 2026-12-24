@@ -38,6 +38,8 @@ pub struct SourceMsg {
 #[derive(Debug, Clone)]
 pub struct TargetItem {
     pub sha256: [u8; 32],
+    /// The blob id of the email.
+    pub blob: String,
     pub mailboxes: BTreeSet<String>,
 }
 
@@ -350,7 +352,11 @@ pub fn read_target(job: &Job, archive: &Archive) -> Result<Vec<TargetItem>> {
                 .filter_map(|id| by_id.get(id.as_str()))
                 .map(|m| mailbox_key(m.role.as_deref(), &target_path(&by_id, &m.id)))
                 .collect();
-            Some(TargetItem { sha256, mailboxes })
+            Some(TargetItem {
+                sha256,
+                blob: e.blob_id,
+                mailboxes,
+            })
         })
         .collect();
     Ok(items)
@@ -382,9 +388,49 @@ fn by_folder(
                 uidvalidity,
                 messages,
                 gm_msgids,
+                arrived: BTreeMap::new(),
             }
         })
         .collect()
+}
+
+/// Says for each listed message which email of the target proves it: one with its content, outside trash
+/// and junk if there is one.
+fn name_copies(
+    folders: &mut [receipt::Folder],
+    archive: &Archive,
+    target: &[TargetItem],
+    account: &str,
+) {
+    let mut by_digest: HashMap<[u8; 32], &TargetItem> = HashMap::new();
+    for t in target {
+        let lasts = t
+            .mailboxes
+            .iter()
+            .any(|m| !m.eq_ignore_ascii_case("role:trash") && !m.eq_ignore_ascii_case("role:junk"));
+        if lasts {
+            by_digest.insert(t.sha256, t);
+        } else {
+            by_digest.entry(t.sha256).or_insert(t);
+        }
+    }
+    for f in folders {
+        for (uid, _) in &f.messages {
+            let local = archive.imap.get(&(f.name.clone(), f.uidvalidity, *uid));
+            let Some(t) = local
+                .and_then(|l| archive.emails.get(l))
+                .and_then(|e| by_digest.get(&e.sha256))
+            else {
+                continue;
+            };
+            let copy = receipt::Arrived {
+                account: account.to_owned(),
+                blob: t.blob.clone(),
+                sha256: t.sha256.iter().map(|b| format!("{b:02x}")).collect(),
+            };
+            f.arrived.insert(*uid, copy);
+        }
+    }
 }
 
 /// Verifies the job. On success an IMAP source gets a receipt; on any problem a stale receipt is removed.
@@ -398,8 +444,10 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
             "verify reaches the target with ordinary certificate checks; target.tls_pin is for the copy engine only".into(),
         ));
     }
-    let archive = Archive::open(&job.archive()?.path)?;
     let path = receipt_path(job)?;
+    // An older receipt does not outlive the start of a new check.
+    Receipt::discard(&path)?;
+    let archive = Archive::open(&job.archive()?.path)?;
     let mut report;
     let mut folders: Vec<receipt::Folder> = Vec::new();
     let limit = limits::of(job)?.required()?;
@@ -422,6 +470,7 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
             report.source = "imap".into();
             report.too_large = too_large;
             folders = by_folder(proven, &gm);
+            name_copies(&mut folders, &archive, &target, &job.target()?.account);
         }
         SourceKind::Takeout | SourceKind::Maildir => {
             report = verify_local(job, &archive, limit)?;
@@ -432,13 +481,11 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
         let receipt = Receipt {
             version: receipt::VERSION,
             created: receipt::now(),
-            source: receipt::Place {
-                url: job.source.url.clone().unwrap_or_default(),
-                who: job.source.user.clone().unwrap_or_default(),
-            },
+            source: receipt::Place::source(&job.source),
             target: receipt::Place {
                 url: target.url.clone(),
                 who: target.account.clone(),
+                act_as: None,
             },
             folders,
             target_limit: limit,
@@ -446,8 +493,6 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
         };
         receipt.write(&path)?;
         report.receipt = Some(path.display().to_string());
-    } else {
-        Receipt::discard(&path)?;
     }
     Ok(report)
 }
@@ -668,6 +713,7 @@ mod tests {
 
     fn item(h: u8, boxes: &[&str]) -> TargetItem {
         TargetItem {
+            blob: format!("b{h}"),
             sha256: sha(h),
             mailboxes: boxes.iter().map(|b| (*b).to_owned()).collect(),
         }

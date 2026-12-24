@@ -10,6 +10,7 @@ use super::{Key, SCHEMA, carried, key, sql};
 use crate::error::Result;
 use crate::inventory::Store;
 use crate::job::Job;
+use crate::receipt::Arrived;
 use crate::sorting::{Item, Work};
 use cmll::{AccountId, mail};
 use std::collections::{HashMap, HashSet};
@@ -39,6 +40,8 @@ pub struct Proof {
     pub lost: u64,
     /// The messages proven: source folder, `UIDVALIDITY`, uid and the size the source lists.
     pub proven: Vec<(String, u64, u64, u64)>,
+    /// The copy that proves each of them, by source folder, `UIDVALIDITY` and uid.
+    pub copies: HashMap<(String, u64, u64), Arrived>,
 }
 
 impl Proof {
@@ -181,7 +184,7 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
             continue;
         }
         let mut account = Listed::of(&t, a)?;
-        prove(&t, a, work, &mut account, &items, &mut proof)?;
+        prove((&t, &t.names[i]), a, work, &mut account, &items, &mut proof)?;
         for row in earlier {
             let found = account.claim_blob(row).is_some()
                 || account
@@ -229,7 +232,7 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
 
 /// Matches the messages of one account with its emails, one for one.
 fn prove(
-    t: &Target,
+    (t, name): (&Target, &str),
     a: &AccountId,
     work: &Work,
     account: &mut Listed,
@@ -295,6 +298,14 @@ fn prove(
             proof.short += 1;
             continue;
         }
+        let copy = Arrived {
+            account: name.to_owned(),
+            blob: h.blob.clone(),
+            sha256: account.sha.get(&h.blob).cloned().unwrap_or_default(),
+        };
+        proof
+            .copies
+            .insert((item.folder.clone(), item.uidvalidity, item.uid), copy);
         proof
             .proven
             .push((item.folder.clone(), item.uidvalidity, item.uid, item.size));

@@ -18,6 +18,7 @@ mod extract;
 mod fake_imap;
 mod fake_jmap;
 mod gmail_empty;
+mod held;
 mod inventory;
 #[cfg(unix)]
 mod real;

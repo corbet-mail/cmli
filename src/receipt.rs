@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
@@ -33,6 +33,20 @@ pub struct Place {
     pub url: String,
     /// The login for a source, the account name for a target.
     pub who: String,
+    /// A source signed in to as a master user: whose mail the login opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act_as: Option<String>,
+}
+
+impl Place {
+    /// The source a job names, with everything that says whose mail it is.
+    pub fn source(s: &crate::job::Source) -> Place {
+        Place {
+            url: s.url.clone().unwrap_or_default(),
+            who: s.user.clone().unwrap_or_default(),
+            act_as: s.act_as.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +58,19 @@ pub struct Folder {
     /// Gmail: `X-GM-MSGID` by uid. A receipt without them cannot empty a Gmail source.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gm_msgids: BTreeMap<u64, u64>,
+    /// By uid: the copy at the target that proves the message. `empty` asks for it again before it moves.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub arrived: BTreeMap<u64, Arrived>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Arrived {
+    /// The account of the target that holds it.
+    pub account: String,
+    /// The blob id of the email there.
+    pub blob: String,
+    /// The SHA-256 of its content, as hex.
+    pub sha256: String,
 }
 
 pub fn now() -> u64 {
@@ -94,10 +121,11 @@ impl Receipt {
     }
 
     /// Removes a receipt that no longer describes the truth. Only a file this tool wrote is touched.
+    /// A receipt that stays usable is a failure: `empty` would act on it.
     pub fn discard(path: &Path) -> Result<()> {
         match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::Io(format!(
-                "an older receipt could not be removed from {}: {e}",
+                "the earlier receipt {} cannot be removed: {e}",
                 path.display()
             ))),
             _ => Ok(()),
@@ -116,16 +144,19 @@ mod tests {
             source: Place {
                 url: "imaps://imap.example.org".into(),
                 who: "person".into(),
+                act_as: None,
             },
             target: Place {
                 url: "https://mail.example.net".into(),
                 who: "person".into(),
+                act_as: None,
             },
             folders: vec![Folder {
                 name: "INBOX".into(),
                 uidvalidity: 7,
                 messages: vec![(1, 100), (2, 200)],
                 gm_msgids: BTreeMap::new(),
+                arrived: BTreeMap::new(),
             }],
             target_limit: None,
             too_large: 0,
@@ -142,6 +173,9 @@ mod tests {
         assert_eq!(Receipt::read(&path).unwrap(), r);
         assert_eq!(r.total(), 2);
         Receipt::discard(&path).unwrap();
+        Receipt::discard(&path).unwrap();
+        // what cannot be removed is said
+        assert!(Receipt::discard(&dir).is_err());
         assert!(Receipt::read(&path).is_err());
         let _ = std::fs::remove_dir(&dir);
     }

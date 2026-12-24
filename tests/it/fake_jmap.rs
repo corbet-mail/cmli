@@ -31,8 +31,15 @@ pub fn start(accounts: &[String], answer: Box<Answer>) -> Fake {
         .collect();
     let session = json!({
         "apiUrl": format!("{url}/api"),
+        "downloadUrl": format!("{url}/download/{{accountId}}/{{blobId}}/{{name}}"),
+        "uploadUrl": format!("{url}/upload/{{accountId}}"),
+        "eventSourceUrl": format!("{url}/events"),
+        "state": "s",
+        "username": "admin",
+        "primaryAccounts": {},
         "accounts": listed,
-        "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500, "maxObjectsInSet": 500}},
+        "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500, "maxObjectsInSet": 500},
+            "urn:ietf:params:jmap:blob": {}},
     });
     let answer: Arc<Answer> = Arc::from(answer);
     std::thread::spawn(move || {

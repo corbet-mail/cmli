@@ -1,113 +1,187 @@
 // SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 
-//! What `empty` moved into Gmail's Trash folder, so that a message the owner takes back out of it is left
-//! alone from then on. One JSON line per message and step, appended and flushed; a half-written line is ignored.
+//! What `empty` moved or removed at a source, beside the receipt. It is the record that does not depend on
+//! the inventory: each line names the message at the source and the content the target was proven to hold.
+//! One JSON line per message and step, appended and flushed before the step that depends on it. A last line
+//! without its line end was never acted on and is dropped; anything else that cannot be read stops the tool.
 
 use crate::error::{Error, Result};
+use crate::job::Job;
+use crate::receipt::Place;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
-    /// About to be moved into the Trash folder.
+    /// About to be moved or removed.
     Moving,
-    /// Seen to have arrived there.
+    /// Seen to have left.
     Moved,
+}
+
+/// One message, as `empty` knew it when it took it from the source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// Gmail's `X-GM-MSGID`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gm: Option<u64>,
+    /// Where it was: folder, `UIDVALIDITY` and uid.
+    pub folder: String,
+    pub uidvalidity: u64,
+    pub uid: u64,
+    /// Of the content the target was proven to hold, as hex.
+    pub sha256: String,
+    /// `RFC822.SIZE` at the source.
+    pub size: u64,
+    /// The target server and account it was proven at.
+    pub server: String,
+    pub account: String,
+}
+
+/// What names a message at the source: Gmail's id, else its place.
+type Name = (Option<u64>, String, u64, u64);
+
+impl Record {
+    fn name(&self) -> Name {
+        match self.gm {
+            Some(gm) => (Some(gm), String::new(), 0, 0),
+            None => (None, self.folder.clone(), self.uidvalidity, self.uid),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Line {
-    url: String,
-    user: String,
-    gm: u64,
+    /// The source and login, as in the receipt.
+    source: Place,
     state: State,
-    /// `moving`: the UIDVALIDITY of All Mail and the uid it had there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    from: Option<(u64, u64)>,
+    #[serde(flatten)]
+    record: Record,
 }
 
-/// This account's messages, by Gmail id.
-#[derive(Debug, Default, PartialEq, Eq)]
+/// The Gmail messages of the journal, by Gmail id.
+#[derive(Debug, Default)]
 pub struct Known {
-    /// Seen in the Trash folder after a move.
-    pub moved: BTreeSet<u64>,
-    /// Announced, and never seen there: a run stopped during the move.
-    pub moving: BTreeMap<u64, Option<(u64, u64)>>,
+    /// Seen to have left after a move.
+    pub moved: BTreeMap<u64, Record>,
+    /// Announced, and never seen to have left: a run stopped during the move.
+    pub moving: BTreeMap<u64, Record>,
 }
 
 pub struct Journal {
     path: PathBuf,
-    url: String,
-    user: String,
+    source: Place,
+}
+
+/// Every message `empty` ever announced or took from this job's source, once each. `verify` asks the target
+/// for all of them, whatever the inventory knows. No journal gives an empty list.
+pub fn records(job: &Job) -> Result<Vec<Record>> {
+    let mut out: BTreeMap<Name, Record> = BTreeMap::new();
+    for (_, record) in Journal::of(job)?.read()? {
+        out.entry(record.name()).or_insert(record);
+    }
+    Ok(out.into_values().collect())
 }
 
 impl Journal {
-    pub fn new(path: PathBuf, url: &str, user: &str) -> Journal {
-        Journal {
-            path,
-            url: url.to_owned(),
-            user: user.to_owned(),
-        }
+    pub fn of(job: &Job) -> Result<Journal> {
+        let mut path = job.receipt_path()?.into_os_string();
+        path.push(".journal");
+        Ok(Journal {
+            path: path.into(),
+            source: Place::source(&job.source),
+        })
     }
 
     fn io(&self, e: std::io::Error) -> Error {
         Error::Io(format!("the journal {}: {e}", self.path.display()))
     }
 
-    pub fn read(&self) -> Result<Known> {
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Known::default()),
-            Err(e) => return Err(self.io(e)),
-        };
-        let mut out = Known::default();
-        for l in text
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Line>(l).ok())
-            .filter(|l| l.url == self.url && l.user == self.user)
-        {
-            match l.state {
-                State::Moved => {
-                    out.moved.insert(l.gm);
-                }
-                State::Moving => {
-                    out.moving.insert(l.gm, l.from);
-                }
-            }
+    fn bytes(&self) -> Result<Vec<u8>> {
+        match std::fs::read(&self.path) {
+            Ok(b) => Ok(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(self.io(e)),
         }
-        out.moving.retain(|gm, _| !out.moved.contains(gm));
+    }
+
+    /// Every finished line.
+    fn read(&self) -> Result<Vec<(State, Record)>> {
+        let bytes = self.bytes()?;
+        let finished = &bytes[..finished(&bytes)];
+        let mut out = Vec::new();
+        for (n, text) in finished.split(|b| *b == b'\n').enumerate() {
+            if text.is_empty() {
+                continue;
+            }
+            let line: Line = serde_json::from_slice(text).map_err(|_| {
+                Error::Refused(format!(
+                    "the journal {} is damaged at line {}: it says what left the source, so nothing is done \
+                     until it is whole again",
+                    self.path.display(),
+                    n + 1
+                ))
+            })?;
+            if line.source != self.source {
+                return Err(Error::Refused(format!(
+                    "the journal {} belongs to another source or login",
+                    self.path.display()
+                )));
+            }
+            out.push((line.state, line.record));
+        }
+        Ok(out)
+    }
+
+    pub fn known(&self) -> Result<Known> {
+        let mut out = Known::default();
+        for (state, record) in self.read()? {
+            let Some(gm) = record.gm else { continue };
+            match state {
+                State::Moved => out.moved.insert(gm, record),
+                State::Moving => out.moving.insert(gm, record),
+            };
+        }
+        out.moving.retain(|gm, _| !out.moved.contains_key(gm));
         Ok(out)
     }
 
     /// Records one step for these messages and returns only when it is on disk.
-    pub fn record(&self, state: State, ids: &[(u64, Option<(u64, u64)>)]) -> Result<()> {
-        // A line cut short by an earlier stop must not swallow the first new one.
-        let mut text = String::from("\n");
-        for (gm, from) in ids {
+    pub fn record(&self, state: State, records: &[Record]) -> Result<()> {
+        let mut text = Vec::new();
+        for record in records {
             let line = Line {
-                url: self.url.clone(),
-                user: self.user.clone(),
-                gm: *gm,
+                source: self.source.clone(),
                 state,
-                from: *from,
+                record: record.clone(),
             };
-            text.push_str(&serde_json::to_string(&line).map_err(|e| Error::Io(e.to_string()))?);
-            text.push('\n');
+            serde_json::to_writer(&mut text, &line).map_err(|e| Error::Io(e.to_string()))?;
+            text.push(b'\n');
         }
+        // A line cut short by an earlier stop must not end up in the middle of the file.
+        let bytes = self.bytes()?;
+        let whole = finished(&bytes);
         let mut options = std::fs::OpenOptions::new();
-        options.append(true).create(true);
+        options.write(true).create(true).truncate(false);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
         let mut f = options.open(&self.path).map_err(|e| self.io(e))?;
-        f.write_all(text.as_bytes())
+        f.set_len(whole as u64)
+            .and_then(|()| std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0)))
+            .and_then(|_| f.write_all(&text))
             .and_then(|()| f.sync_all())
             .map_err(|e| self.io(e))
     }
+}
+
+/// The length of the lines that have their line end.
+fn finished(bytes: &[u8]) -> usize {
+    bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)
 }

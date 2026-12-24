@@ -1,0 +1,141 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! The last question before mail leaves the source: does the target still hold the copy that proves it?
+
+use crate::error::{Error, Result};
+use crate::job::Job;
+use crate::receipt::Arrived;
+use cmll::{AccountId, Client, Login, Secret, Value, mail};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write;
+
+fn failed(e: cmll::Error) -> Error {
+    match e {
+        e @ cmll::Error::Status {
+            status: 429 | 503, ..
+        } => Error::Wall(format!(
+            "the target asked for a pause: {e}; run again later, it goes on"
+        )),
+        cmll::Error::Partial { cause, .. } => failed(*cause),
+        e => Error::Target(e.to_string()),
+    }
+}
+
+/// The emails of one account, followed from change to change.
+struct Account {
+    id: AccountId,
+    state: String,
+    /// Email id to the blob id of its content.
+    emails: HashMap<String, String>,
+}
+
+pub(super) struct Check {
+    client: Client,
+    accounts: BTreeMap<String, Account>,
+}
+
+fn read(
+    client: &Client,
+    a: &AccountId,
+    ids: &[String],
+    into: &mut HashMap<String, String>,
+) -> Result<()> {
+    let got = client
+        .get(a, "Email", ids, &["id", "blobId"])
+        .map_err(failed)?;
+    for id in got.not_found {
+        into.remove(&id);
+    }
+    for e in got.list {
+        let (Some(id), Some(blob)) = (e["id"].as_str(), e["blobId"].as_str()) else {
+            return Err(Error::Target("an email came without its content".into()));
+        };
+        into.insert(id.to_owned(), blob.to_owned());
+    }
+    Ok(())
+}
+
+impl Account {
+    fn list(client: &Client, id: AccountId) -> Result<Account> {
+        let state = client.get(&id, "Email", &[], &[]).map_err(failed)?.state;
+        let ids = client
+            .ids(&id, "Email", Value::Null, Value::Null)
+            .map_err(failed)?;
+        let mut emails = HashMap::new();
+        read(client, &id, &ids, &mut emails)?;
+        Ok(Account { id, state, emails })
+    }
+
+    fn catch_up(&mut self, client: &Client) -> Result<()> {
+        let changes = client
+            .changes(&self.id, "Email", &self.state)
+            .map_err(failed)?;
+        for id in &changes.destroyed {
+            self.emails.remove(id);
+        }
+        let changed: Vec<String> = changes.created.into_iter().chain(changes.updated).collect();
+        read(client, &self.id, &changed, &mut self.emails)?;
+        self.state = changes.new_state;
+        Ok(())
+    }
+}
+
+impl Check {
+    /// Signs in to the target and lists the accounts these copies are in.
+    pub(super) fn connect<'a>(
+        job: &Job,
+        copies: impl Iterator<Item = &'a Arrived>,
+    ) -> Result<Check> {
+        let t = job.target()?;
+        let password = t.password.resolve()?;
+        let login = Login::basic(&t.url, &t.user, Secret::new(password.expose())).keep_origin();
+        let client = Client::connect(&login).map_err(failed)?;
+        let names: BTreeSet<&str> = copies.map(|c| c.account.as_str()).collect();
+        let mut accounts = BTreeMap::new();
+        for name in names {
+            let id = client.account(name).map_err(failed)?;
+            accounts.insert(name.to_owned(), Account::list(&client, id)?);
+        }
+        Ok(Check { client, accounts })
+    }
+
+    /// Stops unless the target holds every one of these copies now, with the content that was proven.
+    pub(super) fn holds<'a>(&mut self, copies: impl Iterator<Item = &'a Arrived>) -> Result<()> {
+        let mut wanted: BTreeMap<&str, Vec<&Arrived>> = BTreeMap::new();
+        for c in copies {
+            wanted.entry(&c.account).or_default().push(c);
+        }
+        for (name, copies) in wanted {
+            let account = self.accounts.get_mut(name).ok_or_else(|| {
+                Error::Target("a copy is in an account that was not listed".into())
+            })?;
+            account.catch_up(&self.client)?;
+            // the content of a removed email can still be asked for a while: the email itself must be there
+            let there: HashSet<&str> = account.emails.values().map(String::as_str).collect();
+            let blobs: Vec<String> = copies.iter().map(|c| c.blob.clone()).collect();
+            let digests = mail::digests(&self.client, &account.id, &blobs).map_err(failed)?;
+            let missing = copies
+                .iter()
+                .filter(|c| {
+                    !there.contains(c.blob.as_str())
+                        || digests.get(&c.blob).is_none_or(|d| hex(d) != c.sha256)
+                })
+                .count();
+            if missing > 0 {
+                return Err(Error::Mismatch(format!(
+                    "the target no longer holds {missing} of the messages that are next: nothing of them \
+                     was touched; run verify again"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}

@@ -202,6 +202,7 @@ fn gm_msgids(store: &Store) -> Result<HashMap<(String, u64), u64>> {
 /// One entry per source folder, under the numbering uid and content were read with.
 fn folders(
     proven: Vec<(String, u64, u64, u64)>,
+    mut copies: HashMap<(String, u64, u64), receipt::Arrived>,
     gm: &HashMap<(String, u64), u64>,
 ) -> Result<Vec<receipt::Folder>> {
     let mut out: BTreeMap<String, receipt::Folder> = BTreeMap::new();
@@ -211,6 +212,7 @@ fn folders(
             uidvalidity,
             messages: Vec::new(),
             gm_msgids: BTreeMap::new(),
+            arrived: BTreeMap::new(),
         });
         if folder.uidvalidity != uidvalidity {
             return Err(Error::Refused(
@@ -218,6 +220,9 @@ fn folders(
             ));
         }
         folder.messages.push((uid, size));
+        if let Some(copy) = copies.remove(&(name.clone(), uidvalidity, uid)) {
+            folder.arrived.insert(uid, copy);
+        }
         match gm.get(&(name, uid)) {
             Some(id) => {
                 folder.gm_msgids.insert(uid, *id);
@@ -252,15 +257,13 @@ pub fn verify(job: &Job, opts: Options) -> Result<Report> {
     Receipt {
         version: receipt::VERSION,
         created: receipt::now(),
-        source: receipt::Place {
-            url: job.source.url.clone().unwrap_or_default(),
-            who: job.source.user.clone().unwrap_or_default(),
-        },
+        source: receipt::Place::source(&job.source),
         target: receipt::Place {
             url: target.url.clone(),
             who: target.account.clone(),
+            act_as: None,
         },
-        folders: folders(proof.proven, &gm)?,
+        folders: folders(proof.proven, proof.copies, &gm)?,
         target_limit: Some(proof.target_limit),
         too_large: proof.too_large,
     }
@@ -320,16 +323,21 @@ mod tests {
         let proven = vec![("All".into(), 1, 1, 10), ("All".into(), 1, 2, 10)];
         let gm = HashMap::from([(("All".to_owned(), 1), 77)]);
         assert!(matches!(
-            folders(proven.clone(), &gm),
+            folders(proven.clone(), HashMap::new(), &gm),
             Err(Error::Refused(_))
         ));
         let both = HashMap::from([(("All".to_owned(), 1), 77), (("All".to_owned(), 2), 78)]);
-        assert_eq!(folders(proven, &both).unwrap()[0].gm_msgids.len(), 2);
+        assert_eq!(
+            folders(proven, HashMap::new(), &both).unwrap()[0]
+                .gm_msgids
+                .len(),
+            2
+        );
     }
 
     #[test]
     fn one_folder_under_two_numberings_gives_no_receipt() {
         let proven = vec![("All".into(), 1, 1, 10), ("All".into(), 2, 2, 10)];
-        assert!(folders(proven, &HashMap::new()).is_err());
+        assert!(folders(proven, HashMap::new(), &HashMap::new()).is_err());
     }
 }

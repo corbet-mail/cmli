@@ -5,6 +5,7 @@
 //! and servers that behave otherwise.
 
 use crate::fake_imap::{Fake, FakeFolder, FakeMsg, Hostile, State, folder, msg};
+use crate::held::Held;
 use crate::support::{TempDir, message};
 use cmli::empty::{self, Mode};
 use cmli::error::Error;
@@ -52,6 +53,7 @@ struct Case {
     _dir: TempDir,
     fake: Fake,
     job: Job,
+    held: Held,
 }
 
 /// A receipt that proves All Mail 1 to 3 (4 arrived after verification).
@@ -62,10 +64,12 @@ fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut 
     mutate_state(&mut state);
     let fake = Fake::start(state);
     let secret = dir.write("source.pw", "pw");
+    let held = Held::start();
     let text = format!(
-        "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\nskip_roles = [\"junk\", \"trash\"]\n\n[target]\nurl = \"https://mail.example.net\"\nuser = \"admin\"\npassword = \"file:{}\"\naccount = \"person\"\n\n[archive]\npath = \"{}\"\n",
+        "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\nskip_roles = [\"junk\", \"trash\"]\n\n[target]\nurl = \"{}\"\nuser = \"admin\"\npassword = \"file:{}\"\naccount = \"person\"\n\n[archive]\npath = \"{}\"\n",
         fake.url(),
         secret.display(),
+        held.url,
         secret.display(),
         dir.path().join("archive.sqlite").display()
     );
@@ -76,26 +80,31 @@ fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut 
         source: receipt::Place {
             url: fake.url(),
             who: "user".into(),
+            act_as: None,
         },
         target: receipt::Place {
-            url: "https://mail.example.net".into(),
+            url: held.url.clone(),
             who: "person".into(),
+            act_as: None,
         },
         folders: vec![receipt::Folder {
             name: ALL.into(),
             uidvalidity: 1000,
             messages: proven.iter().map(|m| (m.uid, m.raw.len() as u64)).collect(),
             gm_msgids: proven.iter().map(|m| (m.uid, m.gm_msgid)).collect(),
+            arrived: Default::default(),
         }],
         target_limit: None,
         too_large: 0,
     };
+    held.prove(&mut r.folders[0], &proven);
     mutate_receipt(&mut r);
     r.write(&job.receipt_path().unwrap()).unwrap();
     Case {
         _dir: dir,
         fake,
         job,
+        held,
     }
 }
 
@@ -155,6 +164,8 @@ fn verified_again(c: &Case, id: u64) {
     let size = r.folders[0].messages[1].1;
     r.folders[0].messages = vec![(4000 + id, size)];
     r.folders[0].gm_msgids = [(4000 + id, 9_000_000 + id)].into_iter().collect();
+    let copy = r.folders[0].arrived[&id].clone();
+    r.folders[0].arrived = [(4000 + id, copy)].into_iter().collect();
     r.write(&path).unwrap();
 }
 
@@ -231,17 +242,29 @@ fn a_move_done_but_not_answered_is_remembered_by_the_next_run() {
 }
 
 #[test]
-fn another_accounts_journal_entries_say_nothing_about_this_one() {
-    let c = case(|_| {}, |_| {});
-    let line = format!(
-        "{{\"url\":\"{}\",\"user\":\"other\",\"gm\":9000001,\"state\":\"moved\"}}\n",
-        c.fake.url()
-    );
-    std::fs::write(journal(&c), line).unwrap();
-    assert_eq!(carry_out(&c, None).unwrap(), 3);
+fn another_accounts_journal_stops_everything() {
+    for other in [
+        "\"url\":\"URL\",\"who\":\"other\"",
+        "\"url\":\"imap://elsewhere\",\"who\":\"user\"",
+        "\"url\":\"URL\",\"who\":\"user\",\"act_as\":\"someone\"",
+    ] {
+        let c = case(|_| {}, |_| {});
+        let source = other.replace("URL", &c.fake.url());
+        std::fs::write(journal(&c), line(&source, 9_000_001)).unwrap();
+        let err = empty::plan(&c.job, Mode::Trash, None, quick(), receipt::now()).unwrap_err();
+        assert!(err.to_string().contains("another source or login"), "{err}");
+        assert_eq!(changes(&c), Vec::<String>::new());
+    }
 }
 
-/// Only a message seen in Trash and not in All Mail counts as moved after a run that was cut off.
+/// A journal line of a message moved from the source written as `source`.
+fn line(source: &str, gm: u64) -> String {
+    format!(
+        "{{\"source\":{{{source}}},\"state\":\"moved\",\"gm\":{gm},\"folder\":\"f\",\"uidvalidity\":1,\"uid\":1,\
+         \"sha256\":\"00\",\"size\":1,\"server\":\"s\",\"account\":\"a\"}}\n"
+    )
+}
+
 #[test]
 fn an_announced_move_counts_only_when_it_is_seen_done() {
     // Never moved, and at the next run in both folders.
@@ -281,10 +304,11 @@ fn an_announced_move_counts_only_when_it_is_seen_done() {
 fn a_limit_stops_after_the_first_messages() {
     let c = case(|_| {}, |_| {});
     let p = empty::plan(&c.job, Mode::Trash, Some(2), quick(), receipt::now()).unwrap();
-    assert!(p.phrase.contains("only the first 2 proven"), "{}", p.phrase);
+    assert!(p.phrase.contains("only the next 2"), "{}", p.phrase);
     assert_eq!(carry_out(&c, Some(2)).unwrap(), 2);
+    assert_eq!(carry_out(&c, Some(2)).unwrap(), 1, "equal portions go on");
     assert_eq!(carry_out(&c, Some(2)).unwrap(), 0);
-    assert_eq!(ids(&c, ALL), [3, 4]);
+    assert_eq!(ids(&c, ALL), [4]);
 }
 
 #[test]
@@ -498,4 +522,146 @@ fn an_announced_message_in_a_renumbered_folder_is_not_taken_for_taken_back() {
     r.folders[0].uidvalidity = 2000;
     r.write(&path).unwrap();
     assert_eq!(carry_out(&c, None).unwrap(), 1);
+}
+
+fn records(c: &Case) -> Vec<(Option<u64>, u64, String, String, String, u64)> {
+    cmli::journal::records(&c.job)
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.gm, r.uid, r.sha256, r.server, r.account, r.size))
+        .collect()
+}
+
+/// Every message announced or taken is on record with what proves it, also when the run is cut off.
+#[test]
+fn the_journal_keeps_content_size_server_and_account_of_every_message() {
+    let c = case(|s| s.cut_after_move = Some(1), |_| {});
+    assert!(records(&c).is_empty());
+    assert!(carry_out(&c, None).is_err());
+    let receipt = Receipt::read(&c.job.receipt_path().unwrap()).unwrap();
+    let want = |uid: u64| {
+        let f = &receipt.folders[0];
+        (
+            Some(9_000_000 + uid),
+            uid,
+            f.arrived[&uid].sha256.clone(),
+            c.held.url.clone(),
+            "person".to_owned(),
+            f.messages[uid as usize - 1].1,
+        )
+    };
+    assert_eq!(records(&c), [want(1)]);
+    carry_out(&c, None).unwrap();
+    assert_eq!(records(&c), [want(1), want(2), want(3)]);
+    // and that they were seen to have left
+    let known = cmli::journal::Journal::of(&c.job).unwrap().known().unwrap();
+    assert_eq!(known.moved.len(), 3);
+    assert!(known.moving.is_empty());
+}
+
+#[test]
+fn nothing_moves_when_the_target_no_longer_holds_the_copy() {
+    type Change = fn(&mut crate::held::State, &str);
+    let changes_at_target: [Change; 2] = [|t, id| t.destroy(id), |t, id| t.alter(id)];
+    for (n, change) in changes_at_target.iter().enumerate() {
+        let c = case(|_| {}, |_| {});
+        let id = c.held.state().emails[0].0.clone();
+        change(&mut c.held.state(), &id);
+        let err = carry_out(&c, None).unwrap_err();
+        assert!(matches!(err, Error::Mismatch(_)), "{n}: {err}");
+        assert_eq!(changes(&c), Vec::<String>::new(), "{n}");
+        assert!(records(&c).is_empty(), "{n}");
+    }
+}
+
+/// The target is asked before every portion, not once.
+#[test]
+fn a_copy_that_goes_during_the_run_stops_the_next_portion() {
+    let c = case(|_| {}, |_| {});
+    let second = c.held.state().emails[1].0.clone();
+    // gone while the first portion is asked about: the second must notice
+    c.held.state().destroy_on_ask = Some((1, second));
+    let err = carry_out(&c, None).unwrap_err();
+    assert!(matches!(err, Error::Mismatch(_)), "{err}");
+    assert_eq!(changes(&c), [format!("MOVE {ALL} 1")]);
+}
+
+#[test]
+fn a_damaged_journal_line_stops_everything_but_an_unfinished_last_one_does_not() {
+    let c = case(|_| {}, |_| {});
+    let good = line(&format!("\"url\":\"{}\",\"who\":\"user\"", c.fake.url()), 5);
+    for damaged in [format!("{{\"gm\n{good}"), format!("{good}nonsense\n")] {
+        std::fs::write(journal(&c), damaged).unwrap();
+        let err = empty::plan(&c.job, Mode::Trash, None, quick(), receipt::now()).unwrap_err();
+        assert!(err.to_string().contains("damaged"), "{err}");
+    }
+    std::fs::write(journal(&c), format!("{good}{{\"source\":{{\"ur")).unwrap();
+    assert_eq!(carry_out(&c, None).unwrap(), 3);
+    assert_eq!(records(&c).len(), 4, "the line before the cut one stays");
+}
+
+#[test]
+fn a_receipt_and_a_job_must_open_the_same_mailbox() {
+    let mut c = case(|_| {}, |_| {});
+    c.job.source.act_as = Some("someone".into());
+    let err = empty::plan(&c.job, Mode::Trash, None, quick(), receipt::now()).unwrap_err();
+    assert!(err.to_string().contains("another job"), "{err}");
+    let c = case(|_| {}, |r| r.source.act_as = Some("someone".into()));
+    let err = empty::plan(&c.job, Mode::Trash, None, quick(), receipt::now()).unwrap_err();
+    assert!(err.to_string().contains("another job"), "{err}");
+    let mut same = case(|_| {}, |r| r.source.act_as = Some("someone".into()));
+    same.job.source.act_as = Some("someone".into());
+    let p = empty::plan(&same.job, Mode::Trash, None, quick(), receipt::now()).unwrap();
+    assert!(
+        p.phrase.contains("from user acting as someone"),
+        "{}",
+        p.phrase
+    );
+}
+
+#[test]
+fn a_receipt_that_does_not_name_the_proving_copy_is_refused() {
+    let c = case(
+        |_| {},
+        |r| {
+            r.folders[0].arrived.remove(&2);
+        },
+    );
+    let err = empty::plan(&c.job, Mode::Trash, None, quick(), receipt::now()).unwrap_err();
+    assert!(err.to_string().contains("which copy"), "{err}");
+}
+
+/// Two identical messages with two Gmail ids: the run is cut right after the move of the first, then one
+/// copy goes at the target. Nothing more moves, and the journal still says what both are.
+#[test]
+fn identical_messages_cut_after_the_move_and_one_copy_lost() {
+    let c = case(
+        |s| {
+            let raw = s.folders[2].messages[0].raw.clone();
+            s.folders[2].messages[1].raw = raw;
+            s.cut_after_move = Some(1);
+        },
+        |_| {},
+    );
+    // the receipt proves each by a copy of its own
+    let path = c.job.receipt_path().unwrap();
+    let mut r = Receipt::read(&path).unwrap();
+    let raw = c.fake.folder(ALL).messages[0].raw.clone();
+    r.folders[0].messages[1].1 = raw.len() as u64;
+    r.folders[0].arrived.get_mut(&2).unwrap().sha256 = r.folders[0].arrived[&1].sha256.clone();
+    let second = r.folders[0].arrived[&2].blob.clone();
+    for (id, content) in c.held.state().emails.iter_mut() {
+        if *id == second {
+            content.clone_from(&raw);
+        }
+    }
+    r.write(&path).unwrap();
+    assert!(carry_out(&c, None).is_err());
+    assert_eq!(ids(&c, ALL), [2, 3, 4]);
+    c.held.state().destroy(&second);
+    let err = carry_out(&c, None).unwrap_err();
+    assert!(matches!(err, Error::Mismatch(_)), "{err}");
+    assert_eq!(ids(&c, ALL), [2, 3, 4]);
+    assert_eq!(records(&c).len(), 1);
+    assert_eq!(records(&c)[0].2, r.folders[0].arrived[&2].sha256);
 }

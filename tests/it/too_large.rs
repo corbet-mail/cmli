@@ -277,3 +277,35 @@ fn a_partly_failed_export_with_nothing_missing_and_nothing_over_the_limit_is_an_
     let err = engine::run(&j, &RunOptions::default(), &mut Vec::new()).unwrap_err();
     assert!(err.to_string().contains("status 5"), "{err}");
 }
+
+/// `empty` acts on whatever receipt it finds, so a check removes the earlier one before anything else and
+/// stops when it cannot.
+#[test]
+fn no_check_goes_on_beside_an_earlier_receipt() {
+    for sorted in [false, true] {
+        let dir = TempDir::new("old-receipt");
+        let extra = if sorted {
+            "[inventory]\npath = \"INV\"\n\n[sorting]\ntable = \"nowhere\"\naddresses = [\"me@example.org\"]\n"
+        } else {
+            ""
+        };
+        let base = dir.path().join("archive.sqlite").display().to_string();
+        let inventory = dir.path().join("inventory.sqlite").display().to_string();
+        let job = Job::parse(
+            &format!(
+                "[source]\nkind = \"imap\"\nurl = \"imap://127.0.0.1:9\"\nuser = \"u\"\npassword = \"file:pw\"\nallow_cleartext = true\n\n[target]\nurl = \"http://127.0.0.1:9\"\nuser = \"a\"\npassword = \"file:pw\"\naccount = \"person\"\n\n[archive]\npath = \"{base}\"\n\n{}",
+                extra.replace("INV", &inventory)
+            ),
+            "test",
+        )
+        .unwrap();
+        let path = job.receipt_path().unwrap();
+        // no archive, no table, no server: the check cannot succeed
+        std::fs::write(&path, "old").unwrap();
+        assert!(verify::run(&job, Default::default()).is_err());
+        assert!(!path.exists(), "sorted={sorted}");
+        std::fs::create_dir(&path).unwrap();
+        let err = verify::run(&job, Default::default()).unwrap_err();
+        assert!(err.to_string().contains("cannot be removed"), "{err}");
+    }
+}

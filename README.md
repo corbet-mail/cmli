@@ -503,8 +503,14 @@ is refused.
   and every folder in it must still have the UIDVALIDITY it recorded (a renumbered folder means the UIDs name
   other messages, so nothing at all is done);
 * only the receipt's UIDs are touched, and only those whose size is still the one that was proven;
-* `--limit N` looks at the first N proven messages of the receipt and no others, for a supervised first trial.
-  Running it again with the same receipt takes nothing further;
+* `--limit N` takes the next N proven messages that can still be moved, for a supervised first trial or for
+  equal portions;
+* the receipt and the journal belong to one source, login and `act_as`; another one is refused;
+* before each portion the target is asked again for the copy that proves each message of it: the email must
+  be there and its content must have the proven SHA-256. One missing stops the run before the portion moves;
+* every portion is written to a journal beside the receipt (`<receipt>.journal`) before it moves: place at
+  the source, size, SHA-256, target server and account. A damaged journal stops the tool; only an unfinished
+  last line is dropped. Keep it with your own files;
 * `trash` moves into the source's Trash folder with `UID MOVE` where the server offers it. Without it, it
   copies first and removes from the folder only after the copy was accepted; a run stopped between those two
   steps leaves a second copy in Trash when it is run again. `delete` removes at once. Gmail knows `trash`
@@ -530,9 +536,8 @@ rely on them:
   A mismatch leaves it alone and is counted. Only All Mail is emptied; a message moved to Trash leaves its
   label folders with it;
 * a message the owner takes back out of the Trash is left alone by later runs, also after another `verify`.
-  For this the moves are recorded in a journal beside the receipt (`<receipt>.journal`). Keep it as long as the
-  mailbox is being emptied: without it such a message is moved again. This also holds when the moving run was
-  cut off: the message is then recognised by its new UID;
+  It is known from the journal: without the journal such a message is moved again. This also holds when the
+  moving run was cut off: the message is then recognised by its new UID;
 * a session in which the server does not offer `X-GM-EXT-1`, but which is Gmail by its host name, its
   `[Gmail]` or `[Google Mail]` folders or the ids in the receipt, is refused in both modes;
 * the job must skip the trash role, and the server must offer `MOVE` and `UIDPLUS` and declare the All Mail and

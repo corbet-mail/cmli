@@ -10,12 +10,12 @@
 //! * Google does not document what the move does, so nothing is assumed: after every batch both folders are
 //!   read back, and the first thing that is not as expected stops the run. The first batch is one message.
 
-use super::{Done, FolderPlan, Plan, uid_set};
+use super::{Done, FolderPlan, Plan, record, target, uid_set};
 use crate::error::{Error, Result};
 use crate::imap::{Connection, Folder, Msg, Role, Selected};
 use crate::job::Job;
-use crate::journal::{Journal, State};
-use crate::receipt::Receipt;
+use crate::journal::{Journal, Record, State};
+use crate::receipt::{Arrived, Receipt};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const BATCH: usize = 100;
@@ -23,12 +23,14 @@ const BATCH: usize = 100;
 /// Size and Gmail id by uid.
 type ByUid = HashMap<u64, (u64, u64)>;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Item {
     /// In All Mail.
     uid: u64,
     size: u64,
     gm: u64,
+    /// The copy at the target.
+    kept: Arrived,
 }
 
 #[derive(Debug)]
@@ -38,16 +40,6 @@ pub(super) struct Work {
     trash: String,
     trash_validity: u64,
     moves: Vec<Item>,
-}
-
-fn journal(job: &Job) -> Result<Journal> {
-    let mut path = job.receipt_path()?.into_os_string();
-    path.push(".journal");
-    Ok(Journal::new(
-        path.into(),
-        job.source.url.as_deref().unwrap_or_default(),
-        job.source.user.as_deref().unwrap_or_default(),
-    ))
 }
 
 /// A folder's messages by uid: size and Gmail id.
@@ -139,6 +131,7 @@ pub(super) fn plan(
                 uid: *uid,
                 size: *size,
                 gm: *gm,
+                kept: rf.arrived[uid].clone(),
             });
         }
     }
@@ -155,39 +148,34 @@ pub(super) fn plan(
     let trash_ids: BTreeSet<u64> = in_trash.values().map(|(_, gm)| *gm).collect();
     let all_ids: BTreeSet<u64> = in_all.values().map(|(_, gm)| *gm).collect();
 
-    // A move that was announced and is found done counts as moved from now on.
-    let journal = journal(job)?;
-    let mut known = journal.read()?;
-    let arrived: Vec<u64> = known
-        .moving
-        .keys()
-        .copied()
-        .filter(|gm| trash_ids.contains(gm) && !all_ids.contains(gm))
-        .collect();
-    if !arrived.is_empty() {
-        journal.record(State::Moved, &unplaced(&arrived))?;
-        known.moved.extend(arrived);
-    }
-
-    // An announced message that is in All Mail under a later uid has been away: the owner took it back.
-    let returned: Vec<u64> = in_all
-        .iter()
-        .filter(|(uid, (_, gm))| {
-            known.moving.get(gm).is_some_and(|at| {
-                at.is_some_and(|(v, was)| v == all_sel.uidvalidity && **uid > was)
-            })
+    // A move that was announced and is found done counts as moved from now on. So does an announced
+    // message that is in All Mail under a later uid: it has been away, and the owner took it back.
+    let journal = Journal::of(job)?;
+    let mut known = journal.known()?;
+    let back = |r: &Record| {
+        in_all.iter().any(|(uid, (_, gm))| {
+            Some(*gm) == r.gm && r.uidvalidity == all_sel.uidvalidity && *uid > r.uid
         })
-        .map(|(_, (_, gm))| *gm)
+    };
+    let seen: Vec<Record> = known
+        .moving
+        .values()
+        .filter(|r| {
+            r.gm.is_some_and(|gm| trash_ids.contains(&gm) && !all_ids.contains(&gm)) || back(r)
+        })
+        .cloned()
         .collect();
-    if !returned.is_empty() {
-        journal.record(State::Moved, &unplaced(&returned))?;
-        known.moved.extend(returned);
+    if !seen.is_empty() {
+        journal.record(State::Moved, &seen)?;
+        known
+            .moved
+            .extend(seen.into_iter().filter_map(|r| Some((r.gm?, r))));
     }
 
     let mut moves = Vec::new();
-    for p in proven.into_iter().take(plan.limit.unwrap_or(usize::MAX)) {
+    for p in proven {
         // Whatever its uid is now: once moved and back again, it is the owner's decision.
-        if known.moved.contains(&p.gm) && all_ids.contains(&p.gm) {
+        if known.moved.contains_key(&p.gm) && all_ids.contains(&p.gm) {
             all_plan.taken_back += 1;
             continue;
         }
@@ -205,6 +193,10 @@ pub(super) fn plan(
             None => all_plan.gone += 1,
         }
     }
+    // The limit counts what can still be moved, so that equal portions go on.
+    let room = plan.limit.unwrap_or(usize::MAX);
+    moves.truncate(room);
+    all_plan.uids.truncate(room);
     plan.total = moves.len() as u64;
     plan.folders.insert(0, all_plan);
     plan.gmail = Some(Work {
@@ -215,10 +207,6 @@ pub(super) fn plan(
         moves,
     });
     Ok(())
-}
-
-fn unplaced(ids: &[u64]) -> Vec<(u64, Option<(u64, u64)>)> {
-    ids.iter().map(|gm| (*gm, None)).collect()
 }
 
 fn surprise(what: impl std::fmt::Display) -> Error {
@@ -325,17 +313,30 @@ fn batches(items: &[Item]) -> impl Iterator<Item = &[Item]> {
 }
 
 pub(super) fn execute(conn: &mut Connection, job: &Job, work: &Work) -> Result<Done> {
-    let journal = journal(job)?;
+    let journal = Journal::of(job)?;
+    let server = job.target()?.url.clone();
+    let mut check = target::Check::connect(job, work.moves.iter().map(|i| &i.kept))?;
     let mut done = Done::default();
     for batch in batches(&work.moves) {
-        let ids: Vec<u64> = batch.iter().map(|i| i.gm).collect();
-        let from: Vec<_> = batch
+        let records: Vec<Record> = batch
             .iter()
-            .map(|i| (i.gm, Some((work.all_validity, i.uid))))
+            .map(|i| {
+                let gm = Some(i.gm);
+                record(
+                    &i.kept,
+                    gm,
+                    &work.all,
+                    work.all_validity,
+                    i.uid,
+                    i.size,
+                    &server,
+                )
+            })
             .collect();
-        journal.record(State::Moving, &from)?;
+        check.holds(batch.iter().map(|i| &i.kept))?;
+        journal.record(State::Moving, &records)?;
         move_batch(conn, work, batch)?;
-        journal.record(State::Moved, &unplaced(&ids))?;
+        journal.record(State::Moved, &records)?;
         done.removed += batch.len() as u64;
     }
     Ok(done)
@@ -361,6 +362,7 @@ mod tests {
             let place = || Place {
                 url: String::new(),
                 who: String::new(),
+                act_as: None,
             };
             let receipt = Receipt {
                 version: receipt::VERSION,
@@ -372,6 +374,7 @@ mod tests {
                     uidvalidity: 1,
                     messages: vec![(1, 1)],
                     gm_msgids: ids.then_some((1, 1)).into_iter().collect(),
+                    arrived: BTreeMap::new(),
                 }],
                 target_limit: None,
                 too_large: 0,

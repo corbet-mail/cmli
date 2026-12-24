@@ -13,15 +13,19 @@
 //! * a call without the confirmation phrase only shows the plan and the phrase, and changes nothing;
 //! * messages are removed with `UID MOVE`, or with `UID STORE` and `UID EXPUNGE`, on exact UIDs; a plain
 //!   `EXPUNGE`, which would also remove what somebody else flagged, is never sent;
-//! * with a limit, only the first that many proven messages are looked at; the phrase names it;
+//! * before each portion the target is asked again for the copy that proves each of its messages;
+//! * what is taken is written down beside the receipt (see [`crate::journal`]);
+//! * with a limit, only the next that many messages that can still be moved are taken; the phrase names it;
 //! * Gmail has labels instead of folders and is handled by itself (see [`gmail`]).
 
 mod gmail;
+mod target;
 
 use crate::error::{Error, Result};
 use crate::imap::{self, Connection, Folder, Role};
 use crate::job::{Job, SourceKind};
-use crate::receipt::{self, Receipt};
+use crate::journal::{Journal, Record, State};
+use crate::receipt::{self, Arrived, Place, Receipt};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
@@ -76,6 +80,8 @@ pub struct Plan {
     pub too_large: u64,
     gmail: Option<gmail::Work>,
     /// What must be typed to carry the plan out. It names the count, the way, the login and the receipt.
+    /// Without labels: size and proving copy of every message to be taken, by folder and uid.
+    listed: HashMap<(String, u64), (u64, Arrived)>,
     pub phrase: String,
 }
 
@@ -130,13 +136,10 @@ fn load_receipt(job: &Job, now: u64) -> Result<Receipt> {
         ));
     }
     let target = job.target()?;
+    // A damaged or foreign journal stops everything.
+    Journal::of(job)?.known()?;
     let r = Receipt::read(&job.receipt_path()?)?;
-    let (url, user) = (
-        job.source.url.clone().unwrap_or_default(),
-        job.source.user.clone().unwrap_or_default(),
-    );
-    if r.source.url != url
-        || r.source.who != user
+    if r.source != Place::source(&job.source)
         || r.target.url != target.url
         || r.target.who != target.account
     {
@@ -150,6 +153,17 @@ fn load_receipt(job: &Job, now: u64) -> Result<Receipt> {
         return Err(Error::Refused(format!(
             "the receipt is {age_hours} hours old and the limit is {max}: run verify again"
         )));
+    }
+    let unsaid = r.folders.iter().any(|f| {
+        f.messages
+            .iter()
+            .any(|(uid, _)| !f.arrived.contains_key(uid))
+    });
+    if unsaid {
+        return Err(Error::Refused(
+            "the receipt does not say which copy at the target proves each message: run verify again"
+                .into(),
+        ));
     }
     Ok(r)
 }
@@ -218,6 +232,7 @@ fn plan_on(
         limit,
         too_large: receipt.too_large,
         gmail: None,
+        listed: HashMap::new(),
         phrase: String::new(),
     };
     if conn.is_gmail() {
@@ -225,12 +240,19 @@ fn plan_on(
     } else {
         plan_folders(conn, job, receipt, &listed, &mut plan)?;
     }
-    let first = limit.map_or(String::new(), |n| format!(", only the first {n} proven"));
+    let first = limit.map_or(String::new(), |n| format!(", only the next {n}"));
+    let who = match &job.source.act_as {
+        Some(other) => format!(
+            "{} acting as {other}",
+            job.source.user.as_deref().unwrap_or_default()
+        ),
+        None => job.source.user.clone().unwrap_or_default(),
+    };
     plan.phrase = format!(
         "{} {} messages from {}{first} (receipt {})",
         mode.words(),
         plan.total,
-        job.source.user.as_deref().unwrap_or_default(),
+        who,
         receipt.created
     );
     Ok(plan)
@@ -274,8 +296,6 @@ fn plan_folders(
         f.is_trash = is_trash;
         let mut messages = rf.messages.clone();
         messages.sort_unstable();
-        messages.truncate(room);
-        room -= messages.len();
         for (uid, size) in &messages {
             match now_sizes.get(uid) {
                 None => f.gone += 1,
@@ -287,10 +307,39 @@ fn plan_folders(
                 Some(_) => f.uids.push(*uid),
             }
         }
+        // The limit counts what can still be moved, so that equal portions go on.
+        f.uids.truncate(room);
+        room -= f.uids.len();
+        for (uid, size) in messages.iter().filter(|(uid, _)| f.uids.contains(uid)) {
+            let kept = (*size, rf.arrived[uid].clone());
+            plan.listed.insert((rf.name.clone(), *uid), kept);
+        }
         plan.total += f.uids.len() as u64;
         plan.folders.push(f);
     }
     Ok(())
+}
+
+/// What the journal keeps of one message.
+fn record(
+    a: &Arrived,
+    gm: Option<u64>,
+    folder: &str,
+    uidvalidity: u64,
+    uid: u64,
+    size: u64,
+    server: &str,
+) -> Record {
+    Record {
+        gm,
+        folder: folder.to_owned(),
+        uidvalidity,
+        uid,
+        sha256: a.sha256.clone(),
+        size,
+        server: server.to_owned(),
+        account: a.account.clone(),
+    }
 }
 
 impl FolderPlan {
@@ -315,7 +364,7 @@ pub fn render(plan: &Plan) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "way: {}", plan.mode.words());
     if let Some(n) = plan.limit {
-        let _ = writeln!(s, "limit: only the first {n} proven messages are looked at");
+        let _ = writeln!(s, "limit: only the next {n} messages that can be moved");
     }
     for f in &plan.folders {
         let _ = write!(s, "  {}: {} to remove", f.name, f.uids.len());
@@ -403,13 +452,16 @@ fn execute(job: &Job, plan: &Plan, opts: imap::Options) -> Result<Done> {
     let mut conn = open(job, opts)?;
     let result = match &plan.gmail {
         Some(work) => gmail::execute(&mut conn, job, work),
-        None => execute_on(&mut conn, plan),
+        None => execute_on(&mut conn, job, plan),
     };
     conn.logout();
     result
 }
 
-fn execute_on(conn: &mut Connection, plan: &Plan) -> Result<Done> {
+fn execute_on(conn: &mut Connection, job: &Job, plan: &Plan) -> Result<Done> {
+    let journal = Journal::of(job)?;
+    let server = job.target()?.url.clone();
+    let mut check = target::Check::connect(job, plan.listed.values().map(|(_, a)| a))?;
     let mut done = Done::default();
     for f in plan.folders.iter().filter(|f| !f.uids.is_empty()) {
         let sel = conn.select(&f.name)?;
@@ -421,9 +473,23 @@ fn execute_on(conn: &mut Connection, plan: &Plan) -> Result<Done> {
         }
         for chunk in f.uids.chunks(CHUNK) {
             let set = uid_set(chunk);
+            let records: Vec<Record> = chunk
+                .iter()
+                .map(|uid| {
+                    let (size, a) = &plan.listed[&(f.name.clone(), *uid)];
+                    record(a, None, &f.name, f.uidvalidity, *uid, *size, &server)
+                })
+                .collect();
+            check.holds(
+                chunk
+                    .iter()
+                    .map(|uid| &plan.listed[&(f.name.clone(), *uid)].1),
+            )?;
+            journal.record(State::Moving, &records)?;
             if plan.mode == Mode::Trash && conn.has_move() {
                 // One step: a stopped run leaves no second copy behind.
                 conn.uid_move(&set, plan.trash.as_deref().unwrap_or_default())?;
+                journal.record(State::Moved, &records)?;
                 done.removed += chunk.len() as u64;
                 continue;
             }
@@ -434,6 +500,7 @@ fn execute_on(conn: &mut Connection, plan: &Plan) -> Result<Done> {
             }
             conn.uid_store_deleted(&set)?;
             conn.uid_expunge(&set)?;
+            journal.record(State::Moved, &records)?;
             done.removed += chunk.len() as u64;
         }
         // The server must agree that they are gone.
