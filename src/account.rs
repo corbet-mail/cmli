@@ -278,7 +278,7 @@ fn read_account(client: &Client, store: &mut Store) -> Result<Option<Vec<i64>>> 
         }
     }
     let rows: Vec<i64> = folders.values().map(|f| f.row).collect();
-    for row in &rows {
+    for row in store.folders_except(&rows)?.iter().chain(&rows) {
         store.finish_folder(*row)?;
     }
     store.drop_folders_except(&rows)?;

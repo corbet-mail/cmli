@@ -164,6 +164,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "outlook-pst",
+ "idna",
  "psl",
  "regex",
  "roxmltree",

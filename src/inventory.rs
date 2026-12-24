@@ -634,6 +634,17 @@ impl Store {
         tx.commit().map_err(sql)
     }
 
+    /// The ids of the folders that are not among these.
+    pub fn folders_except(&self, ids: &[i64]) -> Result<Vec<i64>> {
+        let mut st = self.db.prepare("SELECT id FROM folders").map_err(sql)?;
+        let all: Vec<i64> = st
+            .query_map([], |r| r.get(0))
+            .map_err(sql)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(sql)?;
+        Ok(all.into_iter().filter(|id| !ids.contains(id)).collect())
+    }
+
     /// Drops the folders that hold nothing and are not among `keep` (they are gone at the source).
     pub fn drop_folders_except(&self, keep: &[i64]) -> Result<()> {
         let mut st = self

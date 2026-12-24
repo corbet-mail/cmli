@@ -592,7 +592,7 @@ impl Table {
         accounts.check()?;
         let groups = groups(raw.groups)?;
         if let Some(rare) = &rare
-            && (!folder_name(&rare.name) || rare.name.contains(['+', '{', '}']))
+            && (!plus_level(&rare.name) || rare.name.contains(['+', '{', '}']))
         {
             return Err(Error::Config(
                 "sorting.rare.name cannot be a folder name (no `/`, no `+`, no brace, no control character)".into(),
@@ -735,7 +735,7 @@ fn services(raw: BTreeMap<String, Vec<String>>) -> Result<Vec<(String, String)>>
     let mut names: HashMap<String, String> = HashMap::new();
     let mut domains: HashMap<String, String> = HashMap::new();
     for (name, list) in raw {
-        if !folder_name(&name) || name.contains('+') || name.contains(SERVICE) {
+        if !plus_level(&name) || name.contains('+') || name.contains(SERVICE) {
             return Err(Error::Config(format!(
                 "[services]: `{name}` cannot be a folder name (no `/`, no `+`, no control character, at most 255 characters)"
             )));
@@ -899,9 +899,9 @@ fn to_address(address: &str, origin: &str, accounts: &Accounts) -> Result<Dest> 
                 "{origin}: the level `{level}` is not a placeholder; only `{SERVICE}` is one, and it is a whole level"
             )));
         }
-        if !folder_name(level) {
+        if !plus_level(level) {
             return Err(Error::Config(format!(
-                "{origin}: the plus part `{level}` cannot be a folder name (no `/`, no control character, at most 255 characters)"
+                "{origin}: the plus part `{level}` cannot be a folder name in an address (ASCII only; no `/`, `,`, `;`, `:`, `(`, `<`, `[`, `\\`, `\"` or control character; at most 255 characters)"
             )));
         }
     }
@@ -909,6 +909,14 @@ fn to_address(address: &str, origin: &str, accounts: &Accounts) -> Result<Dest> 
         address: address.to_owned(),
         path,
     })
+}
+
+/// Whether a text can be a level of a plus part: a folder name that the server takes in an address and that
+/// its delivery files under this very name.
+fn plus_level(level: &str) -> bool {
+    folder_name(level)
+        && level.is_ascii()
+        && !level.contains([',', ';', ':', '(', '<', '[', '\\', '"'])
 }
 
 /// Whether a text can be the name of one folder.
@@ -1151,7 +1159,9 @@ impl Table {
             return None;
         }
         let label = psl::domain_str(&domain)?.split('.').next()?;
-        (folder_name(label) && !label.contains('+')).then(|| label.to_owned())
+        // a name in another script is written as the address system writes it (`xn--`)
+        let label = idna::domain_to_ascii(label).ok()?;
+        (plus_level(&label) && !label.contains('+')).then_some(label)
     }
 
     /// Whether `[services]` or `[groups]` names this service, which keeps it from being folded into the rare.
@@ -2378,6 +2388,20 @@ to = "me+{service}@example.org"
         assert_eq!(paper.role.as_deref(), Some("junk"));
         assert_eq!(w.accounts[paper.account].name, "shops");
         assert_ne!(paper.account, shop.account);
+    }
+
+    #[test]
+    fn a_plus_part_the_server_would_refuse_is_refused_here() {
+        for level in ["a,b", "a;b", "a:b", "a(b", "a<b", "a[b", "a\\\\b", "café"] {
+            let text =
+                format!("version = 1\n[[row]]\nname = \"x\"\nto = \"me+{level}@example.org\"\n");
+            assert!(err(&text).contains("plus part"), "{level}: {}", err(&text));
+        }
+        let t = parse("version = 1\n").unwrap();
+        assert_eq!(
+            t.service("news.münchen.example").as_deref(),
+            Some("xn--mnchen-3ya")
+        );
     }
 
     #[test]

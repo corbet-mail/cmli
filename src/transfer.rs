@@ -579,7 +579,10 @@ impl<'a> Mover<'a> {
                         continue;
                     }
                     Copied::Refused(why) => {
-                        eprintln!("cmli: the server did not copy a message: {why}");
+                        eprintln!(
+                            "cmli: the server did not copy message {}: {why}",
+                            open[k].intent.id
+                        );
                         self.counts.failed += 1;
                         withdrawn.push(k);
                         continue;

@@ -683,7 +683,7 @@ to = "{account}"
 when = {{ from = "friend@old.example" }}
 [[row]]
 name = "an accent"
-to = "{account_local}+Café@{domain}"
+to = "{account_local}+Cafeteria@{domain}"
 when = {{ from = "cafe@old.example" }}
 [[row]]
 name = "an ampersand"
@@ -771,7 +771,7 @@ when = {{ folder = "Receipts" }}
         "INBOX",
         "shop",
         "acme.outlet",
-        "Caf&AOk-",
+        "Cafeteria",
         "work/clients.old/R&-D",
         "Sent Items",
         "Archive",
@@ -809,7 +809,7 @@ when = {{ folder = "Receipts" }}
     );
     assert!(one("shop").seen());
     assert!(one("INBOX").flags.iter().any(|f| f == "\\Flagged"));
-    assert!(one("Caf&AOk-").flags.iter().any(|f| f == "\\Answered"));
+    assert!(one("Cafeteria").flags.iter().any(|f| f == "\\Answered"));
     assert!(one("Drafts").flags.iter().any(|f| f == "\\Draft"));
     // delivery rules do not touch imported mail, and nothing waiting in review or left alone arrived
     assert_eq!(count_of(&target, "Filed"), 0, "{target:?}");

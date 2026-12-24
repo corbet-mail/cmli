@@ -344,6 +344,10 @@ fn survey_imap(
     let traffic = conn.traffic();
     conn.logout();
     let (visited, all_mail) = result?;
+    // a folder that is gone at the source holds what a folder read to the end holds
+    for id in store.folders_except(&visited)? {
+        store.finish_folder(id)?;
+    }
     let mut survey = Survey {
         source: "imap".into(),
         enumeration: if all_mail { "all-mail" } else { "folders" }.into(),
