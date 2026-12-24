@@ -552,3 +552,24 @@ fn a_service_row_names_folders_after_the_sender_and_lists_the_domains_that_share
     let e = sorting::dry_run(&store, &clash, &Limits::default()).unwrap_err();
     assert!(e.to_string().contains("only by case"), "{e}");
 }
+
+#[test]
+fn a_complete_table_gives_every_message_a_folder() {
+    let dir = TempDir::new("sort-complete");
+    let path = inventory(&dir);
+    let table = Table::parse(
+        "version = 1\ncomplete = true\nunmatched = \"me+rest@example.org\"\n[[row]]\nname = \"mine\"\nrole = \"sent\"\nwhen = { sent = true }\n",
+        &addresses(),
+    )
+    .unwrap();
+    let mut store = Store::open_existing_rw(&path).unwrap();
+    let r = sorting::record(&mut store, &table, &Limits::default()).unwrap();
+    assert_eq!(r.totals.to_fetch_messages, 10);
+    assert_eq!((r.totals.left_messages, r.totals.review_messages), (0, 0));
+    assert_eq!(r.unmatched.kind, "to");
+    drop(store);
+    assert_eq!(
+        count(&path, "SELECT COUNT(*) FROM outcomes WHERE folder = 'rest'"),
+        9
+    );
+}

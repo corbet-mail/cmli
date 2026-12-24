@@ -77,7 +77,7 @@ same outcomes. `sort` works on the inventory file alone.
 
 ```toml
 version = 1
-unmatched = "review"           # what no row takes: "review" (the default) or "leave"
+unmatched = "review"           # what no row takes: "review" (the default), "leave" or an address
 
 [[row]]
 name = "mail he sent himself"
@@ -109,6 +109,18 @@ Every row names exactly one destination:
 | `role = "sent"`, `"drafts"`, `"archive"`, `"trash"`, `"junk"` | The target's special folder of that role. |
 | `leave = true` | Not kept: nothing is downloaded and nothing is written; the message stays at the source. |
 | `review = true` | Undecided: nothing is imported until the table is changed. |
+
+### `complete = true`
+
+A table that says `complete = true` promises a folder for every message. Every row then needs `to` or `role`
+(`leave` and `review` are errors), `unmatched` must be an address, without `{service}`, and `run` and `place`
+refuse while any message of the inventory has no outcome.
+
+```toml
+version = 1
+complete = true
+unmatched = "person+rest@example.net"
+```
 
 ### `{service}`
 

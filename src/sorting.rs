@@ -76,6 +76,8 @@ struct RawTable {
     version: u32,
     unmatched: Option<String>,
     #[serde(default)]
+    complete: bool,
+    #[serde(default)]
     services: BTreeMap<String, Vec<String>>,
     #[serde(default, rename = "row")]
     rows: Vec<RawRow>,
@@ -249,7 +251,7 @@ impl Row {
 #[derive(Debug)]
 pub struct Table {
     pub rows: Vec<Row>,
-    /// What a message no row takes becomes: `review` or `leave`.
+    /// What a message no row takes becomes: `review`, `leave` or an address.
     pub unmatched: Dest,
     /// SHA-256 of the table's text: an outcome belongs to exactly one table.
     pub hash: String,
@@ -342,15 +344,6 @@ impl Table {
                 raw.version
             )));
         }
-        let unmatched = match raw.unmatched.as_deref() {
-            None | Some("review") => Dest::Review,
-            Some("leave") => Dest::Leave,
-            Some(other) => {
-                return Err(Error::Config(format!(
-                    "`unmatched` is `{other}`; it must be `review` or `leave`"
-                )));
-            }
-        };
         let aliases: Vec<String> = addresses.iter().map(|a| a.to_ascii_lowercase()).collect();
         if aliases.is_empty() {
             return Err(Error::Config(
@@ -359,6 +352,32 @@ impl Table {
         }
         let mut rows = Vec::new();
         let mut spelled: HashMap<String, String> = HashMap::new();
+        let unmatched = match raw.unmatched.as_deref() {
+            None | Some("review") => Dest::Review,
+            Some("leave") => Dest::Leave,
+            Some(address) if address.contains('@') => {
+                let dest = to_address(address, "unmatched", &aliases)?;
+                if let Dest::To { path, .. } = &dest {
+                    if path.iter().any(|l| l == SERVICE) {
+                        return Err(Error::Config(format!(
+                            "`unmatched` cannot hold {SERVICE}: it must take every message no row takes"
+                        )));
+                    }
+                    check_folders(&mut spelled, path, "`unmatched`")?;
+                }
+                dest
+            }
+            Some(other) => {
+                return Err(Error::Config(format!(
+                    "`unmatched` is `{other}`; it must be `review`, `leave` or an address"
+                )));
+            }
+        };
+        if raw.complete && !matches!(unmatched, Dest::To { .. }) {
+            return Err(Error::Config(
+                "the table says `complete = true`: `unmatched` must be an address".into(),
+            ));
+        }
         for (i, r) in raw.rows.into_iter().enumerate() {
             let name = if r.name.trim().is_empty() {
                 return Err(Error::Config(format!("row {} has no name", i + 1)));
@@ -366,19 +385,14 @@ impl Table {
                 r.name.clone()
             };
             let dest = destination(&r, &name, &aliases)?;
+            if raw.complete && !dest.is_kept() {
+                return Err(Error::Config(format!(
+                    "row `{name}`: the table says `complete = true`, so every row needs `to` or `role`, not `{}`",
+                    dest.kind()
+                )));
+            }
             if let Dest::To { path, .. } = &dest {
-                if let Some(top) = path.first()
-                    && RESERVED.contains(&top.to_lowercase().as_str())
-                {
-                    return Err(Error::Config(format!(
-                        "row `{name}`: the folder `{top}` is the name of a folder the target keeps for itself; use `role` for it or choose another plus part"
-                    )));
-                }
-                if let Err((folder, first)) = spell(&mut spelled, path) {
-                    return Err(Error::Config(format!(
-                        "row `{name}`: the folder `{folder}` differs only by case from `{first}`; the target treats them as one"
-                    )));
-                }
+                check_folders(&mut spelled, path, &format!("row `{name}`"))?;
             }
             rows.push(Row {
                 cond: alternatives(r.when, &name)?,
@@ -444,6 +458,27 @@ fn services(raw: BTreeMap<String, Vec<String>>) -> Result<Vec<(String, String)>>
     Ok(all)
 }
 
+/// The checks on a folder path against the paths read before it. `origin` names it in the error.
+fn check_folders(
+    spelled: &mut HashMap<String, String>,
+    path: &[String],
+    origin: &str,
+) -> Result<()> {
+    if let Some(top) = path.first()
+        && RESERVED.contains(&top.to_lowercase().as_str())
+    {
+        return Err(Error::Config(format!(
+            "{origin}: the folder `{top}` is the name of a folder the target keeps for itself; use `role` for it or choose another plus part"
+        )));
+    }
+    if let Err((folder, first)) = spell(spelled, path) {
+        return Err(Error::Config(format!(
+            "{origin}: the folder `{folder}` differs only by case from `{first}`; the target treats them as one"
+        )));
+    }
+    Ok(())
+}
+
 /// Notes how every folder of a path is written; two that differ only by case come back as an error.
 fn spell(
     spelled: &mut HashMap<String, String>,
@@ -497,16 +532,21 @@ fn destination(r: &RawRow, name: &str, aliases: &[String]) -> Result<Dest> {
             )))
         };
     }
-    let address = r.to.as_deref().unwrap_or_default().trim();
+    to_address(
+        r.to.as_deref().unwrap_or_default(),
+        &format!("row `{name}`"),
+        aliases,
+    )
+}
+
+/// An address of the target account as a destination. `origin` names where it was written.
+fn to_address(address: &str, origin: &str, aliases: &[String]) -> Result<Dest> {
+    let address = address.trim();
     let Some((local, domain)) = address.rsplit_once('@') else {
-        return Err(Error::Config(format!(
-            "row `{name}`: `to` must be an address"
-        )));
+        return Err(Error::Config(format!("{origin}: `to` must be an address")));
     };
     if local.is_empty() || domain.is_empty() || address.chars().any(char::is_whitespace) {
-        return Err(Error::Config(format!(
-            "row `{name}`: `to` must be an address"
-        )));
+        return Err(Error::Config(format!("{origin}: `to` must be an address")));
     }
     let (base_local, tag) = match local.split_once('+') {
         Some((b, t)) => (b, Some(t)),
@@ -515,31 +555,31 @@ fn destination(r: &RawRow, name: &str, aliases: &[String]) -> Result<Dest> {
     let base = format!("{base_local}@{domain}").to_ascii_lowercase();
     if !aliases.contains(&base) {
         return Err(Error::Config(format!(
-            "row `{name}`: `{base}` is not an address of the target account (sorting.addresses)"
+            "{origin}: `{base}` is not an address of the target account (sorting.addresses); cmli works on one account only"
         )));
     }
     let path: Vec<String> =
         tag.map_or_else(Vec::new, |t| t.split('+').map(str::to_owned).collect());
     if path.len() > MAX_LEVELS {
         return Err(Error::Config(format!(
-            "row `{name}`: the plus part of `to` names {} folders inside each other; at most {MAX_LEVELS}",
+            "{origin}: the plus part of `to` names {} folders inside each other; at most {MAX_LEVELS}",
             path.len()
         )));
     }
     for level in &path {
         if level.is_empty() {
             return Err(Error::Config(format!(
-                "row `{name}`: the plus part of `to` is empty or has an empty level (`++`, or `+` at an end)"
+                "{origin}: the plus part of `to` is empty or has an empty level (`++`, or `+` at an end)"
             )));
         }
         if level != SERVICE && level.contains('{') && level.contains('}') {
             return Err(Error::Config(format!(
-                "row `{name}`: the level `{level}` is not a placeholder; only `{SERVICE}` is one, and it is a whole level"
+                "{origin}: the level `{level}` is not a placeholder; only `{SERVICE}` is one, and it is a whole level"
             )));
         }
         if !folder_name(level) {
             return Err(Error::Config(format!(
-                "row `{name}`: the plus part `{level}` cannot be a folder name (no `/`, no control character, at most 255 characters)"
+                "{origin}: the plus part `{level}` cannot be a folder name (no `/`, no control character, at most 255 characters)"
             )));
         }
     }
@@ -1030,8 +1070,8 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
     let mut folders: BTreeMap<String, (String, u64, u64)> = BTreeMap::new();
     let mut oversize = 0u64;
     let mut spelled: HashMap<String, String> = HashMap::new();
-    for row in &table.rows {
-        if let Dest::To { path, .. } = &row.dest
+    for dest in table.rows.iter().map(|r| &r.dest).chain([&table.unmatched]) {
+        if let Dest::To { path, .. } = dest
             && !path.iter().any(|l| l == SERVICE)
         {
             // already checked when the table was read
@@ -1532,6 +1572,38 @@ mod tests {
     }
 
     #[test]
+    fn a_complete_table_leaves_no_message_without_a_folder() {
+        let head = "version = 1\ncomplete = true\n";
+        let rest = "unmatched = \"me+rest@example.org\"\n";
+        let row = |dest: &str| format!("{head}{rest}[[row]]\nname = \"x\"\n{dest}\n");
+        assert!(parse(&row("role = \"sent\"")).is_ok());
+        assert!(parse(&row("to = \"me+a@example.org\"")).is_ok());
+        assert!(err(&row("leave = true")).contains("complete"));
+        assert!(err(&row("review = true")).contains("complete"));
+        for unmatched in ["", "unmatched = \"review\"\n", "unmatched = \"leave\"\n"] {
+            assert!(
+                err(&format!("{head}{unmatched}")).contains("must be an address"),
+                "{unmatched}"
+            );
+        }
+        assert!(
+            err(&format!(
+                "{head}unmatched = \"me+{{service}}@example.org\"\n"
+            ))
+            .contains("cannot hold")
+        );
+        assert!(
+            err(&format!("{head}unmatched = \"you@example.org\"\n")).contains("one account only")
+        );
+        assert!(
+            err(&format!("{head}unmatched = \"me+Trash@example.org\"\n"))
+                .contains("keeps for itself")
+        );
+        let t = parse(&format!("{head}{rest}")).unwrap();
+        assert_eq!(t.dest(None).folder().as_deref(), Some("rest"));
+    }
+
+    #[test]
     fn two_folders_that_differ_only_by_case_are_refused() {
         let text = "version = 1\n[[row]]\nname = \"a\"\nto = \"me+Shop@example.org\"\n[[row]]\nname = \"b\"\nto = \"me+shop@example.org\"\n";
         assert!(err(text).contains("differs only by case"));
@@ -1546,7 +1618,9 @@ mod tests {
                 .contains("line")
         );
         assert!(err("version = 2\n").contains("version 2"));
-        assert!(err("version = 1\nunmatched = \"drop\"\n").contains("`review` or `leave`"));
+        assert!(
+            err("version = 1\nunmatched = \"drop\"\n").contains("`review`, `leave` or an address")
+        );
         assert!(
             err("version = 1\n[[row]]\nname = \"x\"\nrole = \"inbox\"\n").contains("not one of")
         );
