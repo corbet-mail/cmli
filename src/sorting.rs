@@ -453,13 +453,14 @@ fn wild(p: &[char], text: &str) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star, mut mark) = (None::<usize>, 0usize);
     while let Some(c) = next(ti) {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == c) {
-            pi += 1;
-            ti += c.len_utf8();
-        } else if pi < p.len() && p[pi] == '*' {
+        // the pattern's `*` first: a `*` in the text must not use it up
+        if pi < p.len() && p[pi] == '*' {
             star = Some(pi);
             mark = ti;
             pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == c) {
+            pi += 1;
+            ti += c.len_utf8();
         } else if let Some(s) = star {
             pi = s + 1;
             mark += next(mark).map_or(1, char::len_utf8);
@@ -2126,6 +2127,21 @@ mod tests {
         parse(text).unwrap_err().to_string()
     }
 
+    #[test]
+    fn stars_in_the_text() {
+        for (pattern, text) in [
+            ("*sale*", "*** SALE ***"),
+            ("*spam*", "***SPAM*** hello"),
+            ("*", "*x"),
+            ("a*b", "a*xb"),
+            ("*?end", "**end"),
+        ] {
+            let patterns = Patterns::new([pattern.to_owned()]);
+            assert!(patterns.any(&text.to_lowercase()), "{pattern} {text}");
+            assert!(old_glob(pattern, text), "{pattern} {text}");
+        }
+    }
+
     /// The matching as it was before the patterns were prepared: both sides lowercased for every comparison.
     fn old_glob(pattern: &str, text: &str) -> bool {
         let p: Vec<char> = pattern.to_lowercase().chars().collect();
@@ -2133,13 +2149,13 @@ mod tests {
         let (mut pi, mut ti) = (0usize, 0usize);
         let (mut star, mut mark) = (None::<usize>, 0usize);
         while ti < t.len() {
-            if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-                pi += 1;
-                ti += 1;
-            } else if pi < p.len() && p[pi] == '*' {
+            if pi < p.len() && p[pi] == '*' {
                 star = Some(pi);
                 mark = ti;
                 pi += 1;
+            } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
             } else if let Some(s) = star {
                 pi = s + 1;
                 mark += 1;
