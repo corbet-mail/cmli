@@ -172,7 +172,7 @@ fn made_since(t: &Target, a: &AccountId, state: &str) -> Result<Vec<String>> {
 }
 
 /// A proven message of the work whose content left its account: moved or copied within the job's accounts it
-/// is followed, gone altogether it is forgotten here and so brought again (the source still has it).
+/// is followed, gone altogether it is marked lost and so brought again if the source still has it.
 pub(super) fn missing(store: &mut Store, t: &Target, work: &Work) -> Result<u64> {
     let done: HashMap<Key, (String, String, String)> = {
         let mut st = store
@@ -247,8 +247,9 @@ pub(super) fn missing(store: &mut Store, t: &Target, work: &Work) -> Result<u64>
                 .map_err(sql)?;
             }
             None => {
+                // Not forgotten: should the source no longer have it either, `verify` has to keep saying so.
                 tx.execute(
-                    "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                    "UPDATE arrived SET state = 'lost' WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
                     params![item.folder, item.uidvalidity as i64, item.uid as i64],
                 )
                 .map_err(sql)?;

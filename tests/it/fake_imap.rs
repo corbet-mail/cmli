@@ -22,6 +22,8 @@ pub struct FakeMsg {
     pub thread: u64,
     /// `18-Mar-2024 12:00:00 +0000` unless set.
     pub internal_date: String,
+    /// What `RFC822.SIZE` says, where that is not the length of `raw`.
+    pub size_listed: Option<u64>,
 }
 
 impl FakeMsg {
@@ -153,6 +155,7 @@ pub fn msg(uid: u64, flags: &[&str], raw: Vec<u8>) -> FakeMsg {
         labels: Vec::new(),
         thread: 7_000_000 + uid,
         internal_date: "18-Mar-2024 12:00:00 +0000".into(),
+        size_listed: None,
     }
 }
 
@@ -395,7 +398,7 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                             m.uid,
                             m.flags.join(" "),
                             m.internal_date,
-                            m.raw.len(),
+                            m.size_listed.unwrap_or(m.raw.len() as u64),
                             hdr.len()
                         );
                         if out.write_all(&hdr).is_err() {
@@ -512,6 +515,7 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                             for m in src.into_iter().filter(|m| wanted.contains(&m.uid)) {
                                 next += 1;
                                 d.messages.push(FakeMsg {
+                                    size_listed: m.size_listed,
                                     uid: next,
                                     flags: m
                                         .flags

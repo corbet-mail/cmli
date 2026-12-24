@@ -114,7 +114,7 @@ fn report(r: &Summary) -> String {
         ),
         (
             r.restored,
-            "deleted at the target since they arrived: brought again",
+            "deleted at the target since they arrived (brought again where the source still has them)",
         ),
         (
             r.elsewhere,
@@ -264,4 +264,27 @@ fn as_report(p: &Proof, work: &Work) -> Report {
         }
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gmail_receipt_without_every_google_id_is_none_at_all() {
+        let proven = vec![("All".into(), 1, 1, 10), ("All".into(), 1, 2, 10)];
+        let gm = HashMap::from([(("All".to_owned(), 1), 77)]);
+        assert!(matches!(
+            folders(proven.clone(), &gm),
+            Err(Error::Refused(_))
+        ));
+        let both = HashMap::from([(("All".to_owned(), 1), 77), (("All".to_owned(), 2), 78)]);
+        assert_eq!(folders(proven, &both).unwrap()[0].gm_msgids.len(), 2);
+    }
+
+    #[test]
+    fn one_folder_under_two_numberings_gives_no_receipt() {
+        let proven = vec![("All".into(), 1, 1, 10), ("All".into(), 2, 2, 10)];
+        assert!(folders(proven, &HashMap::new()).is_err());
+    }
 }

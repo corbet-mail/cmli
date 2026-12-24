@@ -162,7 +162,7 @@ fn hex(bytes: &[u8]) -> String {
 fn handled(store: &Store) -> Result<HashSet<Key>> {
     let mut st = store
         .db()
-        .prepare("SELECT folder, uidvalidity, uid FROM arrived WHERE state != 'open'")
+        .prepare("SELECT folder, uidvalidity, uid FROM arrived WHERE state NOT IN ('open', 'lost')")
         .map_err(sql)?;
     st.query_map([], |r| {
         Ok((

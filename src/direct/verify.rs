@@ -136,7 +136,7 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
     // Every message ever brought that the source no longer lists: `empty` or the owner took it from there.
     let mut old: HashMap<&str, Vec<&Row>> = HashMap::new();
     for (at, row) in &rows {
-        if row.state == "done" && !now.contains(at) {
+        if row.state == "lost" || row.state == "done" && !now.contains(at) {
             old.entry(&row.account).or_default().push(row);
         }
     }
@@ -147,6 +147,8 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
         for item in work.messages.iter().filter(|m| m.account == i) {
             match rows.get(&key(item)) {
                 Some(row) if row.state == "gone" => proof.vanished += 1,
+                // Counted with what was brought earlier.
+                Some(row) if row.state == "lost" => proof.expected += 1,
                 Some(row) if row.state == "done" => {
                     proof.expected += 1;
                     proof.flags_differ += u64::from(carried(&item.flags) != row.flags);

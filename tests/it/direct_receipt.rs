@@ -1,0 +1,342 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! What the receipt of a direct import may say, because `empty` deletes by it. The source is a throwaway
+//! Gmail on a loopback port, the target a real mail server, and the commands are the program's own.
+
+use crate::fake_imap::{Fake, FakeMsg, State, msg};
+use crate::inventory::gmail_account;
+use crate::stalwart::{self, Server, Tools};
+use crate::support::{TempDir, mail};
+use cmli::receipt::Receipt;
+use std::path::PathBuf;
+use std::process::Command;
+
+const ALL: &str = "[Gmail]/All Mail";
+
+/// Seven messages of the account are brought, three stay (spam and trash) or wait (the colleague).
+const TABLE: &str = r#"
+version = 1
+
+[[row]]
+name = "what he sent"
+role = "sent"
+when = { sent = true }
+
+[[row]]
+name = "drafts"
+role = "drafts"
+when = { label = "\\Draft" }
+
+[[row]]
+name = "spam and trash stay where they are"
+leave = true
+when = { folder = ["[Gmail]/Spam", "[Gmail]/Trash"] }
+
+[[row]]
+name = "shop"
+to = "me+shop@example.org"
+when = { plus = "shop" }
+
+[[row]]
+name = "bank"
+to = "me+bank@example.org"
+when = { plus = "bank", from_domain = "example.com" }
+
+[[row]]
+name = "people he wrote to"
+to = "me@example.org"
+when = { he_wrote = true }
+"#;
+
+struct Case {
+    server: Server,
+    fake: Fake,
+    dir: TempDir,
+    job: PathBuf,
+}
+
+impl Case {
+    fn new(tools: &Tools, state: State, more: &str) -> Case {
+        let server = Server::start(tools);
+        let fake = Fake::start(state);
+        let dir = TempDir::new("receipt");
+        let source = dir.write("source.pw", "pw\n");
+        let new = server.new_account();
+        let target = dir.write("target.pw", &new.password);
+        let table = dir.write("table.toml", TABLE);
+        let job = dir.write(
+            "job.toml",
+            format!(
+                "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\n\n[target]\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\naccount = \"{}\"\n\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\naddresses = [\"me@example.org\"]\n{more}",
+                fake.url(),
+                source.display(),
+                server.http_url(),
+                new.user,
+                target.display(),
+                new.user,
+                dir.path().join("inventory.sqlite").display(),
+                table.display(),
+            ),
+        );
+        Case {
+            server,
+            fake,
+            dir,
+            job,
+        }
+    }
+
+    /// The exit status and everything said.
+    fn cmli(&self, command: &str) -> (i32, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_cmli"))
+            .args([command, "--job"])
+            .arg(&self.job)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    }
+
+    fn done(&self, command: &str) -> String {
+        let (status, said) = self.cmli(command);
+        assert_eq!(status, 0, "{command}: {said}\n{}", self.server.log_tail());
+        said
+    }
+
+    /// `verify` does not prove everything: it says why and leaves no receipt.
+    fn refused(&self, why: &str) {
+        let (status, said) = self.cmli("verify");
+        assert_eq!(status, 3, "{said}");
+        assert!(said.contains(why), "{said}");
+        assert!(self.receipt().is_none(), "an older receipt stays: {said}");
+    }
+
+    fn receipt(&self) -> Option<Receipt> {
+        let text = std::fs::read(self.dir.path().join("inventory.sqlite.receipt.json")).ok()?;
+        Some(serde_json::from_slice(&text).unwrap())
+    }
+
+    /// Folder, `UIDVALIDITY`, uid and size of every message the receipt lists.
+    fn listed(&self) -> Vec<(String, u64, u64, u64)> {
+        let receipt = self.receipt().expect("a receipt");
+        receipt
+            .folders
+            .iter()
+            .flat_map(|f| {
+                f.messages
+                    .iter()
+                    .map(|(uid, size)| (f.name.clone(), f.uidvalidity, *uid, *size))
+            })
+            .collect()
+    }
+
+    fn at_target(&self) -> usize {
+        self.server
+            .read(&self.server.new_account())
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
+    fn lose(&self, folder: &str) {
+        self.server.delete_first(&self.server.new_account(), folder);
+    }
+
+    fn source(&self, change: impl FnOnce(&mut State)) {
+        change(&mut self.fake.state.lock().unwrap());
+    }
+}
+
+fn all_mail(state: &mut State) -> &mut Vec<FakeMsg> {
+    &mut state
+        .folders
+        .iter_mut()
+        .find(|f| f.name == ALL)
+        .unwrap()
+        .messages
+}
+
+#[test]
+fn a_message_is_listed_only_when_the_target_holds_it_now_copy_for_copy() {
+    let Some(tools) = stalwart::server_tools("receipt_now") else {
+        return;
+    };
+    let mut state = gmail_account();
+    // the bank's message twice, byte for byte
+    let mut twin = all_mail(&mut state)[4].clone();
+    (twin.uid, twin.gm_msgid) = (40, 9_000_040);
+    all_mail(&mut state).push(twin);
+    let case = Case::new(&tools, state, "");
+    case.done("run");
+    assert_eq!(case.at_target(), 8);
+    case.done("verify");
+    let whole = case.listed();
+    assert_eq!(whole.len(), 8, "{whole:?}");
+
+    // one of the two copies goes: the other cannot stand for both, whatever was recorded at the import
+    case.lose("bank");
+    case.refused("1 messages are not at the target");
+
+    let said = case.done("run");
+    assert!(said.contains("1: deleted at the target"), "{said}");
+    assert_eq!(case.at_target(), 8);
+    case.done("verify");
+    assert_eq!(case.listed(), whole);
+}
+
+#[test]
+fn each_folder_is_listed_once_under_the_numbering_its_messages_were_read_with() {
+    let Some(tools) = stalwart::server_tools("receipt_numbering") else {
+        return;
+    };
+    let case = Case::new(&tools, gmail_account(), "");
+    case.done("run");
+    case.done("verify");
+    assert!(
+        case.listed().iter().all(|m| m.0 == ALL && m.1 == 1000),
+        "{:?}",
+        case.listed()
+    );
+
+    // the source numbers everything anew: what was proven under the old numbers says nothing about the new
+    case.source(|state| {
+        let all = state.folders.iter_mut().find(|f| f.name == ALL).unwrap();
+        all.uidvalidity = 2000;
+        for m in &mut all.messages {
+            m.uid += 100;
+        }
+    });
+    case.refused("messages are not at the target");
+    case.done("run");
+    assert_eq!(case.at_target(), 7, "known by content, not brought again");
+    case.done("verify");
+    let listed = case.listed();
+    assert_eq!(listed.len(), 7);
+    assert!(
+        listed
+            .iter()
+            .all(|m| m.0 == ALL && m.1 == 2000 && m.2 > 100),
+        "{listed:?}"
+    );
+    assert_eq!(case.receipt().unwrap().folders.len(), 1);
+}
+
+#[test]
+fn the_size_listed_is_what_the_source_says_not_what_it_delivers() {
+    let Some(tools) = stalwart::server_tools("receipt_size") else {
+        return;
+    };
+    let mut state = gmail_account();
+    let delivered = all_mail(&mut state)[1].raw.len() as u64;
+    all_mail(&mut state)[1].size_listed = Some(delivered + 7);
+    let case = Case::new(&tools, state, "");
+    case.done("run");
+    case.done("verify");
+    let listed = case.listed();
+    let shop = listed
+        .iter()
+        .find(|m| m.2 == 2)
+        .expect("the shop's message");
+    assert_eq!(shop.3, delivered + 7, "{listed:?}");
+}
+
+#[test]
+fn a_gmail_receipt_names_every_message_by_its_google_id_as_well() {
+    let Some(tools) = stalwart::server_tools("receipt_gmail") else {
+        return;
+    };
+    let case = Case::new(&tools, gmail_account(), "");
+    case.done("run");
+    case.done("verify");
+    let receipt = case.receipt().unwrap();
+    let folder = &receipt.folders[0];
+    assert_eq!(folder.messages.len(), 7);
+    assert_eq!(folder.gm_msgids.len(), 7);
+    for (uid, _) in &folder.messages {
+        assert_eq!(folder.gm_msgids.get(uid), Some(&(9_000_000 + uid)));
+    }
+}
+
+/// As `empty` does it: the bank's message (the only one of its folder) leaves All Mail for the trash, which the table leaves alone.
+fn bank_to_trash(state: &mut State) {
+    let bank = all_mail(state).remove(4);
+    state
+        .folders
+        .iter_mut()
+        .find(|f| f.name == "[Gmail]/Trash")
+        .unwrap()
+        .messages
+        .push(bank);
+}
+
+#[test]
+fn verify_still_asks_for_a_message_the_source_no_longer_holds() {
+    let Some(tools) = stalwart::server_tools("receipt_earlier") else {
+        return;
+    };
+    let case = Case::new(&tools, gmail_account(), "");
+    case.done("run");
+    case.done("verify");
+    case.source(bank_to_trash);
+    case.done("verify");
+
+    case.lose("bank");
+    case.refused("1 messages are not at the target");
+    // a run cannot bring it again, and must not forget that it was brought
+    case.done("run");
+    assert_eq!(case.at_target(), 6);
+    case.refused("1 messages brought earlier are no longer at the target");
+    case.done("run");
+    case.refused("1 messages brought earlier are no longer at the target");
+}
+
+#[test]
+fn verify_asks_for_what_an_older_numbering_of_the_source_brought() {
+    let Some(tools) = stalwart::server_tools("receipt_older") else {
+        return;
+    };
+    let case = Case::new(&tools, gmail_account(), "");
+    case.done("run");
+    case.done("verify");
+    case.source(|state| {
+        bank_to_trash(state);
+        let all = state.folders.iter_mut().find(|f| f.name == ALL).unwrap();
+        all.uidvalidity = 2000;
+    });
+    case.done("run");
+    case.done("verify");
+    assert_eq!(case.listed().len(), 6);
+
+    case.lose("bank");
+    case.refused("1 messages brought earlier are no longer at the target");
+}
+
+#[test]
+fn what_is_too_large_for_the_target_is_counted_and_not_listed() {
+    let Some(tools) = stalwart::server_tools("receipt_large") else {
+        return;
+    };
+    let mut state = gmail_account();
+    let big = mail(
+        &[("Message-ID", "<big@x>"), ("From", "friend@example.net")],
+        &"a line of the body\r\n".repeat(4000),
+    );
+    let mut large = msg(41, &["\\Seen"], big).labels(&["\\Inbox"]);
+    large.internal_date = "15-Jan-2020 09:00:00 +0000".into();
+    all_mail(&mut state).push(large);
+    let case = Case::new(&tools, state, "\n[limits]\nmax_message_size = 20000\n");
+    let (status, said) = case.cmli("run");
+    assert_eq!(status, 3, "{said}");
+    assert_eq!(case.at_target(), 7);
+    case.done("verify");
+    let receipt = case.receipt().unwrap();
+    assert_eq!((receipt.too_large, receipt.target_limit), (1, Some(20000)));
+    assert!(case.listed().iter().all(|m| m.2 != 41));
+}

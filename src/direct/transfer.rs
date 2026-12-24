@@ -393,7 +393,7 @@ pub(super) fn transfer(
         store
             .db()
             .execute(
-                "INSERT OR REPLACE INTO arrived(folder, uidvalidity, uid, state) VALUES(?1, ?2, ?3, 'gone')",
+                "INSERT OR IGNORE INTO arrived(folder, uidvalidity, uid, state) VALUES(?1, ?2, ?3, 'gone')",
                 params![folder, *uidvalidity as i64, *uid as i64],
             )
             .map_err(sql)?;
