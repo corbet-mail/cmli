@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS arrived(
   received INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(folder, uidvalidity, uid)
 );
+CREATE INDEX IF NOT EXISTS arrived_content ON arrived(sha256);
 -- the contents an account held when the last run began: none of them is a message of an interrupted batch
 CREATE TABLE IF NOT EXISTS before(account TEXT NOT NULL, blob TEXT NOT NULL, PRIMARY KEY(account, blob));
 ";

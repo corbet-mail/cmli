@@ -94,6 +94,8 @@ fn rows(store: &Store) -> Result<HashMap<Key, Row>> {
 /// What an account holds, asked now.
 struct Listed {
     there: Vec<Held>,
+    /// Where in the listing a blob id is.
+    at: HashMap<String, usize>,
     sha: HashMap<String, String>,
     /// Blob ids that already stand for a source message.
     used: HashSet<String>,
@@ -104,8 +106,10 @@ impl Listed {
         let there = held(&t.client, a, &every_email(&t.client, a)?)?;
         let blobs: Vec<String> = there.iter().map(|h| h.blob.clone()).collect();
         let sha = digests(&t.client, a, &blobs)?;
+        let at = blobs.into_iter().zip(0..).collect();
         Ok(Listed {
             there,
+            at,
             sha,
             used: HashSet::new(),
         })
@@ -117,10 +121,10 @@ impl Listed {
 
     /// Claims the email of this blob id, if its content is still the one brought.
     fn claim_blob(&mut self, row: &Row) -> Option<usize> {
-        let i = self
-            .there
-            .iter()
-            .position(|h| h.blob == row.blob && self.free(h, &row.sha))?;
+        let i = *self.at.get(&row.blob)?;
+        if !self.free(&self.there[i], &row.sha) {
+            return None;
+        }
         self.used.insert(row.blob.clone());
         Some(i)
     }
