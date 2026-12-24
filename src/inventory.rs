@@ -520,6 +520,15 @@ impl Store {
     pub fn add_chunk(&mut self, folder: i64, recs: &[Rec]) -> Result<()> {
         let tx = self.db.transaction().map_err(sql)?;
         let mut highest = 0u64;
+        // a message id is never given out twice: what is recorded about a message stays with it or with none
+        let mut next: i64 = tx
+            .query_row(
+                "SELECT MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'next_message'), 1),
+                            COALESCE((SELECT MAX(id) FROM messages), 0) + 1)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
         {
             let mut message = tx
                 .prepare_cached(
@@ -554,6 +563,10 @@ impl Store {
                         tx.execute(statement, [old]).map_err(sql)?;
                     }
                 }
+                let id = old.unwrap_or_else(|| {
+                    next += 1;
+                    next - 1
+                });
                 let facts = Facts::from_header(&rec.header);
                 let received = rec.received.or(facts.date);
                 let from = facts.from.first().cloned();
@@ -583,11 +596,10 @@ impl Store {
                         facts.auto(),
                         rec.sent,
                         facts.subject,
-                        old,
+                        id,
                         facts.from_name
                     ])
                     .map_err(sql)?;
-                let id = tx.last_insert_rowid();
                 for ((field, address), name) in facts.recipients.iter().zip(&facts.recipient_names)
                 {
                     let (base, tag) = headers::split_plus(address);
@@ -611,6 +623,12 @@ impl Store {
         tx.execute(
             "UPDATE folders SET last_uid = MAX(last_uid, ?2) WHERE id = ?1",
             params![folder, highest as i64],
+        )
+        .map_err(sql)?;
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES('next_message', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [next.to_string()],
         )
         .map_err(sql)?;
         tx.commit().map_err(sql)
@@ -806,6 +824,9 @@ fn clear_folder(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
     for statement in [
         "DELETE FROM recipients WHERE message IN (SELECT id FROM messages WHERE folder = ?1)",
         "DELETE FROM labels WHERE message IN (SELECT id FROM messages WHERE folder = ?1)",
+        "DELETE FROM outcomes WHERE message IN (SELECT id FROM messages WHERE folder = ?1)",
+        "DELETE FROM fetched WHERE message IN (SELECT id FROM messages WHERE folder = ?1)",
+        "DELETE FROM jmap WHERE message IN (SELECT id FROM messages WHERE folder = ?1)",
         "DELETE FROM messages WHERE folder = ?1",
     ] {
         tx.execute(statement, [id]).map_err(sql)?;
@@ -822,6 +843,45 @@ fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_id_is_not_given_out_twice_and_takes_its_records_with_it() {
+        let mut store = Store::open(None, "imap:test").unwrap();
+        let info = FolderInfo {
+            name: "INBOX".into(),
+            read: true,
+            ..FolderInfo::default()
+        };
+        let rec = |uid| Rec {
+            uid,
+            header: HEADER.to_vec(),
+            ..Rec::default()
+        };
+        let folder = store.begin_folder(&info, 7, 2, true).unwrap().id;
+        store.add_chunk(folder, &[rec(1), rec(2)]).unwrap();
+        store
+            .db()
+            .execute_batch(
+                "INSERT INTO fetched(message, state) VALUES(1, 'kept');
+                 INSERT INTO outcomes(message, row, kind, target) VALUES(1, 1, 'leave', '')",
+            )
+            .unwrap();
+        // a new UIDVALIDITY starts the folder again
+        store.begin_folder(&info, 8, 1, true).unwrap();
+        store.add_chunk(folder, &[rec(1)]).unwrap();
+        let one = |sql: &str| -> i64 { store.db().query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(one("SELECT id FROM messages"), 3);
+        assert_eq!(one("SELECT COUNT(*) FROM fetched"), 0);
+        assert_eq!(one("SELECT COUNT(*) FROM outcomes"), 0);
+        // nor after the last one is forgotten
+        store.forget(3).unwrap();
+        store.add_chunk(folder, &[rec(2)]).unwrap();
+        let id: i64 = store
+            .db()
+            .query_row("SELECT id FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(id, 4);
+    }
 
     const HEADER: &[u8] = b"Message-ID: <m1@example.org>\r\nIn-Reply-To: <m0@example.org>\r\nDate: Mon, 18 Mar 2024 12:00:00 +0000\r\nFrom: \"Shop\" <News@Shop.Example.com>\r\nTo: me+shop@example.org, other@example.org\r\nCc: cc@example.net\r\nDelivered-To: me@example.org\r\nList-Id: <news.shop.example.com>\r\nList-Unsubscribe: <mailto:u@shop.example.com>\r\nPrecedence: Bulk\r\nAuto-Submitted: auto-generated\r\n\r\n";
 
