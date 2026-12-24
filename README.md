@@ -103,7 +103,8 @@ Every row names exactly one destination:
 
 | Key | Meaning |
 |---|---|
-| `to = "base+tag@domain"` | An address of the target account. The base must be one of `[sorting] addresses`. The plus part becomes a top-level folder named exactly as written (the target's own delivery rule files `base+tag` mail the same way); without a plus part the mail goes to the inbox. |
+| `to = "base+tag@domain"` | An address of the target account. The base must be one of `[sorting] addresses`. The plus part becomes a folder named exactly as written (the target's own delivery rule files `base+tag` mail the same way); without a plus part the mail goes to the inbox. |
+| `to = "base+a+b+c@domain"` | A folder path: folder `a`, in it `b`, in it `c`. Parents are created. At most 10 levels, none empty. |
 | `role = "sent"`, `"drafts"`, `"archive"`, `"trash"`, `"junk"` | The target's special folder of that role. |
 | `leave = true` | Not kept: nothing is downloaded and nothing is written; the message stays at the source. |
 | `review = true` | Undecided: nothing is imported until the table is changed. |
@@ -133,9 +134,9 @@ when = [{ recipient = "old@example.org" }, { label = "old@example.org" }]
 | `larger_than` | The size in bytes |
 
 The table is checked when it is read, before anything else: a `to` base that is not an address of the target
-account, a plus part that cannot be a folder name (`/`, a control character, over 255 characters), a plus part
-that is the name of a folder the target keeps for itself (`inbox`, `sent`, `trash` and the like), two folders that
-differ only by case, a date that is not `YYYY-MM-DD`, an unknown key. An error names the line and never quotes the
+account, a plus part with a level that cannot be a folder name (empty, `/`, a control character, over 255
+characters) or with more than 10 levels, a top folder that is the name of a folder the target keeps for itself
+(`inbox`, `sent`, `trash` and the like), two folders at any level that differ only by case, a date that is not `YYYY-MM-DD`, an unknown key. An error names the line and never quotes the
 text.
 
 `sort --dry-run` prints one table with a row per table row (messages, size, first and last date, where it goes),
@@ -249,8 +250,8 @@ A job with a `[sorting]` table runs on the sorter's outcomes instead of copying 
    A run that is stopped (the provider's wall ends it with status 75) goes on with what is missing; a file that is
    missing or cut short is fetched again; nothing is fetched twice.
 2. **Import.** The engine reads the staging tree, a Maildir++ tree: the inbox is the tree's own `cur/`, every other
-   folder a directory `.name`. A dot inside a plus part is written `&AC4-` so that it is one folder name and not a
-   level of the hierarchy, and every name is in modified UTF-7. The special folders carry the engine's own names
+   folder a directory `.name`, a folder path `a+b` the directory `.a.b`. A dot inside a plus part is written
+   `&AC4-` so that it is one folder name and not a level of the hierarchy, and every name is in modified UTF-7. The special folders carry the engine's own names
    (`Sent`, `Drafts`, `Archive`, `Trash`, `Junk`), which it maps to the target's special folders. A file is named
    after the arrival time (the engine reads it as the message's date), the place at the source and the flags
    (`S` read, `R` answered, `F` flagged, `D` draft, `P` forwarded); `\Deleted` is not carried over.

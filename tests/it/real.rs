@@ -687,7 +687,7 @@ to = "{account_local}+Café@{domain}"
 when = {{ from = "cafe@old.example" }}
 [[row]]
 name = "an ampersand"
-to = "{account_local}+R&D@{domain}"
+to = "{account_local}+work+clients.old+R&D@{domain}"
 when = {{ from = "rd@old.example" }}
 [[row]]
 name = "his own"
@@ -772,7 +772,7 @@ when = {{ folder = "Receipts" }}
         "shop",
         "acme.outlet",
         "Caf&AOk-",
-        "R&-D",
+        "work/clients.old/R&-D",
         "Sent Items",
         "Archive",
         "Drafts",
@@ -783,6 +783,10 @@ when = {{ folder = "Receipts" }}
     .map(|f| ((*f).to_owned(), 1))
     .collect();
     assert_eq!(counts(&target), expected, "{target:?}\n{}", show(&first));
+    assert!(
+        target.contains_key("work") && target.contains_key("work/clients.old"),
+        "the parents of a folder path are created: {target:?}"
+    );
     // dates to the second, and read or unread as at the source
     let one = |folder: &str| &target[folder][0];
     assert!(

@@ -33,7 +33,7 @@ fn io(what: &str, path: &Path, e: std::io::Error) -> Error {
 
 /// The directory of a folder inside the tree, relative to its root. The inbox is the root itself (empty).
 /// `kind` and `folder` are the sorter's outcome for the message: `role` with a role name, or `to` with
-/// `INBOX` or a plus part.
+/// `INBOX` or a folder path (`a/b/c`). The levels of a path are joined with dots, as Maildir++ writes them.
 pub fn dir_name(kind: &str, folder: &str) -> String {
     if kind == "role" {
         let canonical = ROLE_DIRS
@@ -45,7 +45,10 @@ pub fn dir_name(kind: &str, folder: &str) -> String {
     if folder == "INBOX" {
         return String::new();
     }
-    format!(".{}", utf7::encode_level(folder))
+    folder
+        .split('/')
+        .map(|level| format!(".{}", utf7::encode_level(level)))
+        .collect()
 }
 
 /// The letters of the Maildir flags for a message's IMAP flags, in the order the format asks for. `\Deleted`
@@ -144,6 +147,10 @@ impl Staging {
     /// whole. A file of the same name is replaced by the same bytes.
     pub fn put(&self, dir: &str, file: &str, bytes: &[u8]) -> Result<()> {
         use std::io::Write;
+        // the folders above exist as folders too, also when they hold nothing
+        for (i, _) in dir.match_indices('.').skip(1) {
+            self.make_folder(&dir[..i])?;
+        }
         self.make_folder(dir)?;
         let base = self.root.join(dir);
         let tmp = base.join("tmp").join(file);
@@ -183,6 +190,7 @@ mod tests {
         assert_eq!(dir_name("to", "INBOX"), "");
         assert_eq!(dir_name("to", "shop"), ".shop");
         assert_eq!(dir_name("to", "acme.outlet"), ".acme&AC4-outlet");
+        assert_eq!(dir_name("to", "a/b.c/d"), ".a.b&AC4-c.d");
         assert_eq!(dir_name("to", "Caf\u{e9} & Bar"), ".Caf&AOk- &- Bar");
         assert_eq!(dir_name("role", "sent"), ".Sent");
         assert_eq!(dir_name("role", "junk"), ".Junk");
@@ -241,6 +249,8 @@ mod tests {
             "nothing is left half written"
         );
         s.put("", "3.c.cmli:2,", b"inbox").unwrap();
+        s.put(".a.b.c", "4.d.cmli:2,", b"deep").unwrap();
+        assert!(root.join(".a/cur").is_dir() && root.join(".a.b/cur").is_dir());
         assert!(root.join("cur/3.c.cmli:2,").is_file());
         #[cfg(unix)]
         {

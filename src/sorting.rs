@@ -17,13 +17,16 @@ use crate::survey::{human, table};
 use crate::utf7;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The special folders a row may name; the target's own folder of that role takes the mail.
 pub const ROLES: &[&str] = &["sent", "drafts", "archive", "trash", "junk"];
 
+/// The most folders inside each other one plus address may name.
+pub const MAX_LEVELS: usize = 10;
+
 /// Folder names a plus part may not take: the target files its own special folders under these names, so a
-/// plus folder of the same name would be the same folder.
+/// plus folder of the same name would be the same folder. Only the first level of a path can collide.
 const RESERVED: &[&str] = &[
     "inbox",
     "sent",
@@ -157,11 +160,8 @@ struct RawWhen {
 /// What a row does with the messages it takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dest {
-    /// An address of the target account: its plus part is a top-level folder, none means the inbox.
-    To {
-        address: String,
-        tag: Option<String>,
-    },
+    /// An address of the target account. Each `+` part is a folder inside the one before; none means the inbox.
+    To { address: String, path: Vec<String> },
     /// The target's special folder of this role.
     Role(String),
     /// Not kept: nothing is downloaded and nothing is written.
@@ -192,8 +192,8 @@ impl Dest {
     /// The folder the mail ends up in, when it is kept.
     fn folder(&self) -> Option<String> {
         match self {
-            Dest::To { tag: Some(t), .. } => Some(t.clone()),
-            Dest::To { tag: None, .. } => Some("INBOX".into()),
+            Dest::To { path, .. } if path.is_empty() => Some("INBOX".into()),
+            Dest::To { path, .. } => Some(path.join("/")),
             Dest::Role(r) => Some(r.clone()),
             _ => None,
         }
@@ -359,22 +359,18 @@ impl Table {
                 r.name.clone()
             };
             let dest = destination(&r, &name, &aliases)?;
-            if let Dest::To { tag: Some(tag), .. } = &dest {
-                if RESERVED.contains(&tag.to_lowercase().as_str()) {
+            if let Dest::To { path, .. } = &dest {
+                if let Some(top) = path.first()
+                    && RESERVED.contains(&top.to_lowercase().as_str())
+                {
                     return Err(Error::Config(format!(
-                        "row `{name}`: the folder `{tag}` is the name of a folder the target keeps for itself; use `role` for it or choose another plus part"
+                        "row `{name}`: the folder `{top}` is the name of a folder the target keeps for itself; use `role` for it or choose another plus part"
                     )));
                 }
-                match spelled.get(&tag.to_lowercase()) {
-                    Some(first) if first != tag => {
-                        return Err(Error::Config(format!(
-                            "row `{name}`: the folder `{tag}` differs only by case from `{first}`; the target treats them as one"
-                        )));
-                    }
-                    Some(_) => {}
-                    None => {
-                        spelled.insert(tag.to_lowercase(), tag.clone());
-                    }
+                if let Err((folder, first)) = spell(&mut spelled, path) {
+                    return Err(Error::Config(format!(
+                        "row `{name}`: the folder `{folder}` differs only by case from `{first}`; the target treats them as one"
+                    )));
                 }
             }
             rows.push(Row {
@@ -392,6 +388,23 @@ impl Table {
                 .collect(),
         })
     }
+}
+
+/// Notes how every folder of a path is written; two that differ only by case come back as an error.
+fn spell(
+    spelled: &mut HashMap<String, String>,
+    path: &[String],
+) -> std::result::Result<(), (String, String)> {
+    for depth in 1..=path.len() {
+        let folder = path[..depth].join("/");
+        let first = spelled
+            .entry(folder.to_lowercase())
+            .or_insert_with(|| folder.clone());
+        if *first != folder {
+            return Err((folder, first.clone()));
+        }
+    }
+    Ok(())
 }
 
 fn destination(r: &RawRow, name: &str, aliases: &[String]) -> Result<Dest> {
@@ -451,22 +464,38 @@ fn destination(r: &RawRow, name: &str, aliases: &[String]) -> Result<Dest> {
             "row `{name}`: `{base}` is not an address of the target account (sorting.addresses)"
         )));
     }
-    if let Some(tag) = tag {
-        if tag.is_empty() {
+    let path: Vec<String> =
+        tag.map_or_else(Vec::new, |t| t.split('+').map(str::to_owned).collect());
+    if path.len() > MAX_LEVELS {
+        return Err(Error::Config(format!(
+            "row `{name}`: the plus part of `to` names {} folders inside each other; at most {MAX_LEVELS}",
+            path.len()
+        )));
+    }
+    for level in &path {
+        if level.is_empty() {
             return Err(Error::Config(format!(
-                "row `{name}`: the plus part of `to` is empty"
+                "row `{name}`: the plus part of `to` is empty or has an empty level (`++`, or `+` at an end)"
             )));
         }
-        if tag.contains('/') || tag.chars().any(char::is_control) || tag.chars().count() > 255 {
+        if !folder_name(level) {
             return Err(Error::Config(format!(
-                "row `{name}`: the plus part `{tag}` cannot be a folder name (no `/`, no control character, at most 255 characters)"
+                "row `{name}`: the plus part `{level}` cannot be a folder name (no `/`, no control character, at most 255 characters)"
             )));
         }
     }
     Ok(Dest::To {
         address: address.to_owned(),
-        tag: tag.map(str::to_owned),
+        path,
     })
+}
+
+/// Whether a text can be the name of one folder.
+fn folder_name(level: &str) -> bool {
+    !level.is_empty()
+        && !level.contains('/')
+        && !level.chars().any(char::is_control)
+        && level.chars().count() <= 255
 }
 
 fn alternatives(w: Alternatives, row: &str) -> Result<Vec<Conditions>> {
@@ -923,17 +952,30 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
             }
         }
     }
-    let tags: Vec<&String> = folders
-        .values()
-        .map(|(f, _, _)| f)
-        .filter(|f| f.as_str() != "INBOX" && !ROLES.contains(&f.as_str()))
-        .collect();
+    // every folder a plus part needs, its parents included
+    let mut tags: BTreeSet<String> = BTreeSet::new();
+    let mut deepest = 0u64;
+    for (key, (folder, _, _)) in &folders {
+        if folder == "INBOX" || ROLES.contains(&folder.as_str()) {
+            continue;
+        }
+        let levels: Vec<&str> = key.split('/').collect();
+        deepest = deepest.max(levels.len() as u64);
+        tags.extend((1..=levels.len()).map(|n| levels[..n].join("/")));
+    }
     if let Some(max) = limits.max_mailboxes
         && tags.len() as u64 > max
     {
         warnings.push(format!(
             "{} folders would be created but the target allows {max}",
             tags.len()
+        ));
+    }
+    if let Some(max) = limits.max_mailbox_depth
+        && deepest > max
+    {
+        warnings.push(format!(
+            "a folder is {deepest} levels deep but the target allows {max}"
         ));
     }
     if oversize > 0 {
@@ -1191,6 +1233,12 @@ mod tests {
         assert!(err(&row("you+shop@example.org")).contains("not an address of the target"));
         assert!(err(&row("me+a/b@example.org")).contains("cannot be a folder name"));
         assert!(err(&row("me+@example.org")).contains("empty"));
+        for bad in ["me+a++b", "me++a", "me+a+"] {
+            assert!(
+                err(&row(&format!("{bad}@example.org"))).contains("empty level"),
+                "{bad}"
+            );
+        }
         assert!(err(&row("me+Sent@example.org")).contains("keeps for itself"));
         assert!(err(&row("me+INBOX@example.org")).contains("keeps for itself"));
         assert!(parse(&row("me+sentry@example.org")).is_ok());
@@ -1198,6 +1246,32 @@ mod tests {
         let long = "x".repeat(256);
         assert!(err(&row(&format!("me+{long}@example.org"))).contains("at most 255"));
         assert!(parse(&row("me+acme.outlet@example.org")).is_ok());
+    }
+
+    #[test]
+    fn every_plus_part_is_a_folder_inside_the_one_before() {
+        let row = |to: &str| format!("version = 1\n[[row]]\nname = \"x\"\nto = \"{to}\"\n");
+        let t = parse(&row("me+a+b+c@example.org")).unwrap();
+        assert_eq!(t.rows[0].dest.folder().as_deref(), Some("a/b/c"));
+        assert!(
+            parse(&row("me+a+sent@example.org")).is_ok(),
+            "only the top collides"
+        );
+        assert!(err(&row("me+Trash+a@example.org")).contains("keeps for itself"));
+        let levels = |n: usize| row(&format!("me{}@example.org", "+x".repeat(n)));
+        assert!(parse(&levels(MAX_LEVELS)).is_ok());
+        assert!(err(&levels(MAX_LEVELS + 1)).contains("at most 10"));
+        let two = |a: &str, b: &str| {
+            format!(
+                "version = 1\n[[row]]\nname = \"a\"\nto = \"{a}@example.org\"\n[[row]]\nname = \"b\"\nto = \"{b}@example.org\"\n"
+            )
+        };
+        assert!(err(&two("me+Shop+a", "me+shop+b")).contains("differs only by case"));
+        assert!(err(&two("me+x+Shop", "me+x+shop")).contains("differs only by case"));
+        assert!(
+            parse(&two("me+x+shop", "me+y+Shop")).is_ok(),
+            "two parents, two folders"
+        );
     }
 
     #[test]
