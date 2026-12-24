@@ -1962,6 +1962,19 @@ pub fn work(store: &Store, table: &Table, limits: &Limits) -> Result<Work> {
             "the survey did not finish reading {unfinished} folders: run again"
         )));
     }
+    // a message that is brought is in no account yet, so a role folder needs one named; `place` does not come
+    // this way, it has the account the message is in
+    if table.accounts.several()
+        && let Some(row) = table
+            .rows
+            .iter()
+            .find(|r| matches!(r.dest, Dest::Role(_)) && r.account.is_none())
+    {
+        return Err(Error::Config(format!(
+            "row `{}`: with several accounts a `role` row names its `account`",
+            row.name
+        )));
+    }
     let (report, decisions) = plan(store, table, limits)?;
     let aside: HashSet<i64> = {
         let mut st = db
@@ -2062,12 +2075,6 @@ pub fn work(store: &Store, table: &Table, limits: &Limits) -> Result<Work> {
                         .ok_or_else(|| {
                             Error::Config("a row names an account the table does not have".into())
                         })?,
-                    None if table.accounts.several() => {
-                        return Err(Error::Config(format!(
-                            "row `{}`: with several accounts a `role` row names its `account`",
-                            row.map_or("", |i| table.rows[i].name.as_str())
-                        )));
-                    }
                     None => 0,
                 };
                 item.role = Some(role);
@@ -2550,6 +2557,22 @@ mod tests {
         assert_eq!(folders(&store), ["shops/shop", "friends"]);
         record_folders(&mut store, &table, []).unwrap();
         assert_eq!(folders(&store), ["shops/shop", "friends"]);
+    }
+
+    #[test]
+    fn mail_that_is_brought_needs_the_account_of_a_role_named() {
+        let store = Store::open(None, "imap:test").unwrap();
+        // refused also when no message meets the row yet
+        let table = Table::parse_with(
+            "version = 1\n[[row]]\nname = \"old\"\nrole = \"junk\"\nwhen = { from_domain = \"x.test\" }\n",
+            several(),
+            None,
+        )
+        .unwrap();
+        let refused = work(&store, &table, &Limits::default())
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("names its `account`"), "{refused}");
     }
 
     #[test]

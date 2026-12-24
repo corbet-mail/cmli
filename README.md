@@ -108,7 +108,7 @@ Every row names exactly one destination:
 |---|---|
 | `to = "base+tag@domain"` | An address of the target account. The base must be one of `[sorting] addresses`. The plus part (ASCII, none of `, ; : ( < [ \ "`) becomes a folder named exactly as written (the target's own delivery rule files `base+tag` mail the same way); without a plus part the mail goes to the inbox. |
 | `to = "base+a+b+c@domain"` | A folder path: folder `a`, in it `b`, in it `c`. Parents are created. At most 10 levels, none empty. |
-| `role = "sent"`, `"drafts"`, `"archive"`, `"trash"`, `"junk"` | The target's special folder of that role. With several accounts, `account = "name"` on the row says whose; without it, the account the message is in. |
+| `role = "sent"`, `"drafts"`, `"archive"`, `"trash"`, `"junk"` | The target's special folder of that role. With several accounts, `account = "name"` on the row says whose; without it, the account the message is in (`place`), and `run` and `verify` refuse the table, since mail they bring is in none yet. |
 | `leave = true` | Not kept: nothing is downloaded and nothing is written; the message stays at the source. |
 | `review = true` | Undecided: nothing is imported until the table is changed. |
 
