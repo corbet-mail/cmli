@@ -447,7 +447,18 @@ impl<'a> Mover<'a> {
         for t in open.iter_mut().filter(|t| t.copy.is_none()) {
             let i = &t.intent;
             let same = self.same(&i.to, &i.to_folders, i.size, &i.sha256)?;
-            if let Some(new) = same.into_iter().find(|id| !i.had.contains(id)) {
+            // its content, size and arrival date, and nobody's yet: an identical message that arrived at
+            // another time is another one
+            let dated = |id: &String| {
+                i.to_folders.iter().any(|folder| {
+                    self.listed
+                        .get(&(i.to.clone(), folder.clone()))
+                        .and_then(|all| all.get(id))
+                        .is_some_and(|n| n.received == i.received)
+                })
+            };
+            let new = same.into_iter().find(|id| !i.had.contains(id) && dated(id));
+            if let Some(new) = new {
                 self.claimed.insert((i.to.clone(), new.clone()));
                 let (to, n) = (i.to.clone(), i.n);
                 let blob = read(self.client(&to)?, std::slice::from_ref(&new))?
