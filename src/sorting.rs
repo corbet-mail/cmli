@@ -314,8 +314,8 @@ pub struct Table {
     pub hash: String,
     /// `(domain, service name)` from `[services]`.
     services: Vec<(String, String)>,
-    /// Service names (lowercase) that `[groups]` lists.
-    grouped: BTreeSet<String>,
+    /// Service names (lowercase) that `[groups]` lists, each with its group.
+    grouped: BTreeMap<String, String>,
     rare: Option<Rare>,
     accounts: Accounts,
 }
@@ -593,10 +593,12 @@ impl Table {
         accounts.check()?;
         let groups = groups(raw.groups)?;
         if let Some(rare) = &rare
-            && (!plus_level(&rare.name) || rare.name.contains(['+', '{', '}']))
+            && (!plus_level(&rare.name)
+                || rare.name.contains(['+', '{', '}'])
+                || RESERVED.contains(&rare.name.to_lowercase().as_str()))
         {
             return Err(Error::Config(
-                "sorting.rare.name cannot be a folder name (no `/`, no `+`, no brace, no control character)".into(),
+                "sorting.rare.name cannot be a folder name (no `/`, no `+`, no brace, no control character, no name of a folder the target keeps)".into(),
             ));
         }
         let mut rows = Vec::new();
@@ -681,7 +683,10 @@ impl Table {
         Ok(Table {
             rows,
             services: services(raw.services)?,
-            grouped: groups.values().flatten().cloned().collect(),
+            grouped: groups
+                .iter()
+                .flat_map(|(group, names)| names.iter().map(|n| (n.clone(), group.clone())))
+                .collect(),
             rare,
             accounts,
             unmatched,
@@ -1186,12 +1191,20 @@ impl Table {
     /// Whether `[services]` or `[groups]` names this service, which keeps it from being folded into the rare.
     fn named(&self, service: &str) -> bool {
         self.services.iter().any(|(_, n)| n == service)
-            || self.grouped.contains(&service.to_lowercase())
+            || self.grouped.contains_key(&service.to_lowercase())
     }
 
     /// Gives every message its service. The counts are taken once over all of them; rare services get the
     /// shared name. Returns the services that are in no group (when there are groups) and what was folded.
-    fn assign_services(&self, all: &mut [Facts]) -> (Vec<(String, u64)>, Option<RareReport>) {
+    #[allow(clippy::type_complexity)]
+    fn assign_services(
+        &self,
+        all: &mut [Facts],
+    ) -> (
+        Vec<(String, u64)>,
+        Option<RareReport>,
+        BTreeMap<String, Vec<String>>,
+    ) {
         let mut known: HashMap<String, Option<String>> = HashMap::new();
         let mut counts: HashMap<String, u64> = HashMap::new();
         let mut ungrouped: HashMap<String, u64> = HashMap::new();
@@ -1206,7 +1219,7 @@ impl Table {
                 *counts.entry(name.clone()).or_default() += 1;
                 if !self.grouped.is_empty()
                     && !m.sent
-                    && !self.grouped.contains(&name.to_lowercase())
+                    && !self.grouped.contains_key(&name.to_lowercase())
                 {
                     *ungrouped.entry(name.clone()).or_default() += 1;
                 }
@@ -1214,6 +1227,14 @@ impl Table {
         }
         let mut ungrouped: Vec<(String, u64)> = ungrouped.into_iter().collect();
         ungrouped.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        // names in [groups] that fit no sender: a mistyped one would otherwise never be noticed
+        let met: HashSet<String> = counts.keys().map(|n| n.to_lowercase()).collect();
+        let mut unmet: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, group) in &self.grouped {
+            if !met.contains(name) {
+                unmet.entry(group.clone()).or_default().push(name.clone());
+            }
+        }
         let rare = self.rare.as_ref().map(|rare| {
             let folded: HashMap<&str, u64> = counts
                 .iter()
@@ -1232,7 +1253,7 @@ impl Table {
                 messages: folded.values().sum(),
             }
         });
-        (ungrouped, rare)
+        (ungrouped, rare, unmet)
     }
 
     /// The destination a row's `to` gives this message.
@@ -1525,7 +1546,7 @@ pub type Decisions = Vec<(i64, Option<usize>, Dest)>;
 /// What the table decides, without writing anything: the report and the row that took each message.
 pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport, Decisions)> {
     let mut all = facts(store)?;
-    let (ungrouped, rare) = table.assign_services(&mut all);
+    let (ungrouped, rare, unmet) = table.assign_services(&mut all);
     if table.uses_subject() && all.iter().any(|m| m.subject.is_none()) {
         return Err(Error::Refused(
             "the table asks for `subject`, and the inventory holds messages surveyed before subjects were kept: survey again".into(),
@@ -1535,6 +1556,22 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
     let mut rest = Acc::default();
     let mut decisions: Decisions = Vec::with_capacity(all.len());
     let mut warnings = Vec::new();
+    for (group, names) in unmet {
+        warnings.push(format!(
+            "[groups] `{group}`: no message is from the service {}",
+            names.join(", ")
+        ));
+    }
+    // the `not` entries that have not met a message yet: (row, entry, its conditions)
+    let mut unfit: Vec<(usize, usize, &Conditions)> = table
+        .rows
+        .iter()
+        .enumerate()
+        .flat_map(|(i, row)| {
+            let nots = row.cond.iter().flat_map(|c| &c.not);
+            nots.enumerate().map(move |(j, c)| (i, j, c))
+        })
+        .collect();
     let mut folders: BTreeMap<(String, String), (String, u64, u64)> = BTreeMap::new();
     let mut oversize = 0u64;
     let account_of = |dest: &Dest, row: Option<usize>| -> String {
@@ -1560,6 +1597,7 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
         let mut taken: Option<(usize, Dest)> = None;
         let mut passed_over: Option<NoService> = None;
         let low = Lowered::of(m);
+        unfit.retain(|(_, _, c)| !c.holds(m, &low));
         for (i, row) in table.rows.iter().enumerate() {
             if row.holds(m, &low) {
                 match table.resolve(&row.dest, m) {
@@ -1620,6 +1658,14 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
             }
         }
         decisions.push((m.id, taken, dest));
+    }
+    for (i, j, _) in unfit {
+        warnings.push(format!(
+            "row {} `{}`: `not` table {} met no message",
+            i + 1,
+            table.rows[i].name,
+            j + 1
+        ));
     }
     let mut totals = Totals::default();
     let mut rows = Vec::new();
@@ -2817,7 +2863,8 @@ to = "me+{service}@example.org"
         ]
         .map(facts_of)
         .into();
-        let (ungrouped, folded) = t.assign_services(&mut all);
+        let (ungrouped, folded, unmet) = t.assign_services(&mut all);
+        assert_eq!(unmet["shop"], ["beta"]);
         assert_eq!(ungrouped, [("gamma".into(), 3), ("delta".into(), 1)]);
         let folded = folded.unwrap();
         // alpha is named by a group and keeps its name, delta is rare
@@ -2826,6 +2873,19 @@ to = "me+{service}@example.org"
         assert_eq!(services, ["alpha", "gamma", "gamma", "gamma", "various"]);
         let taken: Vec<_> = all.iter().map(|m| t.decide(m)).collect();
         assert_eq!(taken, [Some(0), Some(1), Some(1), Some(1), None]);
+        // a `not` that fits nothing is named
+        let (mut store, folder) = (Store::open(None, "imap:test").unwrap(), "Old");
+        let info = crate::inventory::FolderInfo {
+            name: folder.into(),
+            read: true,
+            ..Default::default()
+        };
+        let id = store.begin_folder(&info, 1, 0, false).unwrap().id;
+        store.finish_folder(id).unwrap();
+        let warned = plan(&store, &t, &Limits::default()).unwrap().0.warnings;
+        let named = |what: &str| warned.iter().any(|w| w.contains(what));
+        assert!(named("`not` table 1 met no message"), "{warned:?}");
+        assert!(named("[groups] `shop`"), "{warned:?}");
         // the outcomes belong to the table and the rule for rare services
         let without = Table::parse(text, &addresses()).unwrap();
         assert_ne!(t.hash, without.hash);
@@ -2842,6 +2902,12 @@ to = "me+{service}@example.org"
             ))
         };
         assert!(row("{ group = \"none\" }").contains("has no `none`"));
+        let rare = Rare {
+            below: 3,
+            name: "Trash".into(),
+        };
+        let refused = Table::parse_with(head, Accounts::one(&addresses()), Some(rare));
+        assert!(refused.is_err());
         assert!(row("{ not = {} }").contains("exclude every message"));
         for when in [
             "{ from = [] }",
