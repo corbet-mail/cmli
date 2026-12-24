@@ -61,6 +61,8 @@ pub struct Report {
     pub left: u64,
     /// A sorted run: messages waiting for a decision, not imported.
     pub review: u64,
+    /// A sorted run: in a folder the job leaves out, or flagged `\Deleted`; no run brings them.
+    pub set_aside: u64,
     /// A sorted run: the source's keywords changed since they were brought over.
     pub flags_differ: u64,
     /// A sorted run: brought by an earlier run, gone from the source since, and no longer at the target.
@@ -502,6 +504,10 @@ pub fn render(r: &Report) -> String {
             "keywords changed at the source since they were brought over (run again)",
         ),
         (r.lost, "brought earlier and no longer at the target"),
+        (
+            r.set_aside,
+            "in a folder the job leaves out, or deleted (nothing was copied)",
+        ),
         (
             r.too_large,
             "too large for the target (they stay at the source)",

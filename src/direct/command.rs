@@ -4,6 +4,7 @@
 //! What `cmli run` and `cmli verify` do for a job with a sorting table: survey what is new, sort, and then
 //! import or prove. No command acts on a decision an earlier one stored.
 
+use super::target::{Target, target};
 use super::{Plan, Proof, Summary, plan};
 use crate::error::{Error, Result};
 use crate::imap::Options;
@@ -13,11 +14,12 @@ use crate::receipt::{self, Receipt};
 use crate::sorting::{self, Table, Work};
 use crate::survey;
 use crate::verify::{Report, note};
+use cmll::mail;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 
 /// Surveys and sorts. `record` keeps the outcomes in the inventory, for `report`.
-fn sorted(job: &Job, opts: Options, record: bool) -> Result<(Store, Work, Vec<String>)> {
+fn sorted(job: &Job, opts: Options, record: bool) -> Result<(Store, Table, Work, Vec<String>)> {
     if job.source.kind != SourceKind::Imap {
         return Err(Error::Config(
             "a sorted run reads an IMAP source; a Takeout or Maildir tree is not supported by it yet"
@@ -29,17 +31,39 @@ fn sorted(job: &Job, opts: Options, record: bool) -> Result<(Store, Work, Vec<St
     let table = Table::for_job(job.sorting()?)?;
     let limits = job.sort_limits();
     let mut store = Store::open_existing_rw(path)?;
+    record_found(job, &mut store, &table)?;
     let warnings = if record {
         sorting::record(&mut store, &table, &limits)?.warnings
     } else {
         Vec::new()
     };
     let work = sorting::work(&store, &table, &limits)?;
-    Ok((store, work, warnings))
+    Ok((store, table, work, warnings))
+}
+
+/// Writes into the inventory which services have a folder in the accounts the table files into, so that the
+/// sorting keeps it.
+fn record_found(job: &Job, store: &mut Store, table: &Table) -> Result<()> {
+    let mut names: Vec<String> = table
+        .accounts()
+        .into_iter()
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    if names.is_empty() {
+        names.push(String::new());
+    }
+    let t = Target::connect(job, &names)?;
+    let mut there = Vec::new();
+    for (name, account) in names.iter().zip(&t.accounts) {
+        for folder in mail::folders(&t.client, account).map_err(target)?.list {
+            there.push((name.as_str(), folder.path.join("/")));
+        }
+    }
+    sorting::record_folders(store, table, there.iter().map(|(a, p)| (*a, p.as_str())))
 }
 
 pub fn run(job: &Job, dry_run: bool, opts: Options, out: &mut dyn Write) -> Result<()> {
-    let (mut store, work, warnings) = sorted(job, opts.clone(), true)?;
+    let (mut store, table, work, warnings) = sorted(job, opts.clone(), true)?;
     let bytes: u64 = work.messages.iter().map(|m| m.size).sum();
     let _ = writeln!(
         out,
@@ -49,6 +73,13 @@ pub fn run(job: &Job, dry_run: bool, opts: Options, out: &mut dyn Write) -> Resu
         work.left,
         work.review
     );
+    if work.set_aside > 0 {
+        let _ = writeln!(
+            out,
+            "{} are in a folder the job leaves out, or deleted",
+            work.set_aside
+        );
+    }
     for warning in warnings {
         let _ = writeln!(out, "note: {warning}");
     }
@@ -59,8 +90,11 @@ pub fn run(job: &Job, dry_run: bool, opts: Options, out: &mut dyn Write) -> Resu
     }
     let mut summary = Summary::default();
     let done = super::run(job, &mut store, &work, opts, out, &mut summary);
+    // also the folders this run made, when it did not get to its end
+    let recorded = record_found(job, &mut store, &table);
     let _ = write!(out, "{}", report(&summary));
     done?;
+    recorded?;
     let open = summary.refused + summary.bad + summary.left_to_do;
     if open > 0 {
         return Err(Error::Mismatch(format!(
@@ -201,7 +235,7 @@ pub fn verify(job: &Job, opts: Options) -> Result<Report> {
     let path = job.receipt_path()?;
     // An older receipt does not outlive a check that does not succeed.
     Receipt::discard(&path);
-    let (store, work, _) = sorted(job, opts, false)?;
+    let (store, _, work, _) = sorted(job, opts, false)?;
     let proof = super::verify(job, &store, &work)?;
     let mut out = as_report(&proof, &work);
     if !out.ok() {
@@ -244,6 +278,7 @@ fn as_report(p: &Proof, work: &Work) -> Report {
         too_large: p.too_large,
         left: work.left,
         review: work.review,
+        set_aside: work.set_aside,
         ..Report::default()
     };
     for (n, what) in [

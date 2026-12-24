@@ -58,13 +58,17 @@ struct Case {
 
 impl Case {
     fn new(tools: &Tools, state: State, more: &str) -> Case {
+        Case::with_table(tools, state, TABLE, more)
+    }
+
+    fn with_table(tools: &Tools, state: State, table: &str, more: &str) -> Case {
         let server = Server::start(tools);
         let fake = Fake::start(state);
         let dir = TempDir::new("receipt");
         let source = dir.write("source.pw", "pw\n");
         let new = server.new_account();
         let target = dir.write("target.pw", &new.password);
-        let table = dir.write("table.toml", TABLE);
+        let table = dir.write("table.toml", table);
         let job = dir.write(
             "job.toml",
             format!(
@@ -339,4 +343,29 @@ fn what_is_too_large_for_the_target_is_counted_and_not_listed() {
     let receipt = case.receipt().unwrap();
     assert_eq!((receipt.too_large, receipt.target_limit), (1, Some(20000)));
     assert!(case.listed().iter().all(|m| m.2 != 41));
+}
+
+#[test]
+fn a_service_that_has_a_folder_at_the_target_keeps_it() {
+    let Some(tools) = stalwart::server_tools("receipt_found_folder") else {
+        return;
+    };
+    // every service has too little mail for a folder of its own
+    let table = "version = 1\nunmatched = \"leave\"\n[[row]]\nname = \"all\"\n\
+                 to = \"me+from+{service}@example.org\"\nwhen = { sent = false }\n";
+    let rare = "rare = { below = 100, name = \"various\" }\n";
+    let case = Case::with_table(&tools, gmail_account(), table, rare);
+    case.server.append(
+        &case.server.new_account(),
+        "from/example",
+        "",
+        "16-Jan-2020 10:00:00 +0000",
+        &mail(&[("Message-ID", "<there@x>")], "was there"),
+    );
+    let said = case.done("run");
+    // one message was there; eight of example's domains join it, and the unknown sender's is rare as before
+    let folders = case.server.read(&case.server.new_account());
+    assert_eq!(folders["from/example"].len(), 9, "{said}");
+    assert_eq!(folders["from/various"].len(), 1, "{said}");
+    case.done("verify");
 }
