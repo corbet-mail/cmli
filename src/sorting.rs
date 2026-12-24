@@ -1378,7 +1378,8 @@ pub fn facts(store: &Store) -> Result<Vec<Facts>> {
                 ))
             })
             .map_err(sql)?;
-        for (id, address, tag) in rows.flatten() {
+        for row in rows {
+            let (id, address, tag) = row.map_err(sql)?;
             recipients.entry(id).or_default().push((address, tag));
         }
     }
@@ -1390,7 +1391,8 @@ pub fn facts(store: &Store) -> Result<Vec<Facts>> {
         let rows = st
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
             .map_err(sql)?;
-        for (id, label) in rows.flatten() {
+        for row in rows {
+            let (id, label) = row.map_err(sql)?;
             labels.entry(id).or_default().push(label);
         }
     }
@@ -1441,7 +1443,8 @@ pub fn facts(store: &Store) -> Result<Vec<Facts>> {
         .meta("identity")?
         .is_some_and(|i| i.starts_with("jmap:"));
     let mut out = Vec::new();
-    for mut f in rows.flatten() {
+    for row in rows {
+        let mut f = row.map_err(sql)?;
         f.recipients = recipients.remove(&f.id).unwrap_or_default();
         let mut its = labels.remove(&f.id).unwrap_or_default();
         if account {
@@ -1891,7 +1894,9 @@ pub fn work(store: &Store, table: &Table, limits: &Limits) -> Result<Work> {
         match dest {
             Dest::To { address, path } => {
                 // the table was checked: every address is one of an account
-                item.account = table.accounts.index_of(&address).unwrap_or_default();
+                item.account = table.accounts.index_of(&address).ok_or_else(|| {
+                    Error::Config("a kept message goes to an address of no account".into())
+                })?;
                 let folder = if path.is_empty() {
                     "INBOX".to_owned()
                 } else {
@@ -1913,7 +1918,9 @@ pub fn work(store: &Store, table: &Table, limits: &Limits) -> Result<Work> {
                         .0
                         .iter()
                         .position(|a| a.name.as_ref() == Some(name))
-                        .unwrap_or_default(),
+                        .ok_or_else(|| {
+                            Error::Config("a row names an account the table does not have".into())
+                        })?,
                     None if table.accounts.several() => {
                         return Err(Error::Config(format!(
                             "row `{}`: with several accounts a `role` row names its `account`",
@@ -1927,6 +1934,16 @@ pub fn work(store: &Store, table: &Table, limits: &Limits) -> Result<Work> {
             Dest::Leave | Dest::Review => continue,
         }
         work.messages.push(item);
+    }
+    // every message is listed or counted: one that is in neither would be left behind without a word
+    let all: i64 = db
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .map_err(sql)?;
+    let counted = work.messages.len() as u64 + work.left + work.review + work.set_aside;
+    if counted != all.max(0) as u64 {
+        return Err(Error::Refused(format!(
+            "the inventory holds {all} messages and {counted} are accounted for: survey again"
+        )));
     }
     Ok(work)
 }
@@ -2426,6 +2443,19 @@ to = "me+{service}@example.org"
             ("Old", 7, 100)
         );
         assert!(shop.message_id.is_some());
+        // a message the listing cannot reach is not passed over
+        store
+            .db()
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF; UPDATE messages SET folder = 999 WHERE uid = 2",
+            )
+            .unwrap();
+        let lost = work(&store, &table, &limits).unwrap_err().to_string();
+        assert!(lost.contains("accounted for"), "{lost}");
+        store
+            .db()
+            .execute("UPDATE messages SET folder = ?1 WHERE uid = 2", [folder])
+            .unwrap();
         let paper = &w.messages[1];
         assert_eq!(paper.role.as_deref(), Some("junk"));
         assert_eq!(w.accounts[paper.account].name, "shops");
