@@ -935,7 +935,7 @@ fn alternatives(
 ) -> Result<Vec<Conditions>> {
     if w.0.is_empty() {
         return Err(Error::Config(format!(
-            "row `{row}`: `when` is an empty list, which would match nothing"
+            "row `{row}`: `when` or `not` is an empty list of conditions"
         )));
     }
     w.0.into_iter()
@@ -945,6 +945,24 @@ fn alternatives(
 
 fn conditions(w: RawWhen, row: &str, groups: &BTreeMap<String, Vec<String>>) -> Result<Conditions> {
     let many = |v: Option<Many>| v.map(Many::list).unwrap_or_default();
+    // an empty list would read as no condition at all, and the row would take everything
+    for (key, value) in [
+        ("from", &w.from),
+        ("subject", &w.subject),
+        ("recipient", &w.recipient),
+        ("plus", &w.plus),
+        ("from_domain", &w.from_domain),
+        ("folder", &w.folder),
+        ("label", &w.label),
+        ("list_id", &w.list_id),
+        ("group", &w.group),
+    ] {
+        if matches!(value, Some(Many::Some(all)) if all.is_empty()) {
+            return Err(Error::Config(format!(
+                "row `{row}`: `{key}` is an empty list"
+            )));
+        }
+    }
     let mut services = BTreeSet::new();
     let grouped = w.group.is_some();
     for group in w.group.map(Many::list).unwrap_or_default() {
@@ -2825,5 +2843,14 @@ to = "me+{service}@example.org"
         };
         assert!(row("{ group = \"none\" }").contains("has no `none`"));
         assert!(row("{ not = {} }").contains("exclude every message"));
+        for when in [
+            "{ from = [] }",
+            "{ from_domain = [] }",
+            "{ group = [] }",
+            "{ not = { from = [] } }",
+            "{ not = [] }",
+        ] {
+            assert!(row(when).contains("empty list"), "{when}");
+        }
     }
 }
