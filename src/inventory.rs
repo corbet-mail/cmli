@@ -129,7 +129,9 @@ CREATE TABLE IF NOT EXISTS fetched(
 CREATE TABLE IF NOT EXISTS jmap(
   message INTEGER PRIMARY KEY,
   id TEXT NOT NULL UNIQUE,
-  mailboxes TEXT NOT NULL
+  mailboxes TEXT NOT NULL,
+  -- the id of the content: it stays when the server gives the message another id
+  blob TEXT
 );
 
 -- The sorter's decision for every message: which table row took it and where it goes.
@@ -669,6 +671,17 @@ pub(crate) fn has_subjects(db: &Connection) -> Result<bool> {
 }
 
 fn add_missing_columns(db: &Connection) -> Result<()> {
+    let blobs: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('jmap') WHERE name = 'blob'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if blobs == 0 {
+        db.execute_batch("ALTER TABLE jmap ADD COLUMN blob TEXT")
+            .map_err(sql)?;
+    }
     if !has_subjects(db)? {
         db.execute_batch("ALTER TABLE messages ADD COLUMN subject TEXT")
             .map_err(sql)?;

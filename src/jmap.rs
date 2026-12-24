@@ -18,6 +18,17 @@ const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 const BLOB: &str = "urn:ietf:params:jmap:blob";
 
+/// One answer of `Email/changes`.
+#[derive(Debug)]
+pub struct Changes {
+    pub state: String,
+    /// The server has more to say after `state`.
+    pub more: bool,
+    pub created: Vec<String>,
+    pub updated: Vec<String>,
+    pub destroyed: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TargetMailbox {
     pub id: String,
@@ -556,6 +567,44 @@ impl Client {
         each: &mut dyn FnMut(&[String]) -> Result<()>,
     ) -> Result<Vec<String>> {
         self.query_paged(None, page, each)
+    }
+
+    /// The state of the account's emails, to ask later what changed since.
+    pub fn email_state(&self) -> Result<String> {
+        Ok(self.emails_by_id(&[], &["id"])?.0)
+    }
+
+    /// What happened to the account's emails since `since`; none when the server can no longer say.
+    pub fn email_changes(&self, since: &str) -> Result<Option<Changes>> {
+        let r = self.send(
+            &[CORE, MAIL],
+            json!([["Email/changes", {"accountId": self.account_id, "sinceState": since}, "c"]]),
+        )?;
+        if r[0][0] == "error" {
+            if r[0][1]["type"] == "cannotCalculateChanges" {
+                return Ok(None);
+            }
+            return Err(target(format!(
+                "the server refused a JMAP call: {}",
+                r[0][1]["type"].as_str().unwrap_or("error")
+            )));
+        }
+        let ids = |name: &str| -> Vec<String> {
+            r[0][1][name]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        Ok(Some(Changes {
+            state: r[0][1]["newState"].as_str().unwrap_or(since).to_owned(),
+            more: r[0][1]["hasMoreChanges"].as_bool() == Some(true),
+            created: ids("created"),
+            updated: ids("updated"),
+            destroyed: ids("destroyed"),
+        }))
     }
 
     fn query_paged(

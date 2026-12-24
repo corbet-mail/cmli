@@ -129,6 +129,7 @@ fn sort_and_the_plan_of_place_stay_under_a_minute() {
                         .collect();
                     json!([method, {"state": "1", "list": list}, "g"])
                 }
+                "Email/changes" => json!([method, {"newState": "1", "hasMoreChanges": false}, "c"]),
                 other => panic!("a plan reads only, and asked for {other}"),
             }])
         }),

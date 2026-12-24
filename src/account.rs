@@ -87,37 +87,48 @@ struct Place {
     sent: bool,
 }
 
-fn place(email: &Value, folders: &BTreeMap<String, Folder>) -> Result<Place> {
-    let mut within: Vec<(&String, &Folder)> = email["mailboxIds"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(_, v)| v.as_bool() == Some(true))
-        .filter_map(|(id, _)| folders.get_key_value(id))
-        .collect();
-    within.sort_by(|a, b| a.1.path.cmp(&b.1.path));
-    let Some((_, first)) = within.first() else {
-        return Err(Error::Source(
-            "a message is in a folder that did not exist when the folders were listed: survey again".into(),
-        ));
-    };
+/// The keywords of an email in the words of the inventory, in no folder.
+fn keywords(email: &Value) -> Place {
     let keyword = |name: &str| email["keywords"][name].as_bool() == Some(true);
     let flags: Vec<&str> = FLAGS
         .iter()
         .filter(|(k, _)| keyword(k))
         .map(|(_, f)| *f)
         .collect();
+    Place {
+        folder: 0,
+        labels: Vec::new(),
+        mailboxes: String::new(),
+        flags: flags.join(" "),
+        seen: keyword("$seen"),
+        sent: false,
+    }
+}
+
+/// None when the email is in none of the listed folders.
+fn place(email: &Value, folders: &BTreeMap<String, Folder>) -> Option<Place> {
+    let mut within: Vec<(&String, &Folder)> = email["mailboxIds"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| v.as_bool() == Some(true))
+        .filter(|(id, _)| !id.is_empty())
+        .filter_map(|(id, _)| folders.get_key_value(id))
+        .collect();
+    within.sort_by(|a, b| a.1.path.cmp(&b.1.path));
+    let (_, first) = within.first()?;
+    let keyword = |name: &str| email["keywords"][name].as_bool() == Some(true);
+    let plain = keywords(email);
     let mut ids: Vec<&str> = within.iter().map(|(id, _)| id.as_str()).collect();
     ids.sort_unstable();
-    Ok(Place {
+    Some(Place {
         folder: first.row,
         labels: within.iter().map(|(_, f)| f.path.clone()).collect(),
         mailboxes: ids.join(","),
-        flags: flags.join(" "),
-        seen: keyword("$seen"),
         sent: within.iter().any(|(_, f)| f.sent)
             && !keyword("$draft")
             && !within.iter().any(|(_, f)| f.drafts),
+        ..plain
     })
 }
 
@@ -158,11 +169,39 @@ fn property(header: &str) -> String {
     format!("header:{header}:asRaw:all")
 }
 
+/// The name of the row that holds what the account has in none of its folders.
+pub const NO_FOLDER: &str = "(no folder)";
+
+/// How often the account is asked what changed before a survey gives up on a busy one.
+const ROUNDS: usize = 50;
+
 /// Reads the account into the inventory. Returns the folder rows of this pass.
+///
+/// The state is taken before the listing, and afterwards the server says what was made or changed since, until
+/// it names nothing: mail that arrives, or gets another id, while the listing runs is not missed.
 pub fn survey(source: &Source, store: &mut Store) -> Result<Vec<i64>> {
     let client = connect(source)?;
+    let mut tries = 0;
+    loop {
+        if let Some(rows) = read_account(&client, store)? {
+            return Ok(rows);
+        }
+        tries += 1;
+        if tries == 3 {
+            return Err(Error::Source(
+                "the account changes faster than the server can tell; run again later".into(),
+            ));
+        }
+    }
+}
+
+/// The inventory's rows for the folders of the account, by folder id.
+fn folder_rows(
+    client: &Client,
+    store: &mut Store,
+    folders: &mut BTreeMap<String, Folder>,
+) -> Result<()> {
     let mailboxes = client.mailboxes()?;
-    let mut folders = BTreeMap::new();
     let names = paths(&mailboxes);
     for m in &mailboxes {
         let parts = &names[&m.id];
@@ -187,9 +226,15 @@ pub fn survey(source: &Source, store: &mut Store) -> Result<Vec<i64>> {
             },
         );
     }
+    Ok(())
+}
 
-    let ids = client.email_ids()?;
-    let known: HashMap<String, i64> = {
+/// One pass over the account; none when the server cannot say what changed during it.
+fn read_account(client: &Client, store: &mut Store) -> Result<Option<Vec<i64>>> {
+    let mut since = client.email_state()?;
+    let mut folders = BTreeMap::new();
+    folder_rows(client, store, &mut folders)?;
+    let mut known: HashMap<String, i64> = {
         let mut st = store
             .db()
             .prepare("SELECT id, message FROM jmap")
@@ -199,7 +244,55 @@ pub fn survey(source: &Source, store: &mut Store) -> Result<Vec<i64>> {
             .map_err(sql)?;
         rows.collect::<std::result::Result<_, _>>().map_err(sql)?
     };
+    let mut present: HashSet<String> = HashSet::new();
+    let mut ids = client.email_ids()?;
+    present.extend(ids.iter().cloned());
+    let mut rounds = 0;
+    loop {
+        read_emails(client, store, &mut folders, &mut known, &ids)?;
+        let Some(changes) = client.email_changes(&since)? else {
+            return Ok(None);
+        };
+        since = changes.state;
+        for id in &changes.destroyed {
+            present.remove(id);
+        }
+        ids = changes.created;
+        present.extend(ids.iter().cloned());
+        ids.extend(changes.updated);
+        if ids.is_empty() && !changes.more {
+            break;
+        }
+        rounds += 1;
+        if rounds == ROUNDS {
+            return Err(Error::Source(
+                "the account does not stop changing; run again when less mail is moving".into(),
+            ));
+        }
+    }
 
+    // what the account no longer holds
+    for (id, row) in &known {
+        if !present.contains(id) {
+            store.forget(*row)?;
+        }
+    }
+    let rows: Vec<i64> = folders.values().map(|f| f.row).collect();
+    for row in &rows {
+        store.finish_folder(*row)?;
+    }
+    store.drop_folders_except(&rows)?;
+    Ok(Some(rows))
+}
+
+/// Brings the inventory up to date for these emails; `known` learns the rows of the new ones.
+fn read_emails(
+    client: &Client,
+    store: &mut Store,
+    folders: &mut BTreeMap<String, Folder>,
+    known: &mut HashMap<String, i64>,
+    ids: &[String],
+) -> Result<()> {
     // known messages: folders and keywords as they are now
     let old: Vec<String> = ids
         .iter()
@@ -207,13 +300,13 @@ pub fn survey(source: &Source, store: &mut Store) -> Result<Vec<i64>> {
         .cloned()
         .collect();
     for chunk in old.chunks(client.batch()) {
-        let (_, list) = client.emails_by_id(chunk, &["id", "mailboxIds", "keywords"])?;
+        let (_, list) = client.emails_by_id(chunk, &["id", "blobId", "mailboxIds", "keywords"])?;
+        let places = places(client, store, folders, &list)?;
         let tx = store.db_mut().transaction().map_err(sql)?;
-        for email in &list {
+        for (email, p) in list.iter().zip(places) {
             let Some(row) = email["id"].as_str().and_then(|i| known.get(i)) else {
                 continue;
             };
-            let p = place(email, &folders)?;
             // what was decided about a message that has changed since no longer counts
             tx.execute(
                 "DELETE FROM outcomes WHERE message = ?1 AND EXISTS (SELECT 1 FROM messages m JOIN jmap j ON j.message = m.id
@@ -236,8 +329,8 @@ pub fn survey(source: &Source, store: &mut Store) -> Result<Vec<i64>> {
                 .map_err(sql)?;
             }
             tx.execute(
-                "UPDATE jmap SET mailboxes = ?2 WHERE message = ?1",
-                params![row, p.mailboxes],
+                "UPDATE jmap SET mailboxes = ?2, blob = ?3 WHERE message = ?1",
+                params![row, p.mailboxes, email["blobId"].as_str()],
             )
             .map_err(sql)?;
         }
@@ -247,6 +340,7 @@ pub fn survey(source: &Source, store: &mut Store) -> Result<Vec<i64>> {
     // new messages: their header lines
     let mut properties: Vec<String> = [
         "id",
+        "blobId",
         "mailboxIds",
         "keywords",
         "size",
@@ -269,9 +363,9 @@ pub fn survey(source: &Source, store: &mut Store) -> Result<Vec<i64>> {
         .collect();
     for chunk in new.chunks(client.batch()) {
         let (_, list) = client.emails_by_id(chunk, &properties)?;
+        let places = places(client, store, folders, &list)?;
         let mut by_folder: BTreeMap<i64, Vec<Rec>> = BTreeMap::new();
-        for email in &list {
-            let p = place(email, &folders)?;
+        for (email, p) in list.iter().zip(places) {
             by_folder
                 .entry(p.folder)
                 .or_default()
@@ -282,19 +376,71 @@ pub fn survey(source: &Source, store: &mut Store) -> Result<Vec<i64>> {
         for (folder, recs) in by_folder {
             store.add_chunk(folder, &recs)?;
         }
-    }
-
-    // what the account no longer holds
-    let present: HashSet<&String> = ids.iter().collect();
-    for (id, row) in &known {
-        if !present.contains(id) {
-            store.forget(*row)?;
+        for email in &list {
+            let Some(id) = email["id"].as_str() else {
+                continue;
+            };
+            let row: i64 = store
+                .db()
+                .query_row("SELECT message FROM jmap WHERE id = ?1", [id], |r| r.get(0))
+                .map_err(sql)?;
+            store
+                .db()
+                .execute(
+                    "UPDATE jmap SET blob = ?2 WHERE message = ?1",
+                    params![row, email["blobId"].as_str()],
+                )
+                .map_err(sql)?;
+            known.insert(id.to_owned(), row);
         }
     }
-    let rows: Vec<i64> = folders.values().map(|f| f.row).collect();
-    for row in &rows {
-        store.finish_folder(*row)?;
+    Ok(())
+}
+
+/// Where each of these emails is. One in a folder that was not listed makes the folders be read again; one in
+/// no folder of the account goes under [`NO_FOLDER`], from where `place` puts it where it belongs.
+fn places(
+    client: &Client,
+    store: &mut Store,
+    folders: &mut BTreeMap<String, Folder>,
+    list: &[Value],
+) -> Result<Vec<Place>> {
+    if list.iter().any(|e| place(e, folders).is_none()) {
+        folder_rows(client, store, folders)?;
     }
-    store.drop_folders_except(&rows)?;
-    Ok(rows)
+    let mut lost = None;
+    list.iter()
+        .map(|email| {
+            if let Some(p) = place(email, folders) {
+                return Ok(p);
+            }
+            let row = match lost {
+                Some(row) => row,
+                None => {
+                    let info = FolderInfo {
+                        name: NO_FOLDER.into(),
+                        read: true,
+                        ..FolderInfo::default()
+                    };
+                    let row = store.begin_folder(&info, 0, 0, true)?.id;
+                    folders.insert(
+                        String::new(),
+                        Folder {
+                            row,
+                            path: NO_FOLDER.into(),
+                            sent: false,
+                            drafts: false,
+                        },
+                    );
+                    *lost.insert(row)
+                }
+            };
+            Ok(Place {
+                folder: row,
+                labels: Vec::new(),
+                mailboxes: String::new(),
+                ..keywords(email)
+            })
+        })
+        .collect()
 }

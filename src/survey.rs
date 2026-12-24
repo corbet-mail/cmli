@@ -584,9 +584,22 @@ fn survey_takeout(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64
 
 fn survey_jmap(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64>)> {
     let visited = account::survey(source, store)?;
-    let notes = vec![
+    let mut notes = vec![
         "a message in several folders is counted once in the folder table, under one of them; the labels table counts every folder it is in".to_owned(),
     ];
+    let lost: i64 = store
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder WHERE f.name = ?1",
+            [account::NO_FOLDER],
+            |r| r.get(0),
+        )
+        .map_err(|e| Error::Io(format!("the inventory: {e}")))?;
+    if lost > 0 {
+        notes.push(format!(
+            "{lost} messages are in no folder of the account: `place` puts them where the table says"
+        ));
+    }
     Ok((
         Survey {
             source: "jmap".into(),
