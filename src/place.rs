@@ -857,6 +857,23 @@ fn not_moved(failed: u64, moved: u64) -> Result<()> {
     Ok(())
 }
 
+/// Writes into the inventory which services have a folder in the accounts the table files into.
+fn record_found(store: &mut Store, table: &Table, source: &Client) -> Result<()> {
+    let mut accounts: Vec<(&str, Client)> = Vec::new();
+    for (name, _) in table.accounts() {
+        accounts.push((name, source.for_account(name)?));
+    }
+    if accounts.is_empty() {
+        accounts.push(("", source.clone()));
+    }
+    let mut there: Vec<(&str, String)> = Vec::new();
+    for (name, client) in &accounts {
+        let paths = account::paths(&client.mailboxes()?);
+        there.extend(paths.into_values().map(|parts| (*name, parts.join("/"))));
+    }
+    sorting::record_folders(store, table, there.iter().map(|(a, p)| (*a, p.as_str())))
+}
+
 /// Shows, and with the phrase carries out, the outcomes of the inventory on the account.
 pub fn run(
     job: &Job,
@@ -878,6 +895,8 @@ pub fn run(
     // what is new since the last time, then the table: nothing decided earlier is carried out
     survey::run(job)?;
     let mut store = Store::open_existing_rw(job.inventory_path()?)?;
+    let source = account::connect(&job.source)?;
+    record_found(&mut store, &table, &source)?;
     sorting::record(&mut store, &table, &job.sort_limits())?;
     engine::check_outcomes(&store, &table)?;
     let outcomes = outcomes(&store)?;
@@ -899,7 +918,6 @@ pub fn run(
         None => BTreeMap::new(),
     };
     // every account the table may file into is in the session, used by this plan or not
-    let source = account::connect(&job.source)?;
     let names: Vec<&str> = table
         .accounts()
         .iter()
@@ -1224,6 +1242,7 @@ pub fn run(
         }
     }
     done.folders_created = trees.values().map(|t| t.created).sum();
+    record_found(&mut store, &table, &source)?;
 
     let paths = account::paths(&trees[&account_name].all);
     let path_of = |folders: &Folders| -> Vec<Vec<String>> {

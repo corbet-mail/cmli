@@ -167,6 +167,10 @@ rare = { below = 5, name = "various" }
 gives every derived service with fewer than five messages in the inventory the shared name. Services that
 `[services]` or `[groups]` name keep their own. The count is taken once over the whole inventory and shown.
 
+A name once given stays. A service whose folder is there in an account, or that `place` made a folder for,
+keeps that folder however few of its messages are left, also when the folder is renamed or removed later.
+Whom the owner wrote to and which conversations they took part in stay known when the sent mail has left.
+
 Conditions (`when`) all have to hold; a list holds when any entry matches. Text is matched case-blind, `*` stands
 for any run of characters and `?` for one. When a row has several ways to qualify, `when` can also be a list of
 condition tables: the row takes a message that meets all conditions of at least one of them.

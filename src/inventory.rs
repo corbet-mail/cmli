@@ -91,30 +91,68 @@ CREATE TABLE IF NOT EXISTS labels(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS labels_label ON labels(label);
 
+-- What the owner sent, kept for good: who he wrote to and his conversations stay known after the sent mail
+-- has left the inventory. `own` = an address sent from, `wrote` = a recipient (with its registrable domain),
+-- `thread` and `msgid` = of a sent message.
+CREATE TABLE IF NOT EXISTS his(
+  kind TEXT NOT NULL,
+  value TEXT NOT NULL,
+  grp TEXT,
+  PRIMARY KEY(kind, value)
+) WITHOUT ROWID;
+
+CREATE TRIGGER IF NOT EXISTS his_from_new AFTER INSERT ON messages WHEN new.sent = 1 BEGIN
+  INSERT OR IGNORE INTO his(kind, value) SELECT 'own', new.from_addr WHERE new.from_addr IS NOT NULL;
+  INSERT OR IGNORE INTO his(kind, value) SELECT 'thread', new.thread WHERE new.thread IS NOT NULL;
+  INSERT OR IGNORE INTO his(kind, value) SELECT 'msgid', new.message_id WHERE new.message_id IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS his_to_new AFTER INSERT ON recipients
+WHEN new.field IN ('to', 'cc', 'bcc') AND (SELECT sent FROM messages WHERE id = new.message) = 1 BEGIN
+  INSERT OR IGNORE INTO his(kind, value, grp) VALUES('wrote', new.address, new.grp);
+END;
+
+CREATE TRIGGER IF NOT EXISTS his_on_change AFTER UPDATE OF sent ON messages WHEN new.sent = 1 BEGIN
+  INSERT OR IGNORE INTO his(kind, value) SELECT 'own', new.from_addr WHERE new.from_addr IS NOT NULL;
+  INSERT OR IGNORE INTO his(kind, value) SELECT 'thread', new.thread WHERE new.thread IS NOT NULL;
+  INSERT OR IGNORE INTO his(kind, value) SELECT 'msgid', new.message_id WHERE new.message_id IS NOT NULL;
+  INSERT OR IGNORE INTO his(kind, value, grp)
+    SELECT 'wrote', address, grp FROM recipients WHERE message = new.id AND field IN ('to', 'cc', 'bcc');
+END;
+
+-- an inventory written before `his` was kept
+INSERT OR IGNORE INTO his(kind, value)
+  SELECT 'own', from_addr FROM messages WHERE sent = 1 AND from_addr IS NOT NULL;
+INSERT OR IGNORE INTO his(kind, value)
+  SELECT 'thread', thread FROM messages WHERE sent = 1 AND thread IS NOT NULL;
+INSERT OR IGNORE INTO his(kind, value)
+  SELECT 'msgid', message_id FROM messages WHERE sent = 1 AND message_id IS NOT NULL;
+INSERT OR IGNORE INTO his(kind, value, grp)
+  SELECT 'wrote', r.address, r.grp FROM recipients r JOIN messages m ON m.id = r.message
+  WHERE m.sent = 1 AND r.field IN ('to', 'cc', 'bcc');
+
 -- The addresses the owner sent from.
-CREATE VIEW IF NOT EXISTS own_addresses AS
-  SELECT DISTINCT from_addr AS address FROM messages WHERE sent = 1 AND from_addr IS NOT NULL;
+DROP VIEW IF EXISTS written_groups;
+DROP VIEW IF EXISTS written_to;
+DROP VIEW IF EXISTS own_addresses;
+DROP VIEW IF EXISTS his_threads;
+DROP VIEW IF EXISTS his_message_ids;
+CREATE VIEW own_addresses AS SELECT value AS address FROM his WHERE kind = 'own';
 
--- The addresses the owner wrote to (not counting the owner's own).
-CREATE VIEW IF NOT EXISTS written_to AS
-  SELECT DISTINCT r.address AS address
-  FROM recipients r JOIN messages m ON m.id = r.message
-  WHERE m.sent = 1 AND r.field IN ('to', 'cc', 'bcc')
-    AND r.address NOT IN (SELECT address FROM own_addresses);
-
--- The registrable domains the owner wrote to.
-CREATE VIEW IF NOT EXISTS written_groups AS
-  SELECT DISTINCT r.grp AS grp
-  FROM recipients r JOIN messages m ON m.id = r.message
-  WHERE m.sent = 1 AND r.field IN ('to', 'cc', 'bcc')
-    AND r.address NOT IN (SELECT address FROM own_addresses);
+-- The addresses the owner wrote to (not counting the owner's own), and their registrable domains.
+CREATE VIEW written_to AS
+  SELECT value AS address FROM his WHERE kind = 'wrote' AND value NOT IN (SELECT address FROM own_addresses);
+CREATE VIEW written_groups AS
+  SELECT DISTINCT grp FROM his WHERE kind = 'wrote' AND value NOT IN (SELECT address FROM own_addresses);
 
 -- Conversations the owner took part in, and messages the owner answered or was answered in.
-CREATE VIEW IF NOT EXISTS his_threads AS
-  SELECT DISTINCT thread AS thread FROM messages WHERE sent = 1 AND thread IS NOT NULL;
+CREATE VIEW his_threads AS SELECT value AS thread FROM his WHERE kind = 'thread';
+CREATE VIEW his_message_ids AS SELECT value AS message_id FROM his WHERE kind = 'msgid';
 
-CREATE VIEW IF NOT EXISTS his_message_ids AS
-  SELECT DISTINCT message_id AS message_id FROM messages WHERE sent = 1 AND message_id IS NOT NULL;
+-- A service that has a folder of its own somewhere: it keeps it, however few messages are left.
+CREATE TABLE IF NOT EXISTS own_folders(
+  name TEXT PRIMARY KEY
+) WITHOUT ROWID;
 
 -- What a sorted run has fetched: one file per message in the staging tree, kept with its digest so that the
 -- target can be checked against it. `gone` marks a message the source no longer had when it was asked for.

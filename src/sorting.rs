@@ -1200,6 +1200,7 @@ impl Table {
     fn assign_services(
         &self,
         all: &mut [Facts],
+        own: &HashSet<String>,
     ) -> (
         Vec<(String, u64)>,
         Option<RareReport>,
@@ -1238,7 +1239,9 @@ impl Table {
         let rare = self.rare.as_ref().map(|rare| {
             let folded: HashMap<&str, u64> = counts
                 .iter()
-                .filter(|(name, n)| **n < rare.below && !self.named(name))
+                .filter(|(name, n)| {
+                    **n < rare.below && !self.named(name) && !own.contains(&name.to_lowercase())
+                })
                 .map(|(name, n)| (name.as_str(), *n))
                 .collect();
             for m in all.iter_mut() {
@@ -1546,7 +1549,7 @@ pub type Decisions = Vec<(i64, Option<usize>, Dest)>;
 /// What the table decides, without writing anything: the report and the row that took each message.
 pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport, Decisions)> {
     let mut all = facts(store)?;
-    let (ungrouped, rare, unmet) = table.assign_services(&mut all);
+    let (ungrouped, rare, unmet) = table.assign_services(&mut all, &own_folders(store)?);
     if table.uses_subject() && all.iter().any(|m| m.subject.is_none()) {
         return Err(Error::Refused(
             "the table asks for `subject`, and the inventory holds messages surveyed before subjects were kept: survey again".into(),
@@ -1868,6 +1871,73 @@ pub struct Item {
     /// For a JMAP source: the email's id and the id of its content.
     pub jmap_id: Option<String>,
     pub blob: Option<String>,
+}
+
+fn own_folders(store: &Store) -> Result<HashSet<String>> {
+    let mut st = store
+        .db()
+        .prepare("SELECT name FROM own_folders")
+        .map_err(sql)?;
+    let names = st.query_map([], |r| r.get(0)).map_err(sql)?;
+    names.collect::<std::result::Result<_, _>>().map_err(sql)
+}
+
+/// Records which services have a folder of their own among these, each given as (account, path): the account
+/// as [`AccountWork::name`] has it, the path as `a/b`. Call it before sorting with the folders that are there,
+/// and again once folders are made. A service recorded once stays recorded, also when its folder is renamed or
+/// removed later, and `rare` no longer takes its mail.
+pub fn record_folders<'a>(
+    store: &mut Store,
+    table: &Table,
+    folders: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    let there: HashSet<(&str, String)> = folders
+        .into_iter()
+        .map(|(account, path)| (account, path.to_lowercase()))
+        .collect();
+    let mut domains = Vec::new();
+    {
+        let mut st = store
+            .db()
+            .prepare("SELECT DISTINCT from_domain FROM messages WHERE from_domain IS NOT NULL")
+            .map_err(sql)?;
+        for domain in st.query_map([], |r| r.get::<_, String>(0)).map_err(sql)? {
+            domains.push(clean_domain(domain.map_err(sql)?));
+        }
+    }
+    let names: BTreeSet<String> = domains.iter().filter_map(|d| table.service(d)).collect();
+    // the folders a row gives a service: the account's name and the path with the name still to be put in
+    let places: Vec<(String, &Vec<String>)> = table
+        .rows
+        .iter()
+        .filter_map(|r| match &r.dest {
+            Dest::To { path, .. } if path.iter().any(|l| l == SERVICE) => {
+                Some((table.accounts.name_of(&r.dest), path))
+            }
+            _ => None,
+        })
+        .collect();
+    let tx = store.db_mut().transaction().map_err(sql)?;
+    for name in &names {
+        if table.rare.as_ref().is_some_and(|r| &r.name == name) {
+            continue;
+        }
+        let found = places.iter().any(|(account, path)| {
+            let path: Vec<&str> = path
+                .iter()
+                .map(|l| if l == SERVICE { name } else { l.as_str() })
+                .collect();
+            there.contains(&(account.as_str(), path.join("/").to_lowercase()))
+        });
+        if found {
+            tx.execute(
+                "INSERT OR IGNORE INTO own_folders(name) VALUES(?1)",
+                [name.to_lowercase()],
+            )
+            .map_err(sql)?;
+        }
+    }
+    tx.commit().map_err(sql)
 }
 
 /// Sorts what the inventory holds now and lists what is to be brought. Stored outcomes are not read and
@@ -2424,6 +2494,58 @@ mod tests {
     }
 
     #[test]
+    fn a_service_with_a_folder_keeps_its_name() {
+        let mut store = Store::open(None, "imap:test").unwrap();
+        let info = crate::inventory::FolderInfo {
+            name: "INBOX".into(),
+            read: true,
+            ..Default::default()
+        };
+        let folder = store.begin_folder(&info, 1, 2, false).unwrap().id;
+        let rec = |uid, from: &str, to: &str, sent| crate::inventory::Rec {
+            uid,
+            sent,
+            header: format!("From: {from}\r\nTo: {to}\r\nMessage-ID: <{uid}@x>\r\n\r\n")
+                .into_bytes(),
+            ..Default::default()
+        };
+        store
+            .add_chunk(
+                folder,
+                &[
+                    rec(1, "a@shop.test", "me@example.org", false),
+                    rec(2, "me@example.org", "friend@pal.test", true),
+                    rec(3, "friend@pal.test", "me@example.org", false),
+                ],
+            )
+            .unwrap();
+        store.finish_folder(folder).unwrap();
+        let text = "version = 1\nunmatched = \"leave\"\n\
+                    [[row]]\nname = \"friends\"\nto = \"me+friends@example.org\"\nwhen = { he_wrote = true }\n\
+                    [[row]]\nname = \"all\"\nto = \"me+shops+{service}@example.org\"\nwhen = { sent = false }\n";
+        let rare = Rare {
+            below: 5,
+            name: "various".into(),
+        };
+        let table = Table::parse_with(text, Accounts::one(&addresses()), Some(rare)).unwrap();
+        let folders = |store: &Store| {
+            let w = work(store, &table, &Limits::default()).unwrap();
+            w.accounts[0].folders.clone()
+        };
+        // the sent mail leaves: whom he wrote to stays known
+        let sent: i64 = store
+            .db()
+            .query_row("SELECT id FROM messages WHERE sent = 1", [], |r| r.get(0))
+            .unwrap();
+        store.forget(sent).unwrap();
+        assert_eq!(folders(&store), ["shops/various", "friends"]);
+        record_folders(&mut store, &table, [("", "Shops/Shop")]).unwrap();
+        assert_eq!(folders(&store), ["shops/shop", "friends"]);
+        record_folders(&mut store, &table, []).unwrap();
+        assert_eq!(folders(&store), ["shops/shop", "friends"]);
+    }
+
+    #[test]
     fn work_lists_what_the_table_keeps_account_by_account() {
         let mut store = Store::open(None, "imap:test").unwrap();
         let info = crate::inventory::FolderInfo {
@@ -2863,7 +2985,7 @@ to = "me+{service}@example.org"
         ]
         .map(facts_of)
         .into();
-        let (ungrouped, folded, unmet) = t.assign_services(&mut all);
+        let (ungrouped, folded, unmet) = t.assign_services(&mut all, &HashSet::new());
         assert_eq!(unmet["shop"], ["beta"]);
         assert_eq!(ungrouped, [("gamma".into(), 3), ("delta".into(), 1)]);
         let folded = folded.unwrap();
