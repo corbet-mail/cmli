@@ -584,10 +584,7 @@ impl Client {
             }
             let r = self.send(&[CORE, MAIL], json!([["Email/query", query, "q"]]))?;
             if r[0][0] == "error" {
-                if r[0][1]["type"] == "anchorNotFound"
-                    && let Some(gone) = out.pop()
-                {
-                    seen.remove(&gone);
+                if r[0][1]["type"] == "anchorNotFound" && out.pop().is_some() {
                     continue;
                 }
                 return Err(target(format!(

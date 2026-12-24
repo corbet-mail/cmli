@@ -214,6 +214,13 @@ pub fn survey(source: &Source, store: &mut Store) -> Result<Vec<i64>> {
                 continue;
             };
             let p = place(email, &folders)?;
+            // what was decided about a message that has changed since no longer counts
+            tx.execute(
+                "DELETE FROM outcomes WHERE message = ?1 AND EXISTS (SELECT 1 FROM messages m JOIN jmap j ON j.message = m.id
+                 WHERE m.id = ?1 AND (m.folder IS NOT ?2 OR m.seen IS NOT ?3 OR m.flags IS NOT ?4 OR m.sent IS NOT ?5 OR j.mailboxes IS NOT ?6))",
+                params![row, p.folder, p.seen, p.flags, p.sent, p.mailboxes],
+            )
+            .map_err(sql)?;
             tx.execute(
                 "UPDATE messages SET folder = ?2, seen = ?3, flags = ?4, sent = ?5 WHERE id = ?1",
                 params![row, p.folder, p.seen, p.flags, p.sent],

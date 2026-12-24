@@ -372,9 +372,8 @@ fn read_journal(path: &Path) -> Result<Option<Journal>> {
         unread: 0,
     };
     for line in text.split_inclusive('\n').skip(1) {
-        if !line.ends_with('\n') {
-            journal.unread += 1;
-        } else if let Ok(entry) = serde_json::from_str(line) {
+        // a line that parses whole counts also without its newline: a cut object never does
+        if let Ok(entry) = serde_json::from_str(line) {
             journal.entries.push(entry);
         } else if let Ok(step) = serde_json::from_str(line) {
             journal.steps.push(step);
@@ -418,6 +417,16 @@ fn append(path: &Path, head: &Head, lines: &[String]) -> Result<()> {
     let fresh = have.is_none();
     if fresh {
         text.push_str(&json_line(head)?);
+        // a file without a whole first line: the cut beginning of this very line is started anew, all else refused
+        if let Ok(old) = std::fs::read(path) {
+            if !text.as_bytes().starts_with(&old) {
+                return Err(Error::Refused(format!(
+                    "{} is not a journal of place",
+                    path.display()
+                )));
+            }
+            std::fs::remove_file(path).map_err(io)?;
+        }
     } else if std::fs::read(path)
         .map_err(io)?
         .last()

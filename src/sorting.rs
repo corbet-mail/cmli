@@ -666,6 +666,8 @@ impl Table {
         }
         // the outcomes also depend on what the job adds to the table
         let mut hash = Sha256::new();
+        // the version of the rules: a change of how a table is read makes old outcomes another table's
+        hash.update(b"rules 2\n");
         hash.update(text.as_bytes());
         if let Some(rare) = &rare {
             hash.update(format!("\0rare {} {}", rare.below, rare.name).as_bytes());
