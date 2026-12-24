@@ -393,6 +393,11 @@ impl Accounts {
         self.0.iter().find(|a| a.addresses.contains(&base))
     }
 
+    fn index_of(&self, address: &str) -> Option<usize> {
+        let base = base_address(address)?;
+        self.0.iter().position(|a| a.addresses.contains(&base))
+    }
+
     /// The name of the account a destination is in; empty when there is one account or none is named.
     fn name_of(&self, dest: &Dest) -> String {
         match dest {
@@ -1762,6 +1767,164 @@ pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport
     Ok((report, decisions))
 }
 
+/// What an import has to bring, and where to.
+#[derive(Debug, Default, Clone)]
+pub struct Work {
+    /// The accounts in the order of the table. One unnamed account (name "") is the job's target account.
+    pub accounts: Vec<AccountWork>,
+    /// Every message that is kept, by source folder and uid.
+    pub messages: Vec<Item>,
+    pub table_hash: String,
+    /// Messages the table leaves where they are.
+    pub left: u64,
+    /// Messages that wait in review.
+    pub review: u64,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct AccountWork {
+    /// The account's name in the JMAP session.
+    pub name: String,
+    /// The folders its messages need: paths (`a/b`), or `INBOX`.
+    pub folders: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Item {
+    /// The id in the inventory.
+    pub message: i64,
+    /// The source folder as the server wrote it.
+    pub folder: String,
+    pub uidvalidity: u64,
+    pub uid: u64,
+    pub size: u64,
+    pub received: Option<i64>,
+    pub flags: String,
+    pub message_id: Option<String>,
+    pub account: usize,
+    /// Index into the account's folders; unused with a role.
+    pub target: usize,
+    pub role: Option<String>,
+    /// The source folder's id in the inventory.
+    pub folder_id: i64,
+    /// For a JMAP source: the email's id and the id of its content.
+    pub jmap_id: Option<String>,
+    pub blob: Option<String>,
+}
+
+/// Sorts what the inventory holds now and lists what is to be brought. Stored outcomes are not read and
+/// nothing is written.
+pub fn work(store: &Store, table: &Table, limits: &Limits) -> Result<Work> {
+    let db = store.db();
+    let unfinished: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM folders WHERE done = 0 AND read = 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if unfinished > 0 {
+        return Err(Error::Refused(format!(
+            "the survey did not finish reading {unfinished} folders: run again"
+        )));
+    }
+    let (report, decisions) = plan(store, table, limits)?;
+    let mut kept: HashMap<i64, (Option<usize>, Dest)> = HashMap::new();
+    let mut work = Work {
+        table_hash: report.table_hash,
+        accounts: table
+            .accounts
+            .0
+            .iter()
+            .map(|a| AccountWork {
+                name: a.name.clone().unwrap_or_default(),
+                folders: Vec::new(),
+            })
+            .collect(),
+        ..Work::default()
+    };
+    for (id, row, dest) in decisions {
+        match dest {
+            Dest::Leave => work.left += 1,
+            Dest::Review => work.review += 1,
+            _ => {
+                kept.insert(id, (row, dest));
+            }
+        }
+    }
+    let mut st = db
+        .prepare(
+            "SELECT m.id, f.id, f.name, f.uidvalidity, m.uid, m.size, m.received, m.flags, m.message_id, j.id
+             FROM messages m JOIN folders f ON f.id = m.folder LEFT JOIN jmap j ON j.message = m.id
+             ORDER BY f.name, m.uid",
+        )
+        .map_err(sql)?;
+    let rows = st
+        .query_map([], |r| {
+            Ok(Item {
+                message: r.get(0)?,
+                folder_id: r.get(1)?,
+                folder: r.get(2)?,
+                uidvalidity: r.get::<_, i64>(3)?.max(0) as u64,
+                uid: r.get::<_, i64>(4)?.max(0) as u64,
+                size: r.get::<_, i64>(5)?.max(0) as u64,
+                received: r.get(6)?,
+                flags: r.get(7)?,
+                message_id: r.get(8)?,
+                jmap_id: r.get(9)?,
+                ..Item::default()
+            })
+        })
+        .map_err(sql)?;
+    let mut listed: HashMap<(usize, String), usize> = HashMap::new();
+    for item in rows {
+        let mut item = item.map_err(sql)?;
+        let Some((row, dest)) = kept.remove(&item.message) else {
+            continue;
+        };
+        match dest {
+            Dest::To { address, path } => {
+                // the table was checked: every address is one of an account
+                item.account = table.accounts.index_of(&address).unwrap_or_default();
+                let folder = if path.is_empty() {
+                    "INBOX".to_owned()
+                } else {
+                    path.join("/")
+                };
+                item.target = *listed.entry((item.account, folder)).or_insert_with_key(
+                    |(account, folder)| {
+                        let folders = &mut work.accounts[*account].folders;
+                        folders.push(folder.clone());
+                        folders.len() - 1
+                    },
+                );
+            }
+            Dest::Role(role) => {
+                let named = row.and_then(|i| table.rows[i].account.as_ref());
+                item.account = match named {
+                    Some(name) => table
+                        .accounts
+                        .0
+                        .iter()
+                        .position(|a| a.name.as_ref() == Some(name))
+                        .unwrap_or_default(),
+                    None if table.accounts.several() => {
+                        return Err(Error::Config(format!(
+                            "row `{}`: with several accounts a `role` row names its `account`",
+                            row.map_or("", |i| table.rows[i].name.as_str())
+                        )));
+                    }
+                    None => 0,
+                };
+                item.role = Some(role);
+            }
+            Dest::Leave | Dest::Review => continue,
+        }
+        work.messages.push(item);
+    }
+    Ok(work)
+}
+
 /// Shows what the table would do. Nothing is written, not even to the inventory.
 pub fn dry_run(store: &Store, table: &Table, limits: &Limits) -> Result<SortReport> {
     Ok(plan(store, table, limits)?.0)
@@ -2156,6 +2319,87 @@ mod tests {
         ] {
             assert_eq!(clean_domain(read.to_owned()), kept);
         }
+    }
+
+    #[test]
+    fn work_lists_what_the_table_keeps_account_by_account() {
+        let mut store = Store::open(None, "imap:test").unwrap();
+        let info = crate::inventory::FolderInfo {
+            name: "Old".into(),
+            role: None,
+            read: true,
+            left_out: None,
+            label: None,
+            sent: false,
+        };
+        let folder = store.begin_folder(&info, 7, 4, false).unwrap().id;
+        let senders = [
+            "a@shop.example",
+            "b@other.example",
+            "c@gone.example",
+            "d@paper.example",
+        ];
+        let recs: Vec<_> = senders
+            .iter()
+            .zip(1u64..)
+            .map(|(from, uid)| crate::inventory::Rec {
+                uid,
+                size: 100 * uid,
+                received: Some(1_000),
+                seen: true,
+                flags: "\\Seen".into(),
+                gm_msgid: None,
+                thread: None,
+                labels: Vec::new(),
+                header: format!("From: {from}\r\nSubject: s\r\nMessage-ID: <{uid}@x>\r\n\r\n")
+                    .into_bytes(),
+                sent: false,
+                jmap: None,
+            })
+            .collect();
+        store.add_chunk(folder, &recs).unwrap();
+        let table = Table::parse_with(
+            r#"
+version = 1
+[[row]]
+name = "gone"
+when = { from_domain = "gone.example" }
+leave = true
+[[row]]
+name = "paper"
+when = { from_domain = "paper.example" }
+role = "junk"
+account = "shops"
+[[row]]
+name = "shop"
+when = { from_domain = "shop.example" }
+to = "me+{service}@example.org"
+"#,
+            several(),
+            None,
+        )
+        .unwrap();
+        let limits = Limits::default();
+        let unfinished = work(&store, &table, &limits).unwrap_err().to_string();
+        assert!(unfinished.contains("did not finish"), "{unfinished}");
+        store.finish_folder(folder).unwrap();
+        let w = work(&store, &table, &limits).unwrap();
+        assert_eq!((w.left, w.review), (1, 1));
+        assert_eq!(w.table_hash, table.hash);
+        let uids: Vec<u64> = w.messages.iter().map(|m| m.uid).collect();
+        assert_eq!(uids, [1, 4]);
+        let shop = &w.messages[0];
+        assert_eq!(w.accounts[shop.account].folders, ["shop"]);
+        assert_eq!((shop.target, shop.role.as_deref()), (0, None));
+        assert_eq!(
+            (shop.folder.as_str(), shop.uidvalidity, shop.size),
+            ("Old", 7, 100)
+        );
+        assert!(shop.message_id.is_some());
+        let paper = &w.messages[1];
+        assert_eq!(paper.role.as_deref(), Some("junk"));
+        assert_eq!(w.accounts[paper.account].name, "shops");
+        assert_ne!(paper.account, shop.account);
     }
 
     #[test]
