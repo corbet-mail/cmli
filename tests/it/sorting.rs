@@ -419,3 +419,81 @@ fn the_sort_command_works_from_the_files_alone_and_a_job_without_sorting_says_so
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("[sorting]"));
 }
+
+#[test]
+fn a_row_can_ask_for_the_subject_and_an_inventory_without_subjects_says_survey_again() {
+    let dir = TempDir::new("sort-subject");
+    let mut account = gmail_account();
+    let first = &mut account
+        .folders
+        .iter_mut()
+        .find(|f| !f.messages.is_empty())
+        .unwrap()
+        .messages;
+    for (i, subject) in ["=?utf-8?q?Your_invoice_=E2=82=AC5?=", "Weekly\r\n letter"]
+        .iter()
+        .enumerate()
+    {
+        let mut raw = format!("Subject: {subject}\r\n").into_bytes();
+        raw.extend_from_slice(&first[i].raw);
+        first[i].raw = raw;
+    }
+    let fake = Fake::start(account);
+    let job = Job::parse(&job_text(&dir, &fake.url(), "user", ""), "test").unwrap();
+    survey::run_with(&job, quick()).unwrap();
+    let path = dir.path().join("inventory.sqlite");
+    assert!(fake.fetch_log().iter().any(|f| f.contains(" SUBJECT)")));
+    let table = Table::parse(
+        "version = 1\n[[row]]\nname = \"bills\"\nto = \"me+bills@example.org\"\nwhen = { subject = \"*invoice*\" }\n[[row]]\nname = \"letters\"\nleave = true\nwhen = { subject = \"weekly letter\" }\n",
+        &addresses(),
+    )
+    .unwrap();
+    let store = Store::open_existing(&path).unwrap();
+    let r = sorting::dry_run(&store, &table, &Limits::default()).unwrap();
+    assert_eq!(stat(&r, "bills").messages, 1);
+    assert_eq!(stat(&r, "letters").messages, 1);
+    drop(store);
+
+    // an inventory as the tool wrote it before subjects were kept
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "ALTER TABLE messages DROP COLUMN subject; DELETE FROM meta WHERE key = 'subjects';",
+    )
+    .unwrap();
+    drop(db);
+    let store = Store::open_existing(&path).unwrap();
+    let e = sorting::dry_run(&store, &table, &Limits::default()).unwrap_err();
+    assert!(e.to_string().contains("survey again"), "{e}");
+    assert!(!e.to_string().contains("invoice"), "{e}");
+    let without = Table::parse(TABLE, &addresses()).unwrap();
+    assert!(sorting::dry_run(&store, &without, &Limits::default()).is_ok());
+    drop(store);
+
+    // the next survey reads the old messages once more and keeps their identity
+    let mut store = Store::open_existing_rw(&path).unwrap();
+    sorting::record(&mut store, &without, &Limits::default()).unwrap();
+    drop(store);
+    survey::run_with(&job, quick()).unwrap();
+    assert_eq!(count(&path, "SELECT COUNT(*) FROM messages"), 10);
+    assert_eq!(
+        count(&path, "SELECT COUNT(*) FROM messages WHERE subject IS NULL"),
+        0
+    );
+    assert_eq!(
+        count(
+            &path,
+            "SELECT COUNT(*) FROM outcomes o JOIN messages m ON m.id = o.message"
+        ),
+        10,
+        "a message read again keeps its row"
+    );
+    let store = Store::open_existing(&path).unwrap();
+    assert_eq!(
+        stat(
+            &sorting::dry_run(&store, &table, &Limits::default()).unwrap(),
+            "bills"
+        )
+        .messages,
+        1
+    );
+}

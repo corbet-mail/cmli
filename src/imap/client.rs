@@ -747,7 +747,7 @@ impl Connection {
         each: &mut dyn FnMut(Vec<Msg>) -> Result<()>,
     ) -> Result<()> {
         const CHUNK: u64 = 500;
-        const FIELDS: &str = "MESSAGE-ID IN-REPLY-TO DATE FROM TO CC BCC DELIVERED-TO X-ORIGINAL-TO ENVELOPE-TO LIST-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED";
+        const FIELDS: &str = "MESSAGE-ID IN-REPLY-TO DATE FROM TO CC BCC DELIVERED-TO X-ORIGINAL-TO ENVELOPE-TO LIST-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED SUBJECT";
         let gm = if self.is_gmail() {
             " X-GM-MSGID X-GM-THRID X-GM-LABELS"
         } else {

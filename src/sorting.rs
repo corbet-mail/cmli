@@ -11,7 +11,7 @@
 
 use crate::dates;
 use crate::error::{Error, Result};
-use crate::inventory::Store;
+use crate::inventory::{self, Store};
 use crate::job::Limits;
 use crate::survey::{human, table};
 use crate::utf7;
@@ -134,6 +134,7 @@ impl<'de> Deserialize<'de> for Alternatives {
 #[serde(deny_unknown_fields)]
 struct RawWhen {
     from: Option<Many>,
+    subject: Option<Many>,
     recipient: Option<Many>,
     plus: Option<Many>,
     from_domain: Option<Many>,
@@ -206,6 +207,7 @@ impl Dest {
 #[derive(Debug, Default)]
 struct Conditions {
     from: Vec<String>,
+    subject: Vec<String>,
     recipient: Vec<String>,
     plus: Vec<String>,
     from_domain: Vec<String>,
@@ -299,6 +301,12 @@ fn day(value: &str, what: &str, row: &str) -> Result<i64> {
 }
 
 impl Table {
+    fn uses_subject(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|r| r.cond.iter().any(|c| !c.subject.is_empty()))
+    }
+
     /// Reads and checks a table. `addresses` are the addresses that name the target account.
     /// A parse error names the line and the problem and never quotes the text.
     pub fn load(path: &std::path::Path, addresses: &[String]) -> Result<Table> {
@@ -480,6 +488,7 @@ fn conditions(w: RawWhen, row: &str) -> Result<Conditions> {
     };
     let c = Conditions {
         from: many(w.from),
+        subject: many(w.subject),
         recipient: many(w.recipient),
         plus: many(w.plus),
         from_domain: many(w.from_domain),
@@ -508,6 +517,7 @@ fn conditions(w: RawWhen, row: &str) -> Result<Conditions> {
     };
     for list in [
         &c.from,
+        &c.subject,
         &c.recipient,
         &c.plus,
         &c.from_domain,
@@ -530,6 +540,8 @@ pub struct Facts {
     pub id: i64,
     pub folder: String,
     pub from: Option<String>,
+    /// None only in an inventory made before subjects were kept.
+    pub subject: Option<String>,
     pub from_domain: Option<String>,
     pub from_group: Option<String>,
     pub sent: bool,
@@ -566,6 +578,14 @@ impl Conditions {
             return false;
         }
         if !self.from.is_empty() && !m.from.as_deref().is_some_and(|f| any_glob(&self.from, f)) {
+            return false;
+        }
+        if !self.subject.is_empty()
+            && !m
+                .subject
+                .as_deref()
+                .is_some_and(|s| any_glob(&self.subject, s))
+        {
             return false;
         }
         if !self.from_domain.is_empty()
@@ -728,15 +748,21 @@ pub fn facts(store: &Store) -> Result<Vec<Facts>> {
             labels.entry(id).or_default().push(label);
         }
     }
+    let subject = if inventory::has_subjects(db)? {
+        "m.subject"
+    } else {
+        "NULL"
+    };
     let mut st = db
-        .prepare(
+        .prepare(&format!(
             "SELECT m.id, f.name, m.from_addr, m.from_domain, m.from_group, m.sent, m.seen, m.list_id,
                     m.list_unsub, m.bulk, m.auto, m.size, m.received,
                     COALESCE(m.from_addr IN (SELECT address FROM written_to), 0),
                     COALESCE(m.thread IN (SELECT thread FROM his_threads), 0)
-                      OR COALESCE(m.in_reply_to IN (SELECT message_id FROM his_message_ids), 0)
-             FROM messages m JOIN folders f ON f.id = m.folder ORDER BY m.id",
-        )
+                      OR COALESCE(m.in_reply_to IN (SELECT message_id FROM his_message_ids), 0),
+                    {subject}
+             FROM messages m JOIN folders f ON f.id = m.folder ORDER BY m.id"
+        ))
         .map_err(sql)?;
     let rows = st
         .query_map([], |r| {
@@ -757,6 +783,7 @@ pub fn facts(store: &Store) -> Result<Vec<Facts>> {
                 received: r.get(12)?,
                 he_wrote: r.get(13)?,
                 in_his_conversation: r.get(14)?,
+                subject: r.get(15)?,
                 recipients: Vec::new(),
                 labels: Vec::new(),
             })
@@ -826,6 +853,11 @@ pub type Decisions = Vec<(i64, Option<usize>)>;
 /// What the table decides, without writing anything: the report and the row that took each message.
 pub fn plan(store: &Store, table: &Table, limits: &Limits) -> Result<(SortReport, Decisions)> {
     let all = facts(store)?;
+    if table.uses_subject() && all.iter().any(|m| m.subject.is_none()) {
+        return Err(Error::Refused(
+            "the table asks for `subject`, and the inventory holds messages surveyed before subjects were kept: survey again".into(),
+        ));
+    }
     let mut accs: Vec<Acc> = table.rows.iter().map(|_| Acc::default()).collect();
     let mut rest = Acc::default();
     let mut decisions: Decisions = Vec::with_capacity(all.len());

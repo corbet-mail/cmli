@@ -3,10 +3,21 @@
 
 //! The few header facts the tool needs from a raw message: the Message-ID and, for Takeout files, the Gmail labels.
 
+/// The most characters of a subject that are kept.
+pub const SUBJECT_MAX_CHARS: usize = 500;
+
 /// All values of the header `name` in a header block, unfolded, in order of appearance.
 pub fn values(block: &[u8], name: &str) -> Vec<String> {
+    raw_values(block, name)
+        .iter()
+        .map(|v| String::from_utf8_lossy(v).trim().to_owned())
+        .collect()
+}
+
+/// The same as [`values`], with the bytes as they stand in the header.
+fn raw_values(block: &[u8], name: &str) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    let mut current: Option<String> = None;
+    let mut current: Option<Vec<u8>> = None;
     for raw in block.split(|b| *b == b'\n') {
         let line = raw.strip_suffix(b"\r").unwrap_or(raw);
         if line.is_empty() {
@@ -14,8 +25,8 @@ pub fn values(block: &[u8], name: &str) -> Vec<String> {
         }
         if matches!(line[0], b' ' | b'\t') {
             if let Some(value) = current.as_mut() {
-                value.push(' ');
-                value.push_str(String::from_utf8_lossy(line).trim());
+                value.push(b' ');
+                value.extend_from_slice(line.trim_ascii());
             }
             continue;
         }
@@ -25,16 +36,132 @@ pub fn values(block: &[u8], name: &str) -> Vec<String> {
         if let Some(colon) = line.iter().position(|b| *b == b':')
             && line[..colon].eq_ignore_ascii_case(name.as_bytes())
         {
-            current = Some(
-                String::from_utf8_lossy(&line[colon + 1..])
-                    .trim()
-                    .to_owned(),
-            );
+            current = Some(line[colon + 1..].trim_ascii().to_vec());
         }
     }
     if let Some(value) = current.take() {
         out.push(value);
     }
+    out
+}
+
+/// The subject of a header block as text: folded lines joined, encoded words (RFC 2047) decoded, control
+/// characters written as spaces, at most [`SUBJECT_MAX_CHARS`] characters. A message without a subject gives
+/// an empty text.
+pub fn subject(block: &[u8]) -> String {
+    let Some(raw) = raw_values(block, "subject").into_iter().next() else {
+        return String::new();
+    };
+    decode_words(&raw)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(SUBJECT_MAX_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Header bytes outside encoded words: UTF-8 when they are, otherwise read as Windows-1252, which is what
+/// old mail programs wrote without saying so.
+fn plain_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
+    }
+}
+
+/// One encoded word at the start of `text`: its character set, its bytes and its length in the header.
+fn encoded_word(text: &[u8]) -> Option<(&'static encoding_rs::Encoding, Vec<u8>, usize)> {
+    let rest = text.strip_prefix(b"=?")?;
+    let charset_end = rest.iter().position(|b| *b == b'?')?;
+    let label = &rest[..charset_end];
+    // RFC 2231 allows a language after a `*`
+    let label = label.split(|b| *b == b'*').next()?;
+    let charset = encoding_rs::Encoding::for_label(label)?;
+    let kind = rest.get(charset_end + 1)?.to_ascii_uppercase();
+    if rest.get(charset_end + 2) != Some(&b'?') {
+        return None;
+    }
+    let body = &rest[charset_end + 3..];
+    let body_end = body.windows(2).position(|w| w == b"?=")?;
+    let payload = &body[..body_end];
+    let bytes = match kind {
+        b'B' => {
+            use base64::Engine as _;
+            use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+            let lenient = GeneralPurpose::new(
+                &base64::alphabet::STANDARD,
+                GeneralPurposeConfig::new()
+                    .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+                    .with_decode_allow_trailing_bits(true),
+            );
+            lenient.decode(payload).ok()?
+        }
+        b'Q' => quoted(payload),
+        _ => return None,
+    };
+    Some((charset, bytes, 2 + charset_end + 3 + body_end + 2))
+}
+
+fn quoted(payload: &[u8]) -> Vec<u8> {
+    let hex = |b: u8| (b as char).to_digit(16);
+    let mut out = Vec::with_capacity(payload.len());
+    let mut i = 0;
+    while i < payload.len() {
+        match payload[i] {
+            b'_' => out.push(b' '),
+            b'=' => match (
+                payload.get(i + 1).copied().and_then(hex),
+                payload.get(i + 2).copied().and_then(hex),
+            ) {
+                (Some(a), Some(b)) => {
+                    out.push((a * 16 + b) as u8);
+                    i += 2;
+                }
+                _ => out.push(b'='),
+            },
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Decodes the encoded words of a header value. White space between two encoded words is not part of the
+/// text, and neighbours of one character set are decoded together, since old programs split characters.
+fn decode_words(value: &[u8]) -> String {
+    let mut out = String::new();
+    let mut pending: Option<(&'static encoding_rs::Encoding, Vec<u8>)> = None;
+    let mut plain = Vec::new();
+    let flush_words = |pending: &mut Option<(&'static encoding_rs::Encoding, Vec<u8>)>,
+                       out: &mut String| {
+        if let Some((charset, bytes)) = pending.take() {
+            out.push_str(&charset.decode_without_bom_handling(&bytes).0);
+        }
+    };
+    let mut i = 0;
+    while i < value.len() {
+        if let Some((charset, bytes, length)) = encoded_word(&value[i..]) {
+            if pending.is_none() || !plain.iter().all(u8::is_ascii_whitespace) {
+                flush_words(&mut pending, &mut out);
+                out.push_str(&plain_text(&plain));
+            }
+            plain.clear();
+            match pending.as_mut() {
+                Some((c, all)) if *c == charset => all.extend_from_slice(&bytes),
+                _ => {
+                    flush_words(&mut pending, &mut out);
+                    pending = Some((charset, bytes));
+                }
+            }
+            i += length;
+        } else {
+            plain.push(value[i]);
+            i += 1;
+        }
+    }
+    flush_words(&mut pending, &mut out);
+    out.push_str(&plain_text(&plain));
     out
 }
 
@@ -225,6 +352,51 @@ mod tests {
         assert_eq!(
             message_id(b"Message-Id: plain-id\r\n").as_deref(),
             Some("plain-id")
+        );
+    }
+
+    fn subject_of(value: &[u8]) -> String {
+        let mut block = b"Subject: ".to_vec();
+        block.extend_from_slice(value);
+        block.extend_from_slice(b"\r\n\r\n");
+        subject(&block)
+    }
+
+    #[test]
+    fn a_subject_is_decoded_from_encoded_words_and_folded_lines() {
+        assert_eq!(subject_of(b"Your order 12"), "Your order 12");
+        assert_eq!(subject_of(b"=?UTF-8?B?R3LDvMOfZQ==?="), "Gr\u{fc}\u{df}e");
+        assert_eq!(
+            subject_of(b"=?iso-8859-1?Q?Gr=FC=DFe_aus?= Bern"),
+            "Gr\u{fc}\u{df}e aus Bern"
+        );
+        assert_eq!(
+            subject_of(b"Re: =?utf-8?q?a?=\r\n =?utf-8?q?b?= end"),
+            "Re: ab end"
+        );
+        // one character split over two words
+        assert_eq!(subject_of(b"=?utf-8?B?ww==?= =?utf-8?B?vA==?="), "\u{fc}");
+        assert_eq!(
+            subject_of(b"=?utf-8*en?Q?x?= =?iso-8859-1?Q?=E9?="),
+            "x\u{e9}"
+        );
+        assert_eq!(subject_of(b"a long\r\n\tfolded line"), "a long folded line");
+        assert_eq!(subject_of(b"raw \xfc byte"), "raw \u{fc} byte");
+        assert_eq!(
+            subject_of("raw \u{fc} utf-8".as_bytes()),
+            "raw \u{fc} utf-8"
+        );
+        // what cannot be decoded stays as written
+        assert_eq!(subject_of(b"=?no-such-set?Q?x?="), "=?no-such-set?Q?x?=");
+        assert_eq!(subject_of(b"=?utf-8?Q?open"), "=?utf-8?Q?open");
+        assert_eq!(subject_of(b"=?utf-8?Q?a=00=0Ab?="), "a  b");
+        assert_eq!(
+            subject(b"From: a@example.org\r\n\r\nSubject: in the body\r\n"),
+            ""
+        );
+        assert_eq!(
+            subject_of("\u{e9}".repeat(900).as_bytes()).chars().count(),
+            SUBJECT_MAX_CHARS
         );
     }
 

@@ -122,6 +122,7 @@ when = [{ recipient = "old@example.org" }, { label = "old@example.org" }]
 | Condition | Matches on |
 |---|---|
 | `from`, `from_domain` | The sender address, or its domain or registrable domain |
+| `subject` | The decoded subject, matched as a whole (write `*invoice*` for a word in it); a message without one has an empty subject |
 | `recipient`, `plus` | Any recipient address of the message (To, Cc, Bcc, Delivered-To and the like), or its plus part |
 | `folder`, `label` | The source folder, a Gmail label |
 | `list_id`, `list`, `list_unsubscribe`, `bulk`, `auto` | The list header, whether one is there, an unsubscribe link, bulk mailing, an automatic sender |
@@ -214,9 +215,13 @@ complete to its end. A message, and one attachment of a `.pst` file, is held in 
 
 The survey reads, for every message, the size, the flags, the date the mail arrived and a fixed set of header
 lines: `Message-ID`, `In-Reply-To`, `Date`, `From`, `To`, `Cc`, `Bcc`, `Delivered-To`, `X-Original-To`,
-`Envelope-To`, `List-Id`, `List-Unsubscribe`, `Precedence` and `Auto-Submitted`. Gmail adds its conversation id
+`Envelope-To`, `List-Id`, `List-Unsubscribe`, `Precedence`, `Auto-Submitted` and `Subject`. Gmail adds its conversation id
 and its labels. The body of a message is never asked for. Over IMAP the headers are fetched with `BODY.PEEK`,
 in chunks of 500 messages, one connection, and every chunk is stored before the next is asked for.
+
+The subject is kept decoded (RFC 2047 encoded words, folded lines joined), at most 500 characters. Subjects are
+private: they stay in the inventory and never appear in a log, a report or an error text. An inventory made before
+subjects were kept is read over once by the next survey; until then a table that uses `subject` is refused.
 
 What is stored is the sender, the recipients with their plus parts split off, the dates, the sizes, the
 labels, whether the message names a list, an unsubscribe link, bulk mailing or an automatic sender, and the

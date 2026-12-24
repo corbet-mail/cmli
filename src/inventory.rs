@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS messages(
   bulk INTEGER NOT NULL DEFAULT 0,
   auto INTEGER NOT NULL DEFAULT 0,
   sent INTEGER NOT NULL DEFAULT 0,
+  -- decoded; NULL only for a message stored before subjects were kept
+  subject TEXT,
   UNIQUE(folder, uid)
 );
 CREATE INDEX IF NOT EXISTS messages_from ON messages(from_addr);
@@ -149,6 +151,7 @@ pub const FIELDS: &[&str] = &[
     "list-unsubscribe",
     "precedence",
     "auto-submitted",
+    "subject",
 ];
 
 /// The recipient fields that are kept, in the words the store uses.
@@ -194,6 +197,8 @@ pub struct Facts {
     pub list_unsub: bool,
     pub precedence: Option<String>,
     pub auto_submitted: Option<String>,
+    /// Decoded; empty when the message has none. Private: never in a log or an error text.
+    pub subject: String,
 }
 
 fn angle(value: &str) -> String {
@@ -218,6 +223,7 @@ impl Facts {
             list_unsub: !headers::values(block, "list-unsubscribe").is_empty(),
             precedence: first("precedence").map(|v| v.to_ascii_lowercase()),
             auto_submitted: first("auto-submitted").map(|v| v.to_ascii_lowercase()),
+            subject: headers::subject(block),
             ..Facts::default()
         };
         facts.from = headers::values(block, "from")
@@ -316,6 +322,7 @@ impl Store {
             )));
         }
         db.execute_batch(SCHEMA).map_err(sql)?;
+        add_missing_columns(&db)?;
         db.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
             .map_err(sql)?;
         let store = Store { db, in_memory };
@@ -327,6 +334,18 @@ impl Store {
             }
             Some(_) => {}
             None => store.set_meta("identity", identity)?,
+        }
+        if store.meta("subjects")?.is_none() {
+            // Messages stored before subjects were kept are read once more: their folders start over, and
+            // every row is replaced where it stands.
+            store
+                .db
+                .execute(
+                    "UPDATE folders SET last_uid = 0 WHERE id IN (SELECT folder FROM messages WHERE subject IS NULL)",
+                    [],
+                )
+                .map_err(sql)?;
+            store.set_meta("subjects", "1")?;
         }
         if store.meta("created")?.is_none() {
             store.set_meta("created", &now().to_string())?;
@@ -352,8 +371,9 @@ impl Store {
                 path.display()
             )));
         }
-        // An older file gains the tables added since (all additive).
+        // An older file gains the tables and columns added since (all additive).
         db.execute_batch(SCHEMA).map_err(sql)?;
+        add_missing_columns(&db)?;
         Ok(Store {
             db,
             in_memory: false,
@@ -477,7 +497,7 @@ impl Store {
         {
             let mut message = tx
                 .prepare_cached(
-                    "INSERT INTO messages(folder, uid, size, received, year, seen, flags, message_id, in_reply_to, gm_msgid, thread, from_addr, from_domain, from_group, list_id, list_unsub, precedence, auto_submitted, bulk, auto, sent) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                    "INSERT INTO messages(folder, uid, size, received, year, seen, flags, message_id, in_reply_to, gm_msgid, thread, from_addr, from_domain, from_group, list_id, list_unsub, precedence, auto_submitted, bulk, auto, sent, subject, id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
                 )
                 .map_err(sql)?;
             let mut recipient = tx
@@ -535,7 +555,9 @@ impl Store {
                         facts.auto_submitted,
                         facts.bulk(),
                         facts.auto(),
-                        rec.sent
+                        rec.sent,
+                        facts.subject,
+                        old
                     ])
                     .map_err(sql)?;
                 let id = tx.last_insert_rowid();
@@ -560,6 +582,18 @@ impl Store {
     }
 
     pub fn finish_folder(&self, folder: i64) -> Result<()> {
+        // A folder that was read over for the subjects holds no subject-less message but those the source no
+        // longer has. They go, except where a sorted run already fetched them.
+        for statement in [
+            "UPDATE messages SET subject = '' WHERE folder = ?1 AND subject IS NULL AND id IN (SELECT message FROM fetched WHERE state = 'kept')",
+            "DELETE FROM recipients WHERE message IN (SELECT id FROM messages WHERE folder = ?1 AND subject IS NULL)",
+            "DELETE FROM labels WHERE message IN (SELECT id FROM messages WHERE folder = ?1 AND subject IS NULL)",
+            "DELETE FROM outcomes WHERE message IN (SELECT id FROM messages WHERE folder = ?1 AND subject IS NULL)",
+            "DELETE FROM fetched WHERE message IN (SELECT id FROM messages WHERE folder = ?1 AND subject IS NULL)",
+            "DELETE FROM messages WHERE folder = ?1 AND subject IS NULL",
+        ] {
+            self.db.execute(statement, [folder]).map_err(sql)?;
+        }
         self.db
             .execute("UPDATE folders SET done = 1 WHERE id = ?1", [folder])
             .map_err(sql)?;
@@ -570,6 +604,25 @@ impl Store {
     pub fn finish_pass(&self) -> Result<()> {
         self.set_meta("updated", &now().to_string())
     }
+}
+
+/// Whether the file's messages carry a subject column (a file from before has none until it is written again).
+pub(crate) fn has_subjects(db: &Connection) -> Result<bool> {
+    db.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'subject'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .map_err(sql)
+}
+
+fn add_missing_columns(db: &Connection) -> Result<()> {
+    if !has_subjects(db)? {
+        db.execute_batch("ALTER TABLE messages ADD COLUMN subject TEXT")
+            .map_err(sql)?;
+    }
+    Ok(())
 }
 
 fn clear_folder(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
