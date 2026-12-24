@@ -70,6 +70,9 @@ pub struct Source {
     pub include: Vec<String>,
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// For a jmap source: the inventory of the import that brought the mail there. Labels, `sent` and the
+    /// conversation of a message the two hold in common come from it.
+    pub facts_from: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -260,6 +263,11 @@ impl Job {
                 "source.account belongs to jmap sources".into(),
             ));
         }
+        if s.facts_from.is_some() && s.kind != SourceKind::Jmap {
+            return Err(Error::Config(
+                "source.facts_from belongs to jmap sources".into(),
+            ));
+        }
         if let Some(sorting) = &self.sorting {
             sorting.check()?;
         }
@@ -283,7 +291,8 @@ impl Job {
                     || !s.skip_roles.is_empty()
                 {
                     return Err(Error::Config(
-                        "a jmap source takes url, user, password and account only".into(),
+                        "a jmap source takes url, user, password, account and facts_from only"
+                            .into(),
                     ));
                 }
                 if self.inventory.path.is_none() {

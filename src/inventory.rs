@@ -132,6 +132,18 @@ CREATE TABLE IF NOT EXISTS jmap(
   mailboxes TEXT NOT NULL
 );
 
+-- For a JMAP account: the digest of a message's content, read when `source.facts_from` needs it.
+CREATE TABLE IF NOT EXISTS jmap_digest(
+  message INTEGER PRIMARY KEY,
+  sha256 TEXT NOT NULL
+);
+
+-- What the first import's inventory knew of a message (`source.facts_from`): its labels, one per line.
+CREATE TABLE IF NOT EXISTS old_facts(
+  message INTEGER PRIMARY KEY,
+  labels TEXT NOT NULL
+);
+
 -- The sorter's decision for every message: which table row took it and where it goes.
 CREATE TABLE IF NOT EXISTS outcomes(
   message INTEGER PRIMARY KEY,
@@ -625,6 +637,8 @@ impl Store {
             "DELETE FROM outcomes WHERE message = ?1",
             "DELETE FROM fetched WHERE message = ?1",
             "DELETE FROM jmap WHERE message = ?1",
+            "DELETE FROM jmap_digest WHERE message = ?1",
+            "DELETE FROM old_facts WHERE message = ?1",
             "DELETE FROM messages WHERE id = ?1",
         ] {
             tx.execute(statement, [message]).map_err(sql)?;

@@ -1309,6 +1309,27 @@ pub fn facts(store: &Store) -> Result<Vec<Facts>> {
             labels.entry(id).or_default().push(label);
         }
     }
+    // the labels the first import knew take the place of the account's folders
+    let mut old: HashMap<i64, Vec<String>> = HashMap::new();
+    let has_old: bool = db
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'old_facts'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if has_old {
+        let mut st = db
+            .prepare("SELECT message, labels FROM old_facts")
+            .map_err(sql)?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(sql)?;
+        for row in rows {
+            let (id, text) = row.map_err(sql)?;
+            old.insert(id, text.lines().map(str::to_owned).collect());
+        }
+    }
     let subject = if inventory::has_subjects(db)? {
         "m.subject"
     } else {
@@ -1362,6 +1383,9 @@ pub fn facts(store: &Store) -> Result<Vec<Facts>> {
         if account {
             its.sort();
             f.places = its.clone();
+        }
+        if let Some(labels) = old.remove(&f.id) {
+            its = labels;
         }
         f.labels = its.into_iter().map(|l| l.to_lowercase()).collect();
         out.push(f);
