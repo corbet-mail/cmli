@@ -284,15 +284,16 @@ The subject is kept decoded (RFC 2047 encoded words, folded lines joined), at mo
 private: they stay in the inventory and never appear in a log, a report or an error text. An inventory made before
 subjects were kept is read over once by the next survey; until then a table that uses `subject` is refused.
 
-What is stored is the sender, the recipients with their plus parts split off, the dates, the sizes, the
-labels, whether the message names a list, an unsubscribe link, bulk mailing or an automatic sender, and the
+What is stored is the sender, the recipients with their plus parts split off, their display names, the
+subjects, the dates, the sizes, the labels, whether the message names a list, an unsubscribe link, bulk mailing or an automatic sender, and the
 conversation it belongs to. The file also records which messages the owner wrote (a sent folder, or Gmail's
 sent label) and from that, which addresses the owner wrote to and which conversations the owner took part in.
 The file holds the addresses of the owner's correspondents: it is private data and stays on the machine.
 
 * A survey that stops (the provider's bandwidth wall ends it with status 75) continues where it stopped on the
   next run: a folder is resumed after the highest uid already stored, found by a short bisection, and a folder
-  whose UIDVALIDITY changed is read again from the start.
+  whose UIDVALIDITY changed is read again from the start. Flags and labels of messages read before are asked
+  for again, since they change at the source.
 * An inventory file belongs to one source. A job that names another account or tree is refused.
 * `report --job job.toml` (or `report --store file`) prints the tables from the file alone; `--top N` sets
   the length of the top tables (200 by default) and `--json` prints the same as data.
@@ -316,7 +317,8 @@ path = "/var/tmp/cmli/person.account.sqlite"
 changes nothing, no flag either. The inventory holds each message once, with its JMAP id and every folder it is
 in: `label` and `folder` in a sorting table both match any of them (folder paths as `a/b`). A later survey reads
 the headers of new messages only, updates the folders of the known ones and drops what the account no longer
-holds; an interrupted survey goes on the same way. `sort` works on such an inventory as on any other. `run`,
+holds; an interrupted survey goes on the same way. Mail that arrives or gets another id while it reads is asked
+for before it ends, and mail in no folder is listed as such. `sort` works on such an inventory as on any other. `run`,
 `verify` and `empty` do not apply.
 
 ## `place`: sorting mail where it is

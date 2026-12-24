@@ -350,6 +350,24 @@ fn read_emails(
             let Some(row) = email["id"].as_str().and_then(|i| known.get(i)) else {
                 continue;
             };
+            // most are as they were: nothing to write then
+            let mut labels = p.labels.clone();
+            labels.sort_unstable();
+            let same: bool = tx
+                .prepare_cached(
+                    "SELECT m.folder = ?2 AND m.seen = ?3 AND m.flags = ?4 AND m.sent = ?5 AND j.mailboxes = ?6 AND j.blob IS ?7
+                       AND (SELECT COALESCE(GROUP_CONCAT(label, char(10)), '') FROM (SELECT label FROM labels WHERE message = ?1 ORDER BY label)) = ?8
+                     FROM messages m JOIN jmap j ON j.message = m.id WHERE m.id = ?1",
+                )
+                .map_err(sql)?
+                .query_row(
+                    params![row, p.folder, p.seen, p.flags, p.sent, p.mailboxes, email["blobId"].as_str(), labels.join("\n")],
+                    |r| r.get(0),
+                )
+                .map_err(sql)?;
+            if same {
+                continue;
+            }
             // what was decided about a message that has changed since no longer counts
             tx.execute(
                 "DELETE FROM outcomes WHERE message = ?1 AND EXISTS (SELECT 1 FROM messages m JOIN jmap j ON j.message = m.id

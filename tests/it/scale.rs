@@ -106,9 +106,11 @@ fn fill(path: &std::path::Path, identity: &str) {
 #[ignore = "builds an inventory of 146,265 messages: run in release"]
 fn sort_and_the_plan_of_place_stay_under_a_minute() {
     let accounts: Vec<String> = (0..10).map(account).collect();
+    let mut all: Vec<String> = (0..MESSAGES).map(|i| format!("e{i}")).collect();
+    all.sort();
     let fake = fake_jmap::start(
         &accounts,
-        Box::new(|calls| {
+        Box::new(move |calls| {
             let (method, args) = (calls[0][0].as_str().unwrap(), &calls[0][1]);
             let source = args["accountId"] == format!("id-{}", account(0));
             Ok(vec![match method {
@@ -120,12 +122,23 @@ fn sort_and_the_plan_of_place_stay_under_a_minute() {
                     };
                     json!([method, {"list": list}, "m"])
                 }
+                "Email/query" => {
+                    let from = args["anchor"].as_str().map_or(0, |a| {
+                        all.binary_search_by(|id| id.as_str().cmp(a)).unwrap() + 1
+                    });
+                    let limit = args["limit"].as_u64().unwrap() as usize;
+                    let ids: Vec<&String> = all.iter().skip(from).take(limit).collect();
+                    json!([method, {"ids": ids}, "q"])
+                }
                 "Email/get" => {
                     let list: Vec<Value> = args["ids"]
                         .as_array()
                         .unwrap()
                         .iter()
-                        .map(|id| json!({"id": id, "mailboxIds": {"imp": true}}))
+                        .map(|id| {
+                            json!({"id": id, "blobId": format!("b{}", id.as_str().unwrap()),
+                                "mailboxIds": {"imp": true}, "keywords": {"$seen": true}})
+                        })
                         .collect();
                     json!([method, {"state": "1", "list": list}, "g"])
                 }
