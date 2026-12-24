@@ -16,6 +16,8 @@ mod fetch;
 mod inventory;
 #[cfg(unix)]
 mod real;
+#[cfg(unix)]
+mod repairs;
 mod scale;
 mod sorting;
 mod stalwart;

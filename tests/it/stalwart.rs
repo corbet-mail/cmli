@@ -405,6 +405,17 @@ impl Server {
         );
     }
 
+    /// Adds flags to the first message of a folder.
+    pub fn flag_first(&self, who: &Account, folder: &str, flags: &str) {
+        self.imap_session(
+            who,
+            &[
+                format!("SELECT \"{folder}\"\r\n"),
+                format!("STORE 1 +FLAGS ({flags})\r\n"),
+            ],
+        );
+    }
+
     /// Moves the first message of a folder into another one.
     pub fn move_first(&self, who: &Account, from: &str, to: &str) {
         self.imap_session(
