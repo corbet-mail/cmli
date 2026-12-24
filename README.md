@@ -300,7 +300,8 @@ The file holds the addresses of the owner's correspondents: it is private data a
 * A survey that stops (the provider's bandwidth wall ends it with status 75) continues where it stopped on the
   next run: a folder is resumed after the highest uid already stored, found by a short bisection, and a folder
   whose UIDVALIDITY changed is read again from the start. Flags and labels of messages read before are asked
-  for again, since they change at the source.
+  for again, since they change at the source; a server that numbers its changes (CONDSTORE) is asked for
+  the changed ones only. Gmail's are read whole, with its labels.
 * An inventory file belongs to one source. A job that names another account or tree is refused.
 * `report --job job.toml` (or `report --store file`) prints the tables from the file alone; `--top N` sets
   the length of the top tables (200 by default) and `--json` prints the same as data.

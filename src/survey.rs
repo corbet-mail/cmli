@@ -461,8 +461,16 @@ fn imap_folders(
         let selected = conn.examine(&f.name)?;
         let state = store.begin_folder(&info, selected.uidvalidity, selected.exists, true)?;
         visited.push(state.id);
-        // flags and labels of what was read before change at the source
-        conn.states(selected.exists, state.last_uid, &mut |chunk| {
+        // flags and labels of what was read before change at the source; where the server numbers its changes,
+        // only those since the last visit are asked for. Gmail's labels are read whole.
+        let since = if conn.is_gmail() || selected.modseq == 0 {
+            0
+        } else {
+            state.modseq
+        };
+        let unchanged = since != 0 && since == selected.modseq;
+        let last = if unchanged { 0 } else { state.last_uid };
+        conn.states(selected.exists, last, since, &mut |chunk| {
             let all: Vec<_> = chunk
                 .into_iter()
                 .map(|m| {
@@ -498,6 +506,7 @@ fn imap_folders(
                 .collect();
             store.add_chunk(state.id, &recs)
         })?;
+        store.set_modseq(state.id, selected.modseq)?;
         store.finish_folder(state.id)?;
     }
     Ok((visited, all_mail))

@@ -533,6 +533,18 @@ fn flags_changed_at_an_imap_source_are_read_again() {
     };
     survey::run(&job).unwrap();
     assert!(!flags().contains("\\Flagged"), "{}", flags());
+    // the server numbers its changes: the next survey asks only for what changed after this one
+    let numbered = || -> i64 {
+        Store::open_existing(&inventory)
+            .unwrap()
+            .db()
+            .query_row("SELECT modseq FROM folders WHERE name = 'Mail'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let first = numbered();
+    assert!(first > 0);
     server.flag_first(&new, "Mail", "\\Flagged \\Answered");
     survey::run(&job).unwrap();
     assert!(
@@ -540,4 +552,5 @@ fn flags_changed_at_an_imap_source_are_read_again() {
         "{}",
         flags()
     );
+    assert!(numbered() > first);
 }

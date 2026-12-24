@@ -35,7 +35,9 @@ CREATE TABLE IF NOT EXISTS folders(
   read INTEGER NOT NULL DEFAULT 1,
   left_out TEXT,
   label TEXT,
-  sent INTEGER NOT NULL DEFAULT 0
+  sent INTEGER NOT NULL DEFAULT 0,
+  -- the folder's change number up to which the flags of its messages were read
+  modseq INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS messages(
@@ -329,6 +331,8 @@ pub struct FolderState {
     pub id: i64,
     /// The highest uid already in the inventory (0 for a folder not seen before or one that was renumbered).
     pub last_uid: u64,
+    /// The change number up to which flags were read (0: none, read them all).
+    pub modseq: u64,
 }
 
 pub struct Store {
@@ -511,28 +515,30 @@ impl Store {
         resume: bool,
     ) -> Result<FolderState> {
         let tx = self.db.transaction().map_err(sql)?;
-        let known: Option<(i64, i64, i64)> = tx
+        let known: Option<(i64, i64, i64, i64)> = tx
             .query_row(
-                "SELECT id, uidvalidity, last_uid FROM folders WHERE name = ?1",
+                "SELECT id, uidvalidity, last_uid, modseq FROM folders WHERE name = ?1",
                 [&info.name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(sql)?;
-        let (id, last_uid) = match known {
-            Some((id, validity, last)) if resume && validity as u64 == uidvalidity => (id, last),
-            Some((id, _, _)) => {
+        let (id, last_uid, modseq) = match known {
+            Some((id, validity, last, modseq)) if resume && validity as u64 == uidvalidity => {
+                (id, last, modseq)
+            }
+            Some((id, ..)) => {
                 clear_folder(&tx, id)?;
-                (id, 0)
+                (id, 0, 0)
             }
             None => {
                 tx.execute("INSERT INTO folders(name) VALUES(?1)", [&info.name])
                     .map_err(sql)?;
-                (tx.last_insert_rowid(), 0)
+                (tx.last_insert_rowid(), 0, 0)
             }
         };
         tx.execute(
-            "UPDATE folders SET role = ?2, uidvalidity = ?3, last_uid = ?4, exists_count = ?5, done = 0, read = ?6, left_out = ?7, label = ?8, sent = ?9 WHERE id = ?1",
+            "UPDATE folders SET role = ?2, uidvalidity = ?3, last_uid = ?4, exists_count = ?5, done = 0, read = ?6, left_out = ?7, label = ?8, sent = ?9, modseq = ?10 WHERE id = ?1",
             params![
                 id,
                 info.role,
@@ -542,7 +548,8 @@ impl Store {
                 info.read,
                 info.left_out,
                 info.label,
-                info.sent
+                info.sent,
+                modseq
             ],
         )
         .map_err(sql)?;
@@ -550,7 +557,19 @@ impl Store {
         Ok(FolderState {
             id,
             last_uid: last_uid as u64,
+            modseq: modseq as u64,
         })
+    }
+
+    /// Notes up to which change number the folder's flags are now read.
+    pub fn set_modseq(&mut self, folder: i64, modseq: u64) -> Result<()> {
+        self.db
+            .execute(
+                "UPDATE folders SET modseq = ?2 WHERE id = ?1",
+                params![folder, modseq as i64],
+            )
+            .map_err(sql)?;
+        Ok(())
     }
 
     /// Stores a chunk of messages and moves the folder's resume point past them, in one transaction:
@@ -850,6 +869,17 @@ fn add_missing_columns(db: &Connection) -> Result<()> {
             db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))
                 .map_err(sql)?;
         }
+    }
+    let numbered: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('folders') WHERE name = 'modseq'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if numbered == 0 {
+        db.execute_batch("ALTER TABLE folders ADD COLUMN modseq INTEGER NOT NULL DEFAULT 0")
+            .map_err(sql)?;
     }
     if !has_subjects(db)? {
         db.execute_batch("ALTER TABLE messages ADD COLUMN subject TEXT")

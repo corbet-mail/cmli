@@ -346,6 +346,8 @@ pub struct Selected {
     pub exists: u64,
     pub uidvalidity: u64,
     pub uidnext: u64,
+    /// The folder's highest change number (RFC 7162); 0 when the server keeps none.
+    pub modseq: u64,
 }
 
 /// One message as the server lists it, without its body.
@@ -652,7 +654,12 @@ impl Connection {
     fn folder_command(&mut self, verb: &str, name: &str) -> Result<Selected> {
         let quoted = quote(name)
             .ok_or_else(|| Error::Source("a folder name holds a control character".into()))?;
-        let reply = self.run_ok(&format!("{verb} {quoted}"))?;
+        let changes = if self.caps.contains("CONDSTORE") || self.caps.contains("QRESYNC") {
+            " (CONDSTORE)"
+        } else {
+            ""
+        };
+        let reply = self.run_ok(&format!("{verb} {quoted}{changes}"))?;
         let mut sel = Selected::default();
         for d in &reply.data {
             if d.len() == 2 && d[1].is_atom("EXISTS") {
@@ -667,6 +674,7 @@ impl Connection {
             ) {
                 (Some(k), Some(n)) if k.eq_ignore_ascii_case("UIDVALIDITY") => sel.uidvalidity = n,
                 (Some(k), Some(n)) if k.eq_ignore_ascii_case("UIDNEXT") => sel.uidnext = n,
+                (Some(k), Some(n)) if k.eq_ignore_ascii_case("HIGHESTMODSEQ") => sel.modseq = n,
                 _ => {}
             }
         }
@@ -775,11 +783,13 @@ impl Connection {
     }
 
     /// Reads flags and, where the server has them, labels of the messages up to `last_uid`: what changes about
-    /// a message that was read before. `each` gets them a command at a time.
+    /// a message that was read before. With `since` only those that changed after that change number are
+    /// asked for (CONDSTORE). `each` gets them a command at a time.
     pub fn states(
         &mut self,
         exists: u64,
         last_uid: u64,
+        since: u64,
         each: &mut dyn FnMut(Vec<Msg>) -> Result<()>,
     ) -> Result<()> {
         const CHUNK: u64 = 2000;
@@ -791,7 +801,12 @@ impl Connection {
         let mut from = 1;
         while from <= end {
             let to = (from + CHUNK - 1).min(end);
-            let reply = self.run_ok(&format!("FETCH {from}:{to} (UID FLAGS{labels})"))?;
+            let changed = if since > 0 {
+                format!(" (CHANGEDSINCE {since})")
+            } else {
+                String::new()
+            };
+            let reply = self.run_ok(&format!("FETCH {from}:{to} (UID FLAGS{labels}){changed}"))?;
             each(
                 reply
                     .data
