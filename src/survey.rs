@@ -583,16 +583,10 @@ fn survey_takeout(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64
 }
 
 fn survey_jmap(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64>)> {
-    let (visited, matched) = account::survey(source, store)?;
-    let mut notes = vec![
+    let visited = account::survey(source, store)?;
+    let notes = vec![
         "a message in several folders is counted once in the folder table, under one of them; the labels table counts every folder it is in".to_owned(),
     ];
-    if let Some(m) = matched {
-        notes.push(format!(
-            "facts_from: {} messages matched the first import, {} unmatched, {} ambiguous (not used)",
-            m.matched, m.unmatched, m.ambiguous
-        ));
-    }
     Ok((
         Survey {
             source: "jmap".into(),

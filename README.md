@@ -319,18 +319,6 @@ the headers of new messages only, updates the folders of the known ones and drop
 holds; an interrupted survey goes on the same way. `sort` works on such an inventory as on any other. `run`,
 `verify` and `empty` do not apply.
 
-Mail that was imported into one folder has lost the labels it had. The inventory of that import still holds them:
-
-```toml
-[source]
-facts_from = "/var/tmp/cmli/person.first-import.sqlite"
-```
-
-`survey` then looks every message up there, by the digest of its content where that inventory has one, else by
-Message-ID, size and date. A match gives the message its old labels (for `label`), `sent` and conversation;
-`folder` keeps meaning the folders of the account. It prints how many matched, did not, and were ambiguous.
-More than one old message that fits is ambiguous and not used.
-
 ## `place`: sorting mail where it is
 
 ```toml

@@ -189,7 +189,11 @@ to = "{new}+{{service}}@{d}"
 }
 
 /// The job of `new`, filing into itself and both team accounts.
-fn job_file(dir: &TempDir, server: &Server, inventory: &str, extra_source: &str) -> PathBuf {
+fn job_file(dir: &TempDir, server: &Server, inventory: &str) -> PathBuf {
+    job_moving(dir, server, inventory, &["Import"])
+}
+
+fn job_moving(dir: &TempDir, server: &Server, inventory: &str, from: &[&str]) -> PathBuf {
     let new = server.new_account();
     let password = dir.write("new.pw", &new.password);
     let table = dir.write("table.toml", table());
@@ -205,7 +209,7 @@ fn job_file(dir: &TempDir, server: &Server, inventory: &str, extra_source: &str)
     dir.write(
         &format!("{inventory}.toml"),
         format!(
-            "[source]\nkind = \"jmap\"\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\naccount = \"{}\"\n{extra_source}\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\nrare = {{ below = 5, name = \"various\" }}\n{accounts}\n[place]\nfrom = [\"Import\"]\n",
+            "[source]\nkind = \"jmap\"\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\naccount = \"{}\"\n\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\nrare = {{ below = 5, name = \"various\" }}\n{accounts}\n[place]\nfrom = {from:?}\n",
             server.http_url(),
             new.user,
             password.display(),
@@ -308,33 +312,16 @@ fn run_three_hundred(tools: &Tools) {
     let own = client(&server, &dir, &name("new"));
     fill(&server, LOTS);
 
-    // the first import's inventory knows the folders each message was in; then all of it lies in one
-    let first = job_file(&dir, &server, "first", "");
-    survey::run(&Job::load(&first).unwrap()).unwrap();
-    server.move_all(
-        &server.new_account(),
-        &["Wip", "Sent Items", "News", "Shops", "INBOX"],
-        "Import",
-    );
     let before = everything(&own);
     assert_eq!(before.len(), 300);
 
-    let known = dir.path().join("first.sqlite");
-    let job = job_file(
+    let job = job_moving(
         &dir,
         &server,
-        "second",
-        &format!("facts_from = \"{}\"\n", known.display()),
+        "first",
+        &["Wip", "Sent Items", "News", "Shops", "INBOX"],
     );
-    let (surveyed, sorted) = survey_and_sort(&job);
-    assert!(
-        surveyed
-            .notes
-            .iter()
-            .any(|n| n.contains("300 messages matched the first import, 0 unmatched, 0 ambiguous")),
-        "{:?}",
-        surveyed.notes
-    );
+    let (_, sorted) = survey_and_sort(&job);
     let rare = sorted.rare.unwrap();
     assert_eq!((rare.services, rare.messages), (30, 30));
     let ungrouped: Vec<&str> = sorted.ungrouped.iter().map(|u| u.0.as_str()).collect();
@@ -449,7 +436,7 @@ fn a_run_cut_off_at_any_point_finishes_and_never_leaves_a_message_without_a_copy
     let whole = content(&start);
     let mut reached = BTreeSet::new();
     for stop in 1.. {
-        let job = job_file(&dir, &server, &format!("cut{stop}"), "");
+        let job = job_file(&dir, &server, &format!("cut{stop}"));
         survey_and_sort(&job);
         let confirm = plan(&job, false);
         let (cut, text, hit) = carry(&job, false, Some(&confirm), Some(2), stop);
@@ -510,7 +497,7 @@ fn a_missing_account_and_a_folder_limit_refuse_before_anything_moves() {
     let own = client(&server, &dir, &name("new"));
     fill(&server, FEW);
     server.move_all(&server.new_account(), &["INBOX"], "Import");
-    let job = job_file(&dir, &server, "limits", "");
+    let job = job_file(&dir, &server, "limits");
     survey_and_sort(&job);
     let start = everything(&own);
     let text = std::fs::read_to_string(&job).unwrap();

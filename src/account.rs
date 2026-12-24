@@ -14,7 +14,6 @@ use crate::error::{Error, Result};
 use crate::inventory::{self, FolderInfo, Rec, Store};
 use crate::jmap::{Client, TargetMailbox};
 use crate::job::Source;
-use crate::old;
 use crate::utf7;
 use rusqlite::params;
 use serde_json::Value;
@@ -159,9 +158,8 @@ fn property(header: &str) -> String {
     format!("header:{header}:asRaw:all")
 }
 
-/// Reads the account into the inventory. Returns the folder rows of this pass and, with `facts_from`, how
-/// many messages were matched there.
-pub fn survey(source: &Source, store: &mut Store) -> Result<(Vec<i64>, Option<old::Matched>)> {
+/// Reads the account into the inventory. Returns the folder rows of this pass.
+pub fn survey(source: &Source, store: &mut Store) -> Result<Vec<i64>> {
     let client = connect(source)?;
     let mailboxes = client.mailboxes()?;
     let mut folders = BTreeMap::new();
@@ -286,20 +284,10 @@ pub fn survey(source: &Source, store: &mut Store) -> Result<(Vec<i64>, Option<ol
             store.forget(*row)?;
         }
     }
-    let matched = match &source.facts_from {
-        Some(path) => Some(old::apply(path, &client, store)?),
-        None => {
-            store
-                .db()
-                .execute("DELETE FROM old_facts", [])
-                .map_err(sql)?;
-            None
-        }
-    };
     let rows: Vec<i64> = folders.values().map(|f| f.row).collect();
     for row in &rows {
         store.finish_folder(*row)?;
     }
     store.drop_folders_except(&rows)?;
-    Ok((rows, matched))
+    Ok(rows)
 }
