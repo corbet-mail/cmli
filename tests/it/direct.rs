@@ -87,6 +87,7 @@ fn specs(count: usize, accounts: usize, big: usize) -> Vec<Spec> {
     ),
         spec(1, plain(Some("same@example.org"), "same", "the same")),
         spec(1, plain(Some("same@example.org"), "same", "the same")),
+        spec(1, plain(Some("same@example.org"), "same", "the same")),
         spec(2, plain(None, "no id", "without a Message-ID")),
         spec(
         4,
@@ -538,6 +539,10 @@ struct Cut {
     after: Arc<AtomicBool>,
     /// Seconds to ask the next request to come back in.
     pause: Arc<AtomicUsize>,
+    /// Ends the run when the first import was done: its answer is lost.
+    import: Arc<AtomicBool>,
+    /// Answers the next `Email/changes` that the server can no longer tell.
+    forgot: Arc<AtomicBool>,
 }
 
 impl Cut {
@@ -549,6 +554,8 @@ impl Cut {
             at: Arc::new(AtomicUsize::new(usize::MAX)),
             after: Arc::default(),
             pause: Arc::default(),
+            import: Arc::default(),
+            forgot: Arc::default(),
         };
         let (seen, at, after, to) = (
             cut.seen.clone(),
@@ -557,12 +564,19 @@ impl Cut {
             server.http,
         );
         let pause = cut.pause.clone();
+        let (import, forgot) = (cut.import.clone(), cut.forgot.clone());
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
                 let (seen, at, after) = (seen.clone(), at.clone(), after.clone());
                 let pause = pause.clone();
+                let (import, forgot) = (import.clone(), forgot.clone());
                 std::thread::spawn(move || {
-                    let _ = pass(client, to, &seen, &at, &after, &pause);
+                    let special = Special {
+                        pause: &pause,
+                        import: &import,
+                        forgot: &forgot,
+                    };
+                    let _ = pass(client, to, &seen, &at, &after, &special);
                 });
             }
         });
@@ -576,6 +590,16 @@ impl Cut {
     }
 }
 
+struct Special<'a> {
+    pause: &'a AtomicUsize,
+    import: &'a AtomicBool,
+    forgot: &'a AtomicBool,
+}
+
+fn holds(body: &[u8], word: &str) -> bool {
+    body.windows(word.len()).any(|w| w == word.as_bytes())
+}
+
 /// One request and its answer; the connection ends after it.
 fn pass(
     client: TcpStream,
@@ -583,7 +607,7 @@ fn pass(
     seen: &AtomicUsize,
     at: &AtomicUsize,
     after: &AtomicBool,
-    pause: &AtomicUsize,
+    special: &Special,
 ) -> std::io::Result<()> {
     let mut r = BufReader::new(client.try_clone()?);
     let mut head = Vec::new();
@@ -608,6 +632,7 @@ fn pass(
     let mut body = vec![0; length];
     r.read_exact(&mut body)?;
     let n = seen.fetch_add(1, Ordering::SeqCst) + 1;
+    let at_cell = at;
     let at = at.load(Ordering::SeqCst);
     let mut out = client;
     let refuse = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -615,6 +640,7 @@ fn pass(
         return out.write_all(refuse);
     }
     // An upload is asked to wait: once for a short while, always for a long one.
+    let pause = special.pause;
     let wait = pause.load(Ordering::SeqCst);
     if wait > 0 && head.starts_with(b"POST /jmap/upload/") {
         if wait < 60 {
@@ -625,11 +651,26 @@ fn pass(
         );
         return out.write_all(busy.as_bytes());
     }
+    if holds(&body, "\"Email/changes\"") && special.forgot.swap(false, Ordering::SeqCst) {
+        let request: Value = serde_json::from_slice(&body)?;
+        let answer = json!({"methodResponses": [["error", {"type": "cannotCalculateChanges"}, request["methodCalls"][0][2]]], "sessionState": "s"}).to_string();
+        return write!(
+            out,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+            answer.len()
+        );
+    }
+    let lost = holds(&body, "\"Email/import\"") && special.import.swap(false, Ordering::SeqCst);
     let mut server = TcpStream::connect(("127.0.0.1", to))?;
     server.write_all(&head)?;
     server.write_all(&body)?;
     let mut answer = Vec::new();
     server.read_to_end(&mut answer)?;
+    if lost {
+        // Everything after it is refused too.
+        at_cell.store(0, Ordering::SeqCst);
+        return out.write_all(refuse);
+    }
     if n == at {
         return out.write_all(refuse);
     }
@@ -865,4 +906,187 @@ fn two_thousand_messages_for_ten_accounts_arrive_exactly_once() {
         summary.bytes,
         started.elapsed()
     );
+}
+
+/// Stores or removes a flag on every message of a source folder.
+fn flag_at_source(server: &Server, folder: &str, how: &str, flag: &str) {
+    let mut imap = Imap::open(server);
+    imap.command(format!("SELECT \"{folder}\"").as_bytes(), true);
+    imap.command(format!("STORE 1:* {how} ({flag})").as_bytes(), true);
+}
+
+#[test]
+fn what_an_interruption_and_a_later_change_leave_is_put_right() {
+    let Some(tools) = stalwart::server_tools("direct_later") else {
+        return;
+    };
+    let accounts = 2;
+    let world = World::new(
+        Server::start_with_teams(&tools, accounts - 1),
+        specs(14, accounts, 0),
+    );
+    let before = read_source(&world.server);
+    let w = work(&world.specs, &before, accounts);
+    let mut unnamed = w.clone();
+    unnamed.accounts[0].name = String::new();
+    let jmap = Jmap::open(&world.server);
+    let want = expected(&world.specs);
+    let cut = Cut::new(&world.server);
+    let through = format!("http://127.0.0.1:{}", cut.port);
+
+    // The answer of the first import is lost, the server can no longer say what changed since, and what had
+    // arrived is moved before the run goes on.
+    cut.import.store(true, Ordering::SeqCst);
+    let (_, first) = world.run(&through, "lost", &unnamed);
+    assert!(first.is_err());
+    let mut moved = 0;
+    for n in 0..accounts {
+        let account = jmap.account(n);
+        let ids = jmap.emails(&account);
+        if ids.is_empty() {
+            continue;
+        }
+        let made = jmap.call(
+            "Mailbox/set",
+            json!({"accountId": account, "create": {"m": {"name": "Moved"}}}),
+        );
+        let folder = made["created"]["m"]["id"].as_str().unwrap().to_owned();
+        for id in &ids {
+            jmap.call("Email/set", json!({"accountId": account, "update": {id: {"mailboxIds": {folder.as_str(): true}}}}));
+            moved += 1;
+        }
+    }
+    assert!(moved > 0);
+    cut.plan(usize::MAX, false);
+    cut.forgot.store(true, Ordering::SeqCst);
+    let (summary, second) = world.run(&through, "lost", &unnamed);
+    second.unwrap();
+    assert_eq!(summary.adopted, moved, "{summary:?}");
+    assert_eq!(summary.arrived, 14, "{summary:?}");
+    assert_eq!(jmap.everything(accounts).values().sum::<usize>(), 14);
+    let proof = world.proof("lost", &unnamed);
+    assert!(proof.ok(), "{proof:?}");
+    assert_eq!(proof.misplaced, moved);
+
+    // A source that numbers its messages anew brings nothing twice.
+    let mut renumbered = unnamed.clone();
+    for item in &mut renumbered.messages {
+        item.message += 1000;
+    }
+    let (summary, done) = world.run(&through, "lost", &renumbered);
+    done.unwrap();
+    assert_eq!((summary.imported, summary.adopted), (0, 14), "{summary:?}");
+    assert_eq!(jmap.everything(accounts).values().sum::<usize>(), 14);
+
+    // Flags that change at the source are carried over; what the owner did at the target stays.
+    jmap.empty(accounts);
+    let (_, done) = world.run(&through, "flags", &w);
+    done.unwrap();
+    assert_eq!(jmap.everything(accounts), want);
+    let account = jmap.account(0);
+    for id in jmap.emails(&account) {
+        jmap.call(
+            "Email/set",
+            json!({"accountId": account, "update": {id: {"keywords/owners": true}}}),
+        );
+    }
+    flag_at_source(&world.server, "INBOX", "+FLAGS", "\\Flagged");
+    flag_at_source(&world.server, "INBOX", "-FLAGS", "\\Seen");
+    let after = read_source(&world.server);
+    let mut now = w.clone();
+    for (item, m) in now.messages.iter_mut().zip(&after) {
+        item.flags = m.flags.clone();
+    }
+    let proof = world.proof("flags", &now);
+    assert!(!proof.ok() && proof.flags_differ > 0, "{proof:?}");
+    let (summary, done) = world.run(&through, "flags", &now);
+    done.unwrap();
+    assert_eq!(summary.flags_carried, proof.flags_differ, "{summary:?}");
+    assert_eq!(summary.imported, 0);
+    let proof = world.proof("flags", &now);
+    assert!(proof.ok(), "{proof:?}");
+    let changed = now
+        .messages
+        .iter()
+        .zip(&w.messages)
+        .filter(|(a, b)| a.flags != b.flags);
+    for (item, _) in changed {
+        let flagged = item.flags.contains("\\Flagged");
+        assert!(flagged, "{}", item.flags);
+    }
+    let lines = jmap.everything(accounts);
+    let owners = lines
+        .iter()
+        .filter(|(l, _)| l.contains("owners"))
+        .map(|(_, n)| n)
+        .sum::<usize>();
+    assert_eq!(owners, jmap.emails(&account).len());
+}
+
+#[test]
+fn a_blob_id_stays_when_a_conversation_is_joined_and_between_identical_messages() {
+    let Some(tools) = stalwart::server_tools("direct_blob") else {
+        return;
+    };
+    let server = Server::start(&tools);
+    let jmap = Jmap::open(&server);
+    let account = jmap.account(0);
+    let made = jmap.call(
+        "Mailbox/set",
+        json!({"accountId": account, "create": {"m": {"name": "Talk"}}}),
+    );
+    let folder = made["created"]["m"]["id"].as_str().unwrap().to_owned();
+    let message = |id: &str, more: &str| {
+        format!(
+            "Message-ID: <{id}@example.org>\r\n{more}From: a@example.org\r\nSubject: talk\r\n\r\nbody {id}\r\n"
+        )
+    };
+    let import = |raw: &str| -> String {
+        let url = format!("{}/jmap/upload/{account}/", jmap.url);
+        let up: Value = ureq::post(url)
+            .header("Authorization", &jmap.auth)
+            .header("Content-Type", "message/rfc822")
+            .send(raw.as_bytes())
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        let got = jmap.call("Email/import", json!({"accountId": account, "emails": {"e": {"blobId": up["blobId"], "mailboxIds": {folder.as_str(): true}}}}));
+        got["created"]["e"]["blobId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{got}"))
+            .to_owned()
+    };
+    let blobs = || -> Vec<String> {
+        let got = jmap.call(
+            "Email/get",
+            json!({"accountId": account, "ids": jmap.emails(&account), "properties": ["blobId"]}),
+        );
+        let mut blobs: Vec<String> = got["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["blobId"].as_str().unwrap().to_owned())
+            .collect();
+        blobs.sort();
+        blobs
+    };
+    let mut answered = vec![
+        import(&message("one", "")),
+        import(&message("two", "")),
+        import(&message("twin", "")),
+        import(&message("twin", "")),
+        import(&message("twin", "")),
+    ];
+    answered.push(import(&message(
+        "joins",
+        "References: <one@example.org> <two@example.org>\r\n",
+    )));
+    answered.sort();
+    let mut distinct = answered.clone();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 6, "identical messages share a blob id");
+    // The server regroups after the import.
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(blobs(), answered);
 }
