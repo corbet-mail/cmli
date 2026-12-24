@@ -14,8 +14,8 @@ around it that makes a mailbox move safe to run once and safe to repeat:
 |---|---|---|
 | `survey` | Reads the source without touching it and reports what an import would bring: messages, bytes, unread, folders or labels, messages without a `Message-ID`, repeated ids, messages over the target's size limit. Headers and sizes only, no bodies, no writes. What it learns about every message goes into a local inventory file. It continues where an interrupted run stopped. | available |
 | `report` | Reads the inventory file (no network) and prints tables: who writes, to which addresses (plus parts included), how much is mail from lists or machines, whom the owner ever wrote to, per year and per label. | available |
-| `sort` | Applies the owner's sorting table to the inventory (no network): every message gets one recorded outcome, an address of the target account (its plus part is a folder), a special folder, left where it is, or review. `--dry-run` shows the effect and writes nothing. | available |
-| `run` | Drives the import (source into a local archive) and the export (archive into the target account) for one job. A rerun converges instead of duplicating; `--dry-run` plans without writing to the target. | available |
+| `sort` | Shows what the owner's sorting table would do with the inventory (no network): where every message goes, an address of the target account (its plus part is a folder), a special folder, left where it is, or review. Writes nothing: `run` and `place` sort by themselves right before they act. | available |
+| `run` | Without a `[sorting]` table: the import (source into a local archive) and the export (archive into the target account). With one: survey, sort, and import each kept message straight into its account and folder. A rerun converges instead of duplicating; `--dry-run` writes nothing to the target. | available |
 | `extract` | Gets the messages out of what a mail program left on disk (Apple Mail's `.emlx` files, an Outlook for Mac `.olm` archive, a tree of `.eml` files, the newer Outlook for Mac's cache, a `.pst` file) into one `.eml` file per message, one mbox and a checksum manifest. Reads local files only. | available |
 | `carve` | Finds each domain in any binary file, as ASCII and as UTF-16LE, and writes one JSON line per hit with its offset and context. Reads and writes local files only. | available |
 | `dedupe` | Merges mbox files into one without repeated messages. Reads and writes local files only. | available |
@@ -58,7 +58,7 @@ path = "/var/tmp/cmli/person.sqlite"
 [inventory]                       # where the survey keeps what it learns about every message
 path = "/var/tmp/cmli/person.inventory.sqlite"
 
-[sorting]                         # needed by `sort` only
+[sorting]                         # optional for `run` and `verify`; needed by `sort` and `place`
 table = "/etc/cmli/sorting.toml"
 addresses = ["person@example.net"]  # the addresses that name the target account (aliases, no plus part)
 max_mailboxes = 250                 # optional: warn above this many folders; default [limits] max_mailboxes
@@ -68,7 +68,7 @@ max_message_size = 26214400
 max_mailboxes = 250
 ```
 
-`[target]` and `[archive]` are needed by `run`, `verify` and `empty` only; a job that is used for the survey
+`[target]` is needed by `run`, `verify` and `empty` only, `[archive]` by those three on a job without `[sorting]`; a job that is used for the survey
 and the report needs `[source]` and `[inventory]`; `sort` needs `[inventory]` and `[sorting]`.
 
 ## The sorting table and `sort`
@@ -203,11 +203,9 @@ characters) or with more than 10 levels, a top folder that is the name of a fold
 (`inbox`, `sent`, `trash` and the like), two folders at any level that differ only by case, a date that is not `YYYY-MM-DD`, an unknown key. An error names the line and never quotes the
 text.
 
-`sort --dry-run` prints one table with a row per table row (messages, size, first and last date, where it goes),
+`sort` prints one table with a row per table row (messages, size, first and last date, where it goes),
 the folders the kept mail needs, the senders behind each row and warnings: rows that match nothing, rows hidden
-behind an earlier row, the target's folder and size limits, and the messages waiting in review. Without
-`--dry-run` the same decision is recorded in the inventory, one outcome per message, together with the hash of the
-table; the next `sort` replaces the outcomes in one transaction.
+behind an earlier row, the target's folder and size limits, and the messages waiting in review. It writes nothing; `run` and `place` record their own decision, one outcome per message together with the hash of the table, right before they act.
 
 Mail in a folder the job leaves out (`skip_roles`, `include`, `exclude`) and mail flagged `\Deleted` is not
 brought, whatever the table says.
@@ -390,7 +388,7 @@ addresses = ["order@example.net"]
 ```
 
 The address of a `to` picks the account. An address listed for two accounts or for none is refused when the
-table is read. `run` and `verify` work on one account only.
+table is read.
 
 A message that goes to another account is copied there (`Email/copy`, the original is not destroyed by it),
 the copy is read back and compared in size, SHA-256, keywords, received date and folder, and only then is the
@@ -407,30 +405,25 @@ account. A server that asks to slow down (429, `rateLimit`, `overQuota`) is wait
 
 ## A sorted run
 
-A job with a `[sorting]` table runs on the sorter's outcomes instead of copying the whole account:
+A job with a `[sorting]` table needs no archive and no engine. `run` surveys what is new at the source, sorts,
+and then imports each kept message straight into the account and folder the table names (JMAP upload and
+`Email/import`, through the `cmll` library). Nothing is written at the source, which is read with `BODY.PEEK`
+from folders opened read-only.
 
-1. **Fetch.** Only the messages whose outcome is an address or a special folder are read from the source, once,
-   with `BODY.PEEK`, from folders opened read-only (`EXAMINE`), in commands of at most 200 messages or 8 MiB. Each
-   is written into the staging tree (`[archive] staging`, by default the archive's path with `.maildir`
-   added) and recorded in the inventory with its SHA-256. The run refuses a folder whose UIDVALIDITY changed since
-   the survey, and counts a kept message that the source no longer has as vanished instead of asking again.
-   A run that is stopped (the provider's wall ends it with status 75) goes on with what is missing; a file that is
-   missing or cut short is fetched again; nothing is fetched twice.
-2. **Import.** The engine reads the staging tree, a Maildir++ tree: the inbox is the tree's own `cur/`, every other
-   folder a directory `.name`, a folder path `a+b` the directory `.a.b`. A dot inside a plus part is written
-   `&AC4-` so that it is one folder name and not a level of the hierarchy, and every name is in modified UTF-7. The special folders carry the engine's own names
-   (`Sent`, `Drafts`, `Archive`, `Trash`, `Junk`), which it maps to the target's special folders. A file is named
-   after the arrival time (the engine reads it as the message's date), the place at the source and the flags
-   (`S` read, `R` answered, `F` flagged, `D` draft, `P` forwarded); `\Deleted` is not carried over.
-3. **Export.** The engine's export into the target, as for any other run. Imported mail does not pass through the
-   target's delivery rules.
+* A message is proven when the server's SHA-256 of what arrived equals that of the bytes read. It is recorded
+  by its blob id, which stays when it is moved or joins a conversation.
+* The same command goes on where it was stopped, at any step. An upload or import whose answer was lost is
+  looked up by content among what the account names as changed, so nothing arrives twice. A provider's limit
+  at the source ends the run with status 75.
+* Keywords are taken when the body is read. A later change of read, answered, flagged, draft or forwarded at
+  the source is carried over by the next run as a difference, so the owner's own changes at the target stay.
+* A message deleted at the target that the source still has is brought again.
+* A message the table now sends elsewhere is not moved by `run`; it says how many, and `place` moves them.
+* A message larger than the target takes stays at the source and is counted.
 
-`run --dry-run` shows what is left to fetch (messages, size, source folders, staging directories) and writes
-nothing, opens no connection and starts nothing. `run` refuses when the inventory holds no outcomes, when they
-were made with another version of the table, when the survey did not finish a folder, or when messages were added
-by a later survey and not sorted yet. The staging tree is never emptied by this tool; its path must not change
-between runs because the engine records it. A sorted run reads an IMAP source; Takeout and Maildir sources are
-not supported by it yet.
+`run --dry-run` surveys and sorts, then shows per account what is still to bring: messages, bytes, the largest
+one, folders there and to be made against the account's limit. It writes nothing to the target. A sorted run
+reads an IMAP source; Takeout and Maildir sources are not supported by it yet.
 
 ## What `run` does and does not do
 
@@ -469,19 +462,18 @@ verification needs a target with an ordinary certificate.
 
 ### After a sorted run
 
-`verify` on a job with a `[sorting]` table accounts for every message of the inventory, and does not read the
-source (what was fetched is what the recorded digest covers; `empty` looks at the live source itself):
+`verify` on a job with a `[sorting]` table surveys and sorts again, then asks every target account anew; what
+the import remembers is not enough. A message is listed in the receipt only when the target holds its content
+now, one copy for each source message, in the folder the table names (another folder is reported and does not
+block; only in trash or spam blocks).
 
-| Outcome | What verify says |
-|---|---|
-| Kept (an address or a special folder) | Proven when the staged file still has the digest recorded at the fetch (read from disk again), the archive holds the same content, and the target holds the same content (the server computes the digest) **in the folder the outcome names**. Content at the target in another folder is reported as misplaced and blocks. Identical messages need as many copies as there are wanted. |
-| Left at the source | Counted. Nothing was copied. |
-| In review | Counted. Nothing was copied. |
-| Kept, but gone from the source when asked for | Counted as vanished; it does not block, because the source no longer has it. |
-| Fetched earlier, no longer kept by the table | Counted; the message stays where the earlier run put it. |
-| No outcome | Blocks: run `sort` again. |
-
-When everything kept is proven a receipt is written, listing exactly the proven messages, for `empty`.
+* Every message any run of this job ever brought is asked for, also one the source no longer lists (because
+  `empty` moved it to the trash, for instance). One that the target no longer holds blocks, and is named by
+  number.
+* Keywords that differ from what was carried over block: run again.
+* What is left at the source, in review, gone before it was read, or too large is counted and not listed.
+* The receipt is rebuilt whole by every check, or removed. It lists each source folder once, under one
+  UIDVALIDITY, with the size the source states, and for Gmail the `X-GM-MSGID` of every message.
 
 ## What `empty` does
 
