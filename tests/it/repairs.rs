@@ -270,6 +270,54 @@ fn a_journal_without_its_last_newline_and_a_move_after_an_undo() {
     assert_eq!(count(&own)["shops"], 1);
 }
 
+#[test]
+fn what_the_owner_puts_back_stays_also_after_a_run_that_was_cut_off() {
+    let Some(tools) =
+        stalwart::tools("what_the_owner_puts_back_stays_also_after_a_run_that_was_cut_off")
+    else {
+        return;
+    };
+    let server = Server::start(&tools);
+    let dir = TempDir::new("back");
+    let new = server.new_account();
+    let own = client(&server.http_url(), &new.user, &new.password, &dir);
+    let all: Vec<_> = (0..3)
+        .map(|i| message(&format!("b{i}@example.org"), "s", ""))
+        .collect();
+    put(&server, "INBOX", &all);
+    own.create_mailbox("shops", None, None).unwrap();
+    let url = server.http_url();
+    let job = job(
+        &dir,
+        &url,
+        &new.user,
+        &new.password,
+        "shops",
+        &["INBOX", "shops"],
+    );
+    assert_eq!(placed(&job).moved, 3);
+    // cut off before the line that says the batch is done
+    let journal = place::default_journal(&job).unwrap();
+    let text = std::fs::read_to_string(&journal).unwrap();
+    let kept: String = text
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("{\"moved\""))
+        .collect();
+    assert_ne!(kept, text);
+    std::fs::write(&journal, kept).unwrap();
+    assert_eq!(placed(&job).moved, 0);
+
+    server.move_first(&new, "shops", "INBOX");
+    let shown = place_run(&job, None).1;
+    let (done, text) = place_run(&job, Some(&phrase(&shown)));
+    let done = done.unwrap().unwrap();
+    assert_eq!((done.moved, done.put_back), (0, 1), "{text}");
+    assert_eq!(count(&own)["Inbox"], 1, "{text}");
+    // a way back ends the chain: everything moves again
+    undone(&job);
+    assert_eq!(placed(&job).moved, 3);
+}
+
 /// A small account in memory: folders, and emails with the folders they are in.
 #[derive(Default)]
 struct Account {

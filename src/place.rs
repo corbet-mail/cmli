@@ -11,6 +11,8 @@
 //!   those folders are taken away from them;
 //! * every run surveys what is new and sorts before it plans; the phrase belongs to the job and the table, not
 //!   to the list of messages, so new mail and a restart need no new one and a changed table does;
+//! * a message the owner took back from where it was put stays there: a line in the journal says which moves
+//!   are done;
 //! * a message is followed by the id of its content when the server gives it another id;
 //! * a message whose folders changed since the survey is left alone and counted;
 //! * at the end every message handled is looked for again, and the run fails when one is in no folder;
@@ -84,6 +86,8 @@ pub struct Done {
     pub folders_created: u64,
     /// The other account holds the same email elsewhere already: the original stays.
     pub held: u64,
+    /// The owner had taken it back from where `place` had put it: left alone.
+    pub put_back: u64,
 }
 
 /// One message and the folders it goes from and to.
@@ -93,6 +97,17 @@ struct Move {
     blob: String,
     from: Folders,
     to: Folders,
+}
+
+impl Move {
+    /// What the journal names the message by.
+    fn key(&self) -> &str {
+        if self.blob.is_empty() {
+            &self.id
+        } else {
+            &self.blob
+        }
+    }
 }
 
 /// Where an outcome sends a message.
@@ -276,6 +291,7 @@ fn apply(
     opts: &mut Options,
     done: &mut Done,
     renamed: &mut dyn FnMut(&[Move]) -> Result<()>,
+    moved: &mut dyn FnMut(Vec<String>) -> Result<()>,
     arrived: &mut Vec<Expected>,
 ) -> Result<()> {
     let size = opts.batch.unwrap_or(usize::MAX).min(client.batch()).max(1);
@@ -286,7 +302,17 @@ fn apply(
         loop {
             attempt += 1;
             let ids: Vec<String> = chunk.iter().map(|m| m.id.clone()).collect();
-            let (state, now) = read(client, &ids)?;
+            let (state, mut now) = read(client, &ids)?;
+            // a message that was in no folder: the folders are listed again right before it is filed
+            if chunk.iter().any(|m| m.from.is_empty()) {
+                let there: BTreeSet<String> =
+                    client.mailboxes()?.into_iter().map(|m| m.id).collect();
+                for m in chunk.iter().filter(|m| m.from.is_empty()) {
+                    if let Some(folders) = now.get_mut(&m.id) {
+                        folders.retain(|f| there.contains(f));
+                    }
+                }
+            }
             // another id now: found again by its content
             if chunk.iter().any(|m| !now.contains_key(&m.id)) && attempt < ATTEMPTS {
                 let index = match &index {
@@ -349,6 +375,23 @@ fn apply(
                         blob: m.blob.clone(),
                     });
                 }
+            }
+            // read back, and only then written down as done
+            let sent: Vec<&Move> = chunk
+                .iter()
+                .filter(|m| updated.changed.contains(&m.id))
+                .collect();
+            let ids: Vec<String> = sent.iter().map(|m| m.id.clone()).collect();
+            let back = read(client, &ids)?.1;
+            let done_now: Vec<String> = sent
+                .iter()
+                .filter(|m| back.get(&m.id) == Some(&m.to))
+                .copied()
+                .chain(there.iter().copied())
+                .map(|m| m.key().to_owned())
+                .collect();
+            if !done_now.is_empty() {
+                moved(done_now)?;
             }
             done.moved += updated.changed.len() as u64;
             done.in_place += in_place;
@@ -461,12 +504,24 @@ struct Ended {
     ended: Vec<String>,
 }
 
+/// The line that follows a batch once it was read back: these moves are done. Only a move that is done counts
+/// as taken back by the owner when the message is found elsewhere later.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Moved {
+    moved: Vec<String>,
+}
+
 /// A journal as it was read.
 struct Journal {
     head: Head,
     entries: Vec<Entry>,
     /// Messages whose chain has ended and that were not moved since.
     ended: BTreeSet<String>,
+    /// Per message: where `place` last moved it, as far as that is known to be done.
+    placed: BTreeMap<String, Folders>,
+    /// Per message: the folders of its last entry that has no line saying it is done.
+    open: BTreeMap<String, Folders>,
     /// The lines about transfers into other accounts.
     steps: Vec<Step>,
     /// Lines that are not a whole entry. One per interrupted writing is normal: a line that was cut off moved
@@ -499,6 +554,8 @@ fn read_journal(path: &Path) -> Result<Option<Journal>> {
         head,
         entries: Vec::new(),
         ended: BTreeSet::new(),
+        placed: BTreeMap::new(),
+        open: BTreeMap::new(),
         steps: Vec::new(),
         unread: 0,
     };
@@ -506,9 +563,22 @@ fn read_journal(path: &Path) -> Result<Option<Journal>> {
         // a line that parses whole counts also without its newline: a cut object never does
         if let Ok(mut entry) = serde_json::from_str::<Entry>(line) {
             entry.fresh = journal.ended.remove(entry.key());
+            journal
+                .open
+                .insert(entry.key().to_owned(), entry.after.clone());
             journal.entries.push(entry);
         } else if let Ok(end) = serde_json::from_str::<Ended>(line) {
+            for key in &end.ended {
+                journal.placed.remove(key);
+                journal.open.remove(key);
+            }
             journal.ended.extend(end.ended);
+        } else if let Ok(done) = serde_json::from_str::<Moved>(line) {
+            for key in done.moved {
+                if let Some(after) = journal.open.remove(&key) {
+                    journal.placed.insert(key, after);
+                }
+            }
         } else if let Ok(step) = serde_json::from_str(line) {
             journal.steps.push(step);
         } else {
@@ -875,16 +945,26 @@ pub fn run(
         url: url.clone(),
         account: account_name.clone(),
     };
-    let mut transfers = match read_journal(&journal)? {
+    let (mut transfers, mut placed, unsettled) = match read_journal(&journal)? {
         Some(j) if j.head.url != head.url || j.head.account != head.account => {
             return Err(Error::Refused(format!(
                 "the journal {} belongs to another account",
                 journal.display()
             )));
         }
-        Some(j) => transfer::replay(j.steps),
-        None => BTreeMap::new(),
+        Some(j) => (transfer::replay(j.steps), j.placed, j.open),
+        None => Default::default(),
     };
+    // a batch that was cut off between the move and its line: what lies where it was to go is done
+    let mut settled: Vec<String> = Vec::new();
+    if !unsettled.is_empty() {
+        for (key, folders) in lying(&store)? {
+            if unsettled.get(&key) == Some(&folders) {
+                placed.insert(key.clone(), folders);
+                settled.push(key);
+            }
+        }
+    }
     // every account the table may file into is in the session, used by this plan or not
     let names: Vec<&str> = table
         .accounts()
@@ -914,7 +994,12 @@ pub fn run(
     let mut done = Done::default();
     let (mut outside, mut elsewhere) = (0u64, 0u64);
     let mut arrived: Vec<Expected> = Vec::new();
-    // what the inventory alone says has to move: the same after an interruption, so the phrase is too
+    // messages that went to another account: one that is here again was brought back
+    let sent_away: BTreeSet<String> = carried_over(&transfers)
+        .iter()
+        .filter(|t| !t.intent.blob.is_empty())
+        .map(|t| t.intent.blob.clone())
+        .collect();
     let mut planned: Vec<Planned> = Vec::new();
     for o in outcomes {
         // one that is in no folder goes where the table says
@@ -962,6 +1047,12 @@ pub fn run(
                 blob: o.blob,
             });
         } else {
+            // the owner took it from where `place` had put it: their choice stands
+            let key = if o.blob.is_empty() { &o.id } else { &o.blob };
+            if placed.get(key).is_some_and(|to| *to != o.before) || sent_away.contains(key) {
+                done.put_back += 1;
+                continue;
+            }
             planned.push(Planned {
                 blob: o.blob,
                 id: o.id,
@@ -1137,6 +1228,13 @@ pub fn run(
         done.changed,
         done.gone
     )?;
+    if done.put_back > 0 {
+        writeln!(
+            out,
+            "{} were taken back by hand after `place` had moved them: left alone",
+            done.put_back
+        )?;
+    }
     if elsewhere > 0 {
         writeln!(
             out,
@@ -1158,6 +1256,10 @@ pub fn run(
     }
     if !confirmed(confirm, &phrase, out)? {
         return Ok(None);
+    }
+
+    if !settled.is_empty() {
+        append(&journal, &head, &[json_line(&Moved { moved: settled })?])?;
     }
 
     // the folders first
@@ -1267,6 +1369,7 @@ pub fn run(
             &mut opts,
             &mut done,
             &mut |other| write_journal(&journal, &head, entries(other)),
+            &mut |moved| append(&journal, &head, &[json_line(&Moved { moved })?]),
             &mut within,
         )?;
         arrived.extend(within.into_iter().map(|e| Expected {
@@ -1278,6 +1381,29 @@ pub fn run(
     not_moved(failed, done.moved)?;
     check_arrived(&accounts, &arrived)?;
     Ok(Some(done))
+}
+
+/// Where the last survey found each message: (what the journal names it by, its folders).
+fn lying(store: &Store) -> Result<Vec<(String, Folders)>> {
+    let sql = |e: rusqlite::Error| Error::Io(format!("the inventory: {e}"));
+    let mut st = store
+        .db()
+        .prepare("SELECT COALESCE(NULLIF(blob, ''), id), mailboxes FROM jmap")
+        .map_err(sql)?;
+    let rows = st
+        .query_map([], |r| {
+            let folders: String = r.get(1)?;
+            Ok((
+                r.get(0)?,
+                folders
+                    .split(',')
+                    .filter(|f| !f.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            ))
+        })
+        .map_err(sql)?;
+    rows.collect::<std::result::Result<_, _>>().map_err(sql)
 }
 
 /// The folders to go back to. One that is still there is taken by its id, also when it was renamed; one that
@@ -1564,6 +1690,7 @@ pub fn undo(
         &mut moves,
         &mut opts,
         &mut done,
+        &mut |_| Ok(()),
         &mut |_| Ok(()),
         &mut within,
     )?;

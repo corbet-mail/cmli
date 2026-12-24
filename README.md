@@ -359,6 +359,9 @@ cmli place  --job account.toml --confirm "place mail of person (1f0c9a2b7d4e)"
 * The server can give a message another id (when a reply joins two conversations); it is found again by the
   id of its content. A message whose folders are no longer what was read is left alone and counted. Each change carries the
   state it was read at (`ifInState`), and every moved message is read back.
+* A message that `place` moved and the owner took back by hand stays where they put it and is counted, also
+  one that had gone to another account. The journal notes each batch as done once it was read back; a batch cut
+  off before that is settled at the next run by where the messages lie. `--undo` ends this for what it moves.
 * At the end every message handled is looked for again: the run fails when one is in no folder.
 * Before anything moves, the journal holds every move (id, folders before, folders after), readable by its owner
   only. A run that was interrupted is finished by the same command with the same phrase.
