@@ -37,6 +37,7 @@ pub mod secret;
 pub mod sorting;
 pub mod stage;
 pub mod survey;
+mod transfer;
 pub mod utf7;
 pub mod verify;
 pub mod verify_sorted;

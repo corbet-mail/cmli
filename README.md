@@ -108,7 +108,7 @@ Every row names exactly one destination:
 |---|---|
 | `to = "base+tag@domain"` | An address of the target account. The base must be one of `[sorting] addresses`. The plus part becomes a folder named exactly as written (the target's own delivery rule files `base+tag` mail the same way); without a plus part the mail goes to the inbox. |
 | `to = "base+a+b+c@domain"` | A folder path: folder `a`, in it `b`, in it `c`. Parents are created. At most 10 levels, none empty. |
-| `role = "sent"`, `"drafts"`, `"archive"`, `"trash"`, `"junk"` | The target's special folder of that role. |
+| `role = "sent"`, `"drafts"`, `"archive"`, `"trash"`, `"junk"` | The target's special folder of that role. With several accounts, `account = "name"` on the row says whose; without it, the account the message is in. |
 | `leave = true` | Not kept: nothing is downloaded and nothing is written; the message stays at the source. |
 | `review = true` | Undecided: nothing is imported until the table is changed. |
 
@@ -144,6 +144,29 @@ a row, and neither is one whose service name would be a top folder the target ke
 every derived folder with its count and the sender domains that share it, so that a wrong merge is visible; a
 derived name that differs only by case from another folder is refused.
 
+### Groups of services and rare senders
+
+```toml
+[groups]
+shop = ["shop", "market"]           # service names, listed in [services] or derived from the sender domain
+
+[[row]]
+name = "shops"
+to = "order+{service}@example.net"
+when = { group = "shop" }
+```
+
+A service belongs to one group at most. When a table has groups, the dry run lists the services that are in
+none, most messages first. In the job file,
+
+```toml
+[sorting]
+rare = { below = 5, name = "various" }
+```
+
+gives every derived service with fewer than five messages in the inventory the shared name. Services that
+`[services]` or `[groups]` name keep their own. The count is taken once over the whole inventory and shown.
+
 Conditions (`when`) all have to hold; a list holds when any entry matches. Text is matched case-blind, `*` stands
 for any run of characters and `?` for one. When a row has several ways to qualify, `when` can also be a list of
 condition tables: the row takes a message that meets all conditions of at least one of them.
@@ -167,6 +190,8 @@ when = [{ recipient = "old@example.org" }, { label = "old@example.org" }]
 | `in_his_conversation` | The message belongs to a conversation the owner took part in |
 | `before`, `after` | The date the mail arrived (`YYYY-MM-DD`; `after` is inclusive, `before` exclusive) |
 | `larger_than` | The size in bytes |
+| `group` | The sender's service is in this group of `[groups]` |
+| `not` | A table of conditions (or a list of tables): the row passes over a message that meets all conditions of one of them, as in `not = { from = ["info@*", "noreply@*"] }` |
 
 The table is checked when it is read, before anything else: a `to` base that is not an address of the target
 account, a plus part with a level that cannot be a folder name (empty, `/`, a control character, over 255
@@ -294,6 +319,18 @@ the headers of new messages only, updates the folders of the known ones and drop
 holds; an interrupted survey goes on the same way. `sort` works on such an inventory as on any other. `run`,
 `verify` and `empty` do not apply.
 
+Mail that was imported into one folder has lost the labels it had. The inventory of that import still holds them:
+
+```toml
+[source]
+facts_from = "/var/tmp/cmli/person.first-import.sqlite"
+```
+
+`survey` then looks every message up there, by the digest of its content where that inventory has one, else by
+Message-ID, size and date. A match gives the message its old labels (for `label`), `sent` and conversation;
+`folder` keeps meaning the folders of the account. It prints how many matched, did not, and were ambiguous.
+More than one old message that fits is ambiguous and not used.
+
 ## `place`: sorting mail where it is
 
 ```toml
@@ -318,7 +355,7 @@ cmli place  --job account.toml --confirm "place 812 messages of person (1f0c9a2b
   that differs only by case from a wanted one stops the run.
 * Only messages that were in or below a folder of `from` at the survey are touched. They are taken out of those
   folders and put into the new one; folders outside `from` that they are also in stay.
-* A message is moved by setting its folders (`Email/set`). Nothing is destroyed, no flag changes, and folders
+* Within the account a message is moved by setting its folders (`Email/set`): nothing is destroyed, no flag changes, and folders
   left empty stay.
 * A message whose folders are no longer what the survey saw is left alone and counted. Each change carries the
   state it was read at (`ifInState`), and every moved message is read back.
@@ -328,8 +365,40 @@ cmli place  --job account.toml --confirm "place 812 messages of person (1f0c9a2b
   message that is still where `place` put it goes back into the folders it was in before (before the first move,
   when `place` moved it more than once in a row). Folders that `place` created stay. Journal lines that cannot be read
   are counted in the plan and in the summary (one cut line per interrupted run is normal).
-* One job, one account: `to` takes only addresses of `[sorting] addresses`. After a `place` or an undo, survey
-  again before the next `sort`.
+* After a `place` or an undo, survey again before the next `sort`.
+
+### Filing into other accounts of the same server
+
+```toml
+[sorting]
+table = "/etc/cmli/sorting.toml"
+max_mailboxes = 250
+
+[[sorting.account]]                  # instead of `addresses`
+account = "person"                   # its name in the JMAP session
+addresses = ["person@example.net"]
+
+[[sorting.account]]
+account = "order@example.net"
+addresses = ["order@example.net"]
+# max_mailboxes = 500
+```
+
+The address of a `to` picks the account. An address listed for two accounts or for none is refused when the
+table is read. `run` and `verify` work on one account only.
+
+A message that goes to another account is copied there (`Email/copy`, the original is not destroyed by it),
+the copy is read back and compared in size, SHA-256, keywords, received date and folder, and only then is the
+original removed, and only while its folders and keywords are still the ones journaled. At every moment the
+message has a verified copy. The journal holds the intention before the copy and the new id after it, so that
+the same command finishes an interrupted run and finds a copy that was made and not yet written down. When the
+other account holds the same message already in the target folder, that one is taken as the copy; anywhere else
+the original stays and is counted. `--undo` brings the message back the same way and removes the copy last.
+
+The plan shows per account the folders that exist, those to be created against the account's limit, messages
+and bytes. Nothing moves when an account is missing from the session or read only, or when the login may not
+add mail or create the folders there. A message that is also in a folder outside `from` is not taken to another
+account. A server that asks to slow down (429, `rateLimit`, `overQuota`) is waited for, up to 75 minutes.
 
 ## A sorted run
 
@@ -446,7 +515,8 @@ Forwarding of new mail from the old address is a setting of the old provider, no
   engine does, so a survey and a run reach the source the same way.
 * cmli keeps every message. It deletes nothing at the source unless `empty` is
   run, and nothing at the target, ever.
-* `place` changes which folders a message of an account is in, and nothing else.
+* Within one account `place` changes which folders a message is in, and nothing else. Between accounts it
+  removes a message only after its copy has been read back and compared.
 
 ## Exit status
 
@@ -476,6 +546,9 @@ environment, and say so and pass without running when one is missing:
 | `CMLI_TEST_VANDELAY` | the Vandelay engine |
 | `CMLI_TEST_STALWART` | the Stalwart server |
 | `CMLI_TEST_STALWART_CLI` | the Stalwart command line tool |
+
+`cargo test --release --test it scale -- --ignored --nocapture` times `sort` and the plan of `place` on an
+inventory of 146,265 messages.
 
 They show that an IMAP source and a Takeout tree arrive whole, that the target's own filing rules do not
 touch imported mail, that a rerun adds nothing, and that new mail at the source arrives in the next run.

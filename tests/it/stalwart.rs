@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 
 pub const DOMAIN: &str = "example.test";
 const ADMIN: &str = "admin:throwaway-admin-pw";
+/// The team accounts `new` is a member of.
+pub const TEAMS: [&str; 2] = ["shops", "social"];
 
 pub struct Tools {
     pub vandelay: PathBuf,
@@ -308,6 +310,68 @@ impl Server {
         command("a4", b"LOGOUT\r\n", false);
     }
 
+    /// Puts many messages into folders of an account on one IMAP session: `(folder, flags, date, message)`.
+    pub fn append_all(&self, who: &Account, messages: &[(String, String, String, Vec<u8>)]) {
+        let stream = TcpStream::connect(("127.0.0.1", self.imap)).expect("connect to IMAP");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut w = stream.try_clone().unwrap();
+        let mut r = BufReader::new(stream);
+        let mut line = String::new();
+        next_line(&mut r, &mut line);
+        let mut command = |tag: String, text: &[u8], must: bool| {
+            w.write_all(tag.as_bytes()).unwrap();
+            w.write_all(b" ").unwrap();
+            w.write_all(text).unwrap();
+            w.flush().unwrap();
+            loop {
+                next_line(&mut r, &mut line);
+                if let Some(rest) = line.strip_prefix(&format!("{tag} ")) {
+                    assert!(
+                        !must || rest.starts_with("OK"),
+                        "IMAP {tag} refused: {line}"
+                    );
+                    return;
+                }
+            }
+        };
+        command(
+            "l".into(),
+            format!("LOGIN \"{}\" \"{}\"\r\n", who.user, who.password).as_bytes(),
+            true,
+        );
+        let mut made = std::collections::BTreeSet::new();
+        for (i, (folder, flags, date, raw)) in messages.iter().enumerate() {
+            if made.insert(folder) {
+                command(
+                    format!("c{i}"),
+                    format!("CREATE \"{folder}\"\r\n").as_bytes(),
+                    false,
+                );
+            }
+            let mut text = format!(
+                "APPEND \"{folder}\" ({flags}) \"{date}\" {{{}+}}\r\n",
+                raw.len()
+            )
+            .into_bytes();
+            text.extend_from_slice(raw);
+            text.extend_from_slice(b"\r\n");
+            command(format!("a{i}"), &text, true);
+        }
+        command("z".into(), b"LOGOUT\r\n", false);
+    }
+
+    /// Moves everything in each folder into `to`, which is made.
+    pub fn move_all(&self, who: &Account, from: &[&str], to: &str) {
+        let mut commands = vec![format!("CREATE \"{to}\"\r\n")];
+        for folder in from {
+            commands.push(format!("SELECT \"{folder}\"\r\n"));
+            commands.push(format!("MOVE 1:* \"{to}\"\r\n"));
+        }
+        self.imap_session(who, &commands);
+    }
+
     /// Deletes the first message of a folder, to make the target lack something the source has.
     pub fn delete_first(&self, who: &Account, folder: &str) {
         self.imap_session(
@@ -511,9 +575,13 @@ fn plan(http: u16, imap: u16, smtp: u16, sieve: u16) -> String {
             "{{\"@type\":\"create\",\"object\":\"NetworkListener\",\"value\":{{\"{key}\":{{\"name\":\"{name}\",\"protocol\":\"{protocol}\",\"bind\":{{\"127.0.0.1:{port}\":true}},\"implicitTls\":false}}}}}}\n"
         )
     };
-    let account = |key: &str, pw: &str| {
+    // every account is made in one call, so that a user can name the teams it belongs to
+    let team = |key: &str| {
+        format!("\"{key}\":{{\"@type\":\"Group\",\"name\":\"{key}\",\"domainId\":\"#dom\"}}")
+    };
+    let user = |key: &str, pw: &str, teams: &str| {
         format!(
-            "{{\"@type\":\"create\",\"object\":\"Account\",\"value\":{{\"{key}\":{{\"@type\":\"User\",\"name\":\"{key}\",\"domainId\":\"#dom\",\"credentials\":{{\"0\":{{\"@type\":\"Password\",\"secret\":\"{pw}\"}}}}}}}}}}\n"
+            "\"{key}\":{{\"@type\":\"User\",\"name\":\"{key}\",\"domainId\":\"#dom\",\"memberGroupIds\":{{{teams}}},\"credentials\":{{\"0\":{{\"@type\":\"Password\",\"secret\":\"{pw}\"}}}}}}"
         )
     };
     let mut p = format!(
@@ -523,8 +591,17 @@ fn plan(http: u16, imap: u16, smtp: u16, sieve: u16) -> String {
     p += &listener("imap1", "imap", "imap", imap);
     p += &listener("smtp1", "smtp", "smtp", smtp);
     p += &listener("sieve1", "sieve", "manageSieve", sieve);
-    p += &account("old", "old-pw-0123456");
-    p += &account("new", "new-pw-0123456");
+    p += &format!(
+        "{{\"@type\":\"create\",\"object\":\"Account\",\"value\":{{{},{},{},{}}}}}\n",
+        team(TEAMS[0]),
+        team(TEAMS[1]),
+        user("old", "old-pw-0123456", ""),
+        user(
+            "new",
+            "new-pw-0123456",
+            &format!("\"#{}\":true,\"#{}\":true", TEAMS[0], TEAMS[1])
+        ),
+    );
     p += "{\"@type\":\"update\",\"object\":\"Imap\",\"value\":{\"allowPlainTextAuth\":true}}\n";
     // Mail from outside is accepted without a login on this listener, as on a real inbound port.
     p += "{\"@type\":\"update\",\"object\":\"MtaStageAuth\",\"value\":{\"require\":{\"else\":\"false\",\"match\":{}}}}\n";

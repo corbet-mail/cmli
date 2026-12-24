@@ -199,8 +199,8 @@ enum Command {
         confirm: Option<String>,
     },
     /// Carry the outcomes of `sort` out on a JMAP account: missing folders are created and messages moved into
-    /// them. Nothing is destroyed and no flag changes. It changes nothing unless it is given the confirmation
-    /// phrase it prints.
+    /// them; with several accounts, a message is copied into the other account, proven, and only then removed
+    /// from this one. No flag changes. It changes nothing unless it is given the confirmation phrase it prints.
     Place {
         /// The job file.
         #[arg(long, short, env = "CMLI_JOB")]

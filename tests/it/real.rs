@@ -1329,6 +1329,7 @@ fn place_finishes_after_an_interruption_and_leaves_alone_what_changed_meanwhile(
         cmli::place::Options {
             batch: Some(3),
             after_batch: Some(&mut stop),
+            step: None,
         },
     );
     assert!(stopped.is_err());

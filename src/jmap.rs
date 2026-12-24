@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 
 //! A small JMAP client: the account's mailboxes, emails and content digests. The only methods that change
-//! anything are the two `place` needs, creating a mailbox and setting which mailboxes an email is in.
+//! anything are those `place` needs: creating a mailbox, setting which mailboxes an email is in, copying an
+//! email into another account of the same session and destroying one that was copied.
+//!
+//! A server that asks to slow down (429, `rateLimit`, `overQuota`) is waited for, not treated as a failure.
 
 use crate::error::{Error, Result};
 use crate::secret::Secret;
@@ -21,6 +24,10 @@ pub struct TargetMailbox {
     pub name: String,
     pub parent: Option<String>,
     pub role: Option<String>,
+    /// What this login may do in the folder (`myRights`); true when the server says nothing.
+    pub may_add: bool,
+    pub may_remove: bool,
+    pub may_create_child: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -31,8 +38,70 @@ pub struct TargetEmail {
     pub mailboxes: Vec<String>,
 }
 
+/// How long to wait for a server that asks to slow down: doubling from `first` up to `longest`, until
+/// `total` has passed.
+#[derive(Debug, Clone, Copy)]
+pub struct Patience {
+    pub first: Duration,
+    pub longest: Duration,
+    pub total: Duration,
+}
+
+impl Default for Patience {
+    fn default() -> Patience {
+        // upload quotas are counted per hour
+        Patience {
+            first: Duration::from_secs(1),
+            longest: Duration::from_secs(60),
+            total: Duration::from_secs(75 * 60),
+        }
+    }
+}
+
+impl Patience {
+    /// Waits before the next try; false when the patience is used up.
+    fn wait(&self, delay: &mut Duration, waited: &mut Duration) -> bool {
+        if *waited >= self.total {
+            return false;
+        }
+        if delay.is_zero() {
+            *delay = self.first;
+        }
+        if *delay >= self.longest {
+            eprintln!(
+                "cmli: the server asks to slow down; waiting {} seconds",
+                delay.as_secs()
+            );
+        }
+        std::thread::sleep(*delay);
+        *waited += *delay;
+        *delay = (*delay * 2).min(self.longest);
+        true
+    }
+}
+
+/// Error types that say "not now" rather than "no".
+fn later(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some("rateLimit" | "overQuota" | "serverUnavailable" | "tooManyRequests")
+    )
+}
+
+/// An account as the session describes it.
+#[derive(Debug, Clone)]
+pub struct AccountInfo {
+    pub name: String,
+    pub id: String,
+    pub read_only: bool,
+    pub may_create_top: bool,
+}
+
+#[derive(Clone)]
 pub struct Client {
     agent: ureq::Agent,
+    accounts: Vec<AccountInfo>,
+    pub patience: Patience,
     auth: String,
     api_url: String,
     pub account_id: String,
@@ -71,38 +140,43 @@ impl Client {
         } else {
             base.to_owned()
         };
-        let mut resp = agent
-            .get(&session_url)
-            .header("Authorization", &auth)
-            .call()
-            .map_err(|e| {
-                target(format!(
-                    "the JMAP session could not be opened: {}",
-                    describe(&e)
-                ))
-            })?;
+        let patience = Patience::default();
+        let (mut delay, mut waited) = (Duration::ZERO, Duration::ZERO);
+        let mut resp = loop {
+            match agent
+                .get(&session_url)
+                .header("Authorization", &auth)
+                .call()
+            {
+                Ok(resp) => break resp,
+                Err(ureq::Error::StatusCode(429 | 503))
+                    if patience.wait(&mut delay, &mut waited) => {}
+                Err(e) => {
+                    return Err(target(format!(
+                        "the JMAP session could not be opened: {}",
+                        describe(&e)
+                    )));
+                }
+            }
+        };
         let session: Value = resp.body_mut().read_json().map_err(target)?;
         let api_url = session["apiUrl"]
             .as_str()
             .ok_or_else(|| target("the session names no apiUrl"))?
             .to_owned();
-        let accounts = session["accounts"]
+        let accounts: Vec<AccountInfo> = session["accounts"]
             .as_object()
-            .ok_or_else(|| target("the session lists no accounts"))?;
-        let account_id = accounts
+            .ok_or_else(|| target("the session lists no accounts"))?
             .iter()
-            .find(|(_, a)| a["name"].as_str() == Some(account_name))
-            .map(|(id, _)| id.clone())
-            .ok_or_else(|| {
-                let names: Vec<&str> = accounts
-                    .values()
-                    .filter_map(|a| a["name"].as_str())
-                    .collect();
-                target(format!(
-                    "the session has no account named {account_name}; it lists: {}",
-                    names.join(", ")
-                ))
-            })?;
+            .map(|(id, a)| AccountInfo {
+                id: id.clone(),
+                name: a["name"].as_str().unwrap_or_default().to_owned(),
+                read_only: a["isReadOnly"].as_bool().unwrap_or(false),
+                may_create_top: a["accountCapabilities"][MAIL]["mayCreateTopLevelMailbox"]
+                    .as_bool()
+                    .unwrap_or(true),
+            })
+            .collect();
         let caps = &session["capabilities"];
         let max_get = caps[CORE]["maxObjectsInGet"]
             .as_u64()
@@ -112,31 +186,207 @@ impl Client {
             .as_u64()
             .unwrap_or(256)
             .clamp(1, 256) as usize;
-        Ok(Client {
+        let client = Client {
             set_batch: max_set,
             agent,
+            accounts,
+            patience,
             auth,
             api_url,
-            account_id,
+            account_id: String::new(),
             has_blob: caps.get(BLOB).is_some(),
             batch: max_get,
-        })
+        };
+        client.for_account(account_name)
+    }
+
+    /// The same session, working on another of its accounts.
+    pub fn for_account(&self, account_name: &str) -> Result<Client> {
+        let found = self.account(account_name).ok_or_else(|| {
+            let names: Vec<&str> = self.accounts.iter().map(|a| a.name.as_str()).collect();
+            target(format!(
+                "the session has no account named {account_name}; it lists: {}",
+                names.join(", ")
+            ))
+        })?;
+        let mut client = self.clone();
+        client.account_id = found.id.clone();
+        Ok(client)
+    }
+
+    pub fn account(&self, name: &str) -> Option<&AccountInfo> {
+        self.accounts.iter().find(|a| a.name == name)
     }
 
     /// One request with a list of method calls; returns the responses in order, errors among them.
     fn send(&self, using: &[&str], calls: Value) -> Result<Vec<Value>> {
         let body = json!({ "using": using, "methodCalls": calls });
-        let mut resp = self
-            .agent
-            .post(&self.api_url)
-            .header("Authorization", &self.auth)
-            .send_json(&body)
-            .map_err(|e| target(format!("a JMAP request failed: {}", describe(&e))))?;
-        let v: Value = resp.body_mut().read_json().map_err(target)?;
-        let responses = v["methodResponses"]
-            .as_array()
-            .ok_or_else(|| target("the answer holds no methodResponses"))?;
-        Ok(responses.clone())
+        let (mut delay, mut waited) = (Duration::ZERO, Duration::ZERO);
+        loop {
+            let sent = self
+                .agent
+                .post(&self.api_url)
+                .header("Authorization", &self.auth)
+                .send_json(&body);
+            let mut resp = match sent {
+                Ok(resp) => resp,
+                Err(ureq::Error::StatusCode(429 | 503))
+                    if self.patience.wait(&mut delay, &mut waited) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(target(format!("a JMAP request failed: {}", describe(&e)))),
+            };
+            let v: Value = resp.body_mut().read_json().map_err(target)?;
+            let responses = v["methodResponses"]
+                .as_array()
+                .ok_or_else(|| target("the answer holds no methodResponses"))?;
+            // the first method was not carried out: the whole request can be sent again
+            if responses
+                .first()
+                .is_some_and(|r| r[0] == "error" && later(r[1]["type"].as_str()))
+                && self.patience.wait(&mut delay, &mut waited)
+            {
+                continue;
+            }
+            return Ok(responses.clone());
+        }
+    }
+
+    /// Copies emails of `from` into this account, each with the given folders, keywords and date. One entry per
+    /// request comes back: the new id, or the reason it was not copied. Those the server puts off are sent again.
+    ///
+    /// A server can answer `alreadyExists` with the id of an email it has removed a moment ago and not yet
+    /// forgotten (seen with a busy server); such an answer is a "not now" like the others.
+    pub fn copy(&self, from: &Client, emails: &[CopyRequest]) -> Result<Vec<Copied>> {
+        let mut out: Vec<Option<Copied>> = emails.iter().map(|_| None).collect();
+        let (mut delay, mut waited) = (Duration::ZERO, Duration::ZERO);
+        // forgetting takes moments, not the hour an upload quota takes
+        let mut forgetting = self.patience;
+        forgetting.total = forgetting.total.min(Duration::from_secs(10 * 60));
+        forgetting.longest = forgetting.longest.min(Duration::from_secs(10));
+        loop {
+            let create: serde_json::Map<String, Value> = emails
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| out[*i].is_none())
+                .map(|(i, e)| {
+                    let set = |items: &BTreeSet<String>| -> serde_json::Map<String, Value> {
+                        items
+                            .iter()
+                            .map(|x| (x.clone(), Value::Bool(true)))
+                            .collect()
+                    };
+                    (
+                        format!("k{i}"),
+                        json!({
+                            "id": e.id,
+                            "mailboxIds": set(e.mailboxes),
+                            "keywords": set(e.keywords),
+                            "receivedAt": e.received
+                        }),
+                    )
+                })
+                .collect();
+            let r = self.call(
+                &[CORE, MAIL],
+                json!([["Email/copy", {"fromAccountId": from.account_id, "accountId": self.account_id, "create": create}, "c"]]),
+            )?;
+            let mut put_off = false;
+            let mut stale = false;
+            let named: Vec<String> = emails
+                .iter()
+                .enumerate()
+                .filter_map(|(i, _)| {
+                    let why = &r[0][1]["notCreated"][format!("k{i}")];
+                    why["existingId"].as_str().map(str::to_owned)
+                })
+                .collect();
+            let there: HashSet<String> = if named.is_empty() {
+                HashSet::new()
+            } else {
+                let (_, list) = self.emails_by_id(&named, &["id"])?;
+                list.iter()
+                    .filter_map(|e| e["id"].as_str().map(str::to_owned))
+                    .collect()
+            };
+            for (i, slot) in out.iter_mut().enumerate() {
+                if slot.is_some() {
+                    continue;
+                }
+                let key = format!("k{i}");
+                if let Some(id) = r[0][1]["created"][&key]["id"].as_str() {
+                    *slot = Some(Copied::New(id.to_owned()));
+                    continue;
+                }
+                let why = &r[0][1]["notCreated"][&key];
+                match why["type"].as_str() {
+                    kind if later(kind) => put_off = true,
+                    Some("alreadyExists") => {
+                        let existing = why["existingId"].as_str().unwrap_or_default();
+                        if there.contains(existing) {
+                            *slot = Some(Copied::Exists(existing.to_owned()));
+                        } else {
+                            stale = true;
+                        }
+                    }
+                    kind => {
+                        *slot = Some(Copied::Refused(
+                            kind.unwrap_or("no reason given").to_owned(),
+                        ))
+                    }
+                }
+            }
+            let patience = if put_off { &self.patience } else { &forgetting };
+            if !(put_off || stale) || !patience.wait(&mut delay, &mut waited) {
+                break;
+            }
+        }
+        Ok(out
+            .into_iter()
+            .map(|c| c.unwrap_or_else(|| Copied::Refused("put off for too long".into())))
+            .collect())
+    }
+
+    /// Destroys emails, provided the account's emails are still at `state`. Returns the ids destroyed, or none
+    /// at all when the state has moved on.
+    pub fn destroy(&self, ids: &[String], state: &str) -> Result<Option<Vec<String>>> {
+        let (mut delay, mut waited) = (Duration::ZERO, Duration::ZERO);
+        loop {
+            let r = self.send(
+                &[CORE, MAIL],
+                json!([["Email/set", {"accountId": self.account_id, "ifInState": state, "destroy": ids}, "d"]]),
+            )?;
+            if r[0][0] == "error" {
+                if r[0][1]["type"] == "stateMismatch" {
+                    return Ok(None);
+                }
+                return Err(target(format!(
+                    "the server refused a JMAP call: {}",
+                    r[0][1]["type"].as_str().unwrap_or("error")
+                )));
+            }
+            let destroyed: Vec<String> = r[0][1]["destroyed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let put_off = r[0][1]["notDestroyed"]
+                .as_object()
+                .is_some_and(|m| m.values().any(|w| later(w["type"].as_str())));
+            // the state has moved with what was destroyed: the caller reads again and asks for the rest
+            if put_off && destroyed.is_empty() && self.patience.wait(&mut delay, &mut waited) {
+                continue;
+            }
+            return Ok(Some(destroyed));
+        }
+    }
+
+    /// The ids of the emails in one folder.
+    pub fn emails_in(&self, mailbox: &str) -> Result<Vec<String>> {
+        self.query_paged(Some(mailbox), self.batch, &mut |_| Ok(()))
     }
 
     /// The same, where an error among the responses ends the command.
@@ -223,7 +473,7 @@ impl Client {
     pub fn mailboxes(&self) -> Result<Vec<TargetMailbox>> {
         let r = self.call(
             &[CORE, MAIL],
-            json!([["Mailbox/get", {"accountId": self.account_id, "properties": ["id", "name", "parentId", "role"]}, "m"]]),
+            json!([["Mailbox/get", {"accountId": self.account_id, "properties": ["id", "name", "parentId", "role", "myRights"]}, "m"]]),
         )?;
         Ok(r[0][1]["list"]
             .as_array()
@@ -234,6 +484,9 @@ impl Client {
                         name: m["name"].as_str().unwrap_or_default().to_owned(),
                         parent: m["parentId"].as_str().map(str::to_owned),
                         role: m["role"].as_str().map(str::to_owned),
+                        may_add: m["myRights"]["mayAddItems"].as_bool().unwrap_or(true),
+                        may_remove: m["myRights"]["mayRemoveItems"].as_bool().unwrap_or(true),
+                        may_create_child: m["myRights"]["mayCreateChild"].as_bool().unwrap_or(true),
                     })
                     .collect()
             })
@@ -302,6 +555,15 @@ impl Client {
         page: usize,
         each: &mut dyn FnMut(&[String]) -> Result<()>,
     ) -> Result<Vec<String>> {
+        self.query_paged(None, page, each)
+    }
+
+    fn query_paged(
+        &self,
+        mailbox: Option<&str>,
+        page: usize,
+        each: &mut dyn FnMut(&[String]) -> Result<()>,
+    ) -> Result<Vec<String>> {
         let mut out: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
         loop {
@@ -310,6 +572,9 @@ impl Client {
                 "sort": [{"property": "receivedAt", "isAscending": true}],
                 "limit": page.max(1)
             });
+            if let Some(mailbox) = mailbox {
+                query["filter"] = json!({ "inMailbox": mailbox });
+            }
             match out.last() {
                 Some(last) => {
                     query["anchor"] = json!(last);
@@ -397,6 +662,24 @@ impl Client {
         }
         Ok(out)
     }
+}
+
+/// One email to copy.
+pub struct CopyRequest<'a> {
+    pub id: &'a str,
+    pub mailboxes: &'a BTreeSet<String>,
+    pub keywords: &'a BTreeSet<String>,
+    pub received: &'a str,
+}
+
+/// What became of one request to copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Copied {
+    New(String),
+    /// The account holds this email already, under this id.
+    Exists(String),
+    /// The server's word for why not.
+    Refused(String),
 }
 
 /// An error in words that name the status, never the request (which carries the login).
