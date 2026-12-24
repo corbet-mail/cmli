@@ -447,7 +447,7 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
         receipt.write(&path)?;
         report.receipt = Some(path.display().to_string());
     } else {
-        Receipt::discard(&path);
+        Receipt::discard(&path)?;
     }
     Ok(report)
 }

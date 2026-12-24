@@ -94,8 +94,14 @@ impl Receipt {
     }
 
     /// Removes a receipt that no longer describes the truth. Only a file this tool wrote is touched.
-    pub fn discard(path: &Path) {
-        let _ = std::fs::remove_file(path);
+    pub fn discard(path: &Path) -> Result<()> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::Io(format!(
+                "an older receipt could not be removed from {}: {e}",
+                path.display()
+            ))),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -135,7 +141,7 @@ mod tests {
         r.write(&path).unwrap();
         assert_eq!(Receipt::read(&path).unwrap(), r);
         assert_eq!(r.total(), 2);
-        Receipt::discard(&path);
+        Receipt::discard(&path).unwrap();
         assert!(Receipt::read(&path).is_err());
         let _ = std::fs::remove_dir(&dir);
     }
@@ -149,7 +155,7 @@ mod tests {
         r.version = 99;
         r.write(&path).unwrap();
         assert!(matches!(Receipt::read(&path), Err(Error::Refused(_))));
-        Receipt::discard(&path);
+        Receipt::discard(&path).unwrap();
         let _ = std::fs::remove_dir(&dir);
     }
 }

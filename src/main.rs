@@ -303,6 +303,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Survey { job, json } => {
             let job = Job::load(&job)?;
+            let _lock = job.lock()?;
             let s = survey::run(&job)?;
             if json {
                 println!(
@@ -365,6 +366,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Verify { job, json } => {
             let job = Job::load(&job)?;
+            let _lock = job.lock()?;
             let opts = cmli::imap::Options {
                 allow_cleartext: job.source.allow_cleartext,
                 ..cmli::imap::Options::default()
@@ -394,6 +396,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             confirm,
         } => {
             let job = Job::load(&job)?;
+            let _lock = job.lock()?;
             let opts = cmli::imap::Options {
                 allow_cleartext: job.source.allow_cleartext,
                 ..cmli::imap::Options::default()
@@ -417,6 +420,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Place { job, confirm, undo } => {
             let job = Job::load(&job)?;
+            let _lock = job.lock()?;
             let out = &mut std::io::stdout();
             let options = place::Options::default();
             match undo {
@@ -427,6 +431,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Run { job, dry_run } => {
             let job = Job::load(&job)?;
+            let _lock = job.lock()?;
             if job.sorting.is_some() && job.source.kind != SourceKind::Jmap {
                 let opts = cmli::imap::Options {
                     allow_cleartext: job.source.allow_cleartext,

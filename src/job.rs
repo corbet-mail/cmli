@@ -390,6 +390,25 @@ impl Job {
         })
     }
 
+    /// Held for as long as a command works on the inventory: two at once would bring messages twice. The system
+    /// lets go of it when the program ends, however it ends.
+    pub fn lock(&self) -> Result<Option<std::fs::File>> {
+        let Some(path) = &self.inventory.path else {
+            return Ok(None);
+        };
+        let mut name = path.clone().into_os_string();
+        name.push(".lock");
+        let failed = |e: std::io::Error| Error::Io(format!("the lock beside the inventory: {e}"));
+        let file = std::fs::File::create(&name).map_err(failed)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err(Error::Refused(
+                "another cmli is working on this job; wait until it has ended".into(),
+            )),
+            Err(std::fs::TryLockError::Error(e)) => Err(failed(e)),
+        }
+    }
+
     pub fn receipt_path(&self) -> Result<PathBuf> {
         match &self.receipt.path {
             Some(path) => Ok(path.clone()),

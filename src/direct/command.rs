@@ -240,7 +240,7 @@ fn folders(
 pub fn verify(job: &Job, opts: Options) -> Result<Report> {
     let path = job.receipt_path()?;
     // An older receipt does not outlive a check that does not succeed.
-    Receipt::discard(&path);
+    Receipt::discard(&path)?;
     let (store, _, work, _) = sorted(job, opts, false)?;
     let proof = super::verify(job, &store, &work)?;
     let mut out = as_report(&proof, &work);
