@@ -13,12 +13,16 @@
 //! * the child can never prompt (its input is closed);
 //! * everything the child prints is shown with the job's secrets masked.
 
+use crate::archive::{self, Archive};
 use crate::error::{Error, Result};
 use crate::imap::client::{Refusal, classify};
 use crate::inventory::Store;
 use crate::job::{Job, SourceKind};
+use crate::limits;
 use crate::secret::Secret;
 use crate::sorting::Table;
+use crate::survey;
+use crate::verify;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -352,6 +356,9 @@ pub struct RunReport {
     pub skipped: Vec<String>,
     /// Things the person running it should know.
     pub notes: Vec<String>,
+    /// Messages too big for the target, when its limit is known: in a dry run the source's, after an export
+    /// the ones left out of it.
+    pub too_large: Option<u64>,
 }
 
 /// Runs the job: the import, then the export. Both are safe to repeat; a rerun converges.
@@ -383,6 +390,9 @@ pub fn run(job: &Job, opts: &RunOptions, out: &mut dyn Write) -> Result<RunRepor
     judge(&import, &execute(&import, &secrets, out)?)?;
     report.imported = true;
 
+    if opts.dry_run {
+        note_limit(job, &mut report, |max| source_over(job, max))?;
+    }
     if opts.dry_run && !archive_existed {
         // A dry run copies nothing into the archive, so there is nothing yet to plan an export from.
         report.skipped.push(
@@ -392,10 +402,123 @@ pub fn run(job: &Job, opts: &RunOptions, out: &mut dyn Write) -> Result<RunRepor
         return Ok(report);
     }
     let _ = writeln!(out, "export: {}", export.display());
-    judge(&export, &execute(&export, &secrets, out)?)?;
-    report.exported = true;
+    export_step(job, &export, &secrets, opts, &mut report, out)?;
     Ok(report)
 }
+
+/// In a dry run: how many source messages are larger than the target accepts.
+fn note_limit(
+    job: &Job,
+    report: &mut RunReport,
+    count: impl FnOnce(u64) -> Result<u64>,
+) -> Result<()> {
+    let limit = limits::of(job)?;
+    if let Some(why) = &limit.unasked {
+        report.notes.push(format!(
+            "the target could not be asked for its largest message ({why})"
+        ));
+    }
+    if let Some(max) = limit.effective() {
+        let n = count(max)?;
+        report.too_large = Some(n);
+        report.notes.push(format!(
+            "{n} messages are larger than the {max} bytes the target accepts: they will not be imported or emptied"
+        ));
+    }
+    Ok(())
+}
+
+/// The messages of an unsorted source that are larger than `max`.
+fn source_over(job: &Job, max: u64) -> Result<u64> {
+    let mut n = 0u64;
+    let root = job.source.path.as_deref().unwrap_or(Path::new("."));
+    match job.source.kind {
+        SourceKind::Imap => {
+            let opts = crate::imap::Options {
+                allow_cleartext: job.source.allow_cleartext,
+                ..crate::imap::Options::default()
+            };
+            n = verify::list_imap(job, opts)?
+                .iter()
+                .filter(|m| !m.deleted && m.size > max)
+                .count() as u64;
+        }
+        SourceKind::Takeout => {
+            let mut files = Vec::new();
+            survey::walk_tree(root, &mut files)?;
+            for p in files.iter().filter(|p| {
+                p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mbox"))
+            }) {
+                let f = std::fs::File::open(p)?;
+                crate::mbox::scan(BufReader::new(f), &mut |m| n += u64::from(m.size > max))?;
+            }
+        }
+        // a sorted job or an account that is at the target already never gets here
+        SourceKind::Jmap => {}
+        SourceKind::Maildir => {
+            for f in crate::maildir::folders(root)? {
+                crate::maildir::messages(&f.path, &mut |m| n += u64::from(m.size > max))?;
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// Runs the export and accounts for the messages that were too big for the target. The engine skips those
+/// itself; should a target turn one down in other words, the engine ends as partly failed, and that is
+/// accepted only when every failure it recorded is a message above the limit.
+fn export_step(
+    job: &Job,
+    export: &Invocation,
+    secrets: &[&str],
+    opts: &RunOptions,
+    report: &mut RunReport,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let outcome = execute(export, secrets, out)?;
+    if opts.dry_run {
+        judge(export, &outcome)?;
+        report.exported = true;
+        return Ok(());
+    }
+    let declared = job.limits.max_message_size;
+    let path = &job.archive()?.path;
+    // The counting must never turn a good export into a failure: an archive it cannot read gives no count.
+    let held = Archive::open(path).ok();
+    let mut over: std::collections::HashSet<i64> = held
+        .as_ref()
+        .map(verify::refused_for_size)
+        .unwrap_or_default();
+    // The target is asked for its own limit only when a failure has to be explained.
+    let mut limit = declared;
+    if outcome.status == PARTIAL && !outcome.wall {
+        limit = limits::of(job)?.effective();
+        let failed = archive::export_failures(path).unwrap_or_default();
+        let all_too_big = !failed.is_empty()
+            && failed.iter().all(|(kind, local)| {
+                kind.eq_ignore_ascii_case("email")
+                    && held
+                        .as_ref()
+                        .and_then(|a| a.emails.get(local))
+                        .is_some_and(|e| limit.is_some_and(|max| e.size > max))
+            });
+        if !all_too_big {
+            judge(export, &outcome)?;
+        }
+        over.extend(failed.iter().map(|(_, local)| *local));
+    } else {
+        judge(export, &outcome)?;
+    }
+    report.exported = true;
+    if limit.is_some() || !over.is_empty() {
+        report.too_large = Some(over.len() as u64);
+    }
+    Ok(())
+}
+
+/// The engine's status when some objects failed.
+const PARTIAL: i32 = 5;
 
 /// The outcomes in the inventory must be the ones this table gives, over a survey that was read to the end.
 pub(crate) fn check_outcomes(store: &Store, table: &Table) -> Result<()> {

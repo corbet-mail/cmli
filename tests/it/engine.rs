@@ -15,7 +15,7 @@ const TARGET_SECRET: &str = "target-secret-value";
 fn job(dir: &TempDir, program: &Path) -> Job {
     let target_pw = dir.write("target.pw", format!("{TARGET_SECRET}\n"));
     let text = format!(
-        "[source]\nkind = \"takeout\"\npath = \"{}\"\n\n[target]\nurl = \"https://mail.example.net\"\nuser = \"admin%person\"\npassword = \"file:{}\"\naccount = \"person\"\n\n[archive]\npath = \"{}\"\n\n[engine]\nprogram = \"{}\"\n",
+        "[source]\nkind = \"takeout\"\npath = \"{}\"\n\n[target]\nurl = \"http://127.0.0.1:9\"\nuser = \"admin%person\"\npassword = \"file:{}\"\naccount = \"person\"\n\n[archive]\npath = \"{}\"\n\n[engine]\nprogram = \"{}\"\n",
         dir.path().join("takeout").display(),
         target_pw.display(),
         dir.path().join("archive.sqlite").display(),
@@ -59,7 +59,7 @@ fn a_run_imports_then_exports_and_each_step_gets_only_its_own_password() {
         "a takeout import needs no password"
     );
     assert!(
-        lines[2].starts_with("export --url https://mail.example.net "),
+        lines[2].starts_with("export --url http://127.0.0.1:9 "),
         "{log}"
     );
     assert!(
@@ -188,7 +188,7 @@ fn the_command_runs_the_job_and_does_not_pass_on_its_own_credentials() {
     let job_file = dir.write(
         "job.toml",
         format!(
-            "[source]\nkind = \"takeout\"\npath = \"{}\"\n\n[target]\nurl = \"https://mail.example.net\"\nuser = \"admin%person\"\npassword = \"{}\"\naccount = \"person\"\n\n[archive]\npath = \"{}\"\n\n[engine]\nprogram = \"{}\"\n",
+            "[source]\nkind = \"takeout\"\npath = \"{}\"\n\n[target]\nurl = \"http://127.0.0.1:9\"\nuser = \"admin%person\"\npassword = \"{}\"\naccount = \"person\"\n\n[archive]\npath = \"{}\"\n\n[engine]\nprogram = \"{}\"\n",
             dir.path().join("takeout").display(),
             format_args!("file:{}", dir.path().join("target.pw").display()),
             j.archive.as_ref().unwrap().path.display(),

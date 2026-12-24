@@ -1,0 +1,263 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! Messages the target will not take: counted in a dry run, in an export and by `verify`, which leaves them
+//! out of the receipt. The target is a stand-in JMAP server, the archive is written here as the engine
+//! writes it.
+
+use crate::fake_imap::{Fake, State, folder, msg};
+use crate::support::{TempDir, message};
+use base64::Engine as _;
+use cmli::engine::{self, RunOptions};
+use cmli::imap::Options;
+use cmli::job::Job;
+use cmli::receipt::Receipt;
+use cmli::verify;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::time::Duration;
+
+/// A JMAP server holding `messages` in the inbox and advertising `max_upload`.
+fn jmap(max_upload: u64, messages: Vec<Vec<u8>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let url = base.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut out = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut head = String::new();
+                if reader.read_line(&mut head).unwrap_or(0) == 0 {
+                    break;
+                }
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let answer = if head.starts_with("GET") {
+                    json!({
+                        "apiUrl": format!("{url}/api"),
+                        "accounts": {"a": {"name": "person"}},
+                        "capabilities": {
+                            "urn:ietf:params:jmap:core": {"maxSizeUpload": max_upload},
+                            "urn:ietf:params:jmap:blob": {}
+                        }
+                    })
+                } else {
+                    respond(&serde_json::from_slice(&body).unwrap(), &messages)
+                };
+                let text = answer.to_string();
+                write!(
+                    out,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                    text.len()
+                )
+                .unwrap();
+            }
+        }
+    });
+    base
+}
+
+fn respond(request: &Value, messages: &[Vec<u8>]) -> Value {
+    let ids: Vec<String> = (0..messages.len()).map(|i| i.to_string()).collect();
+    let responses: Vec<Value> = request["methodCalls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| {
+            let name = call[0].as_str().unwrap();
+            let result = match name {
+                "Mailbox/get" => json!({"list": [{"id": "in", "name": "Inbox", "role": "inbox"}]}),
+                "Email/query" => json!({"ids": ids}),
+                "Email/get" => json!({"list": messages.iter().enumerate().map(|(i, m)| json!({
+                    "id": i.to_string(), "blobId": i.to_string(), "size": m.len(),
+                    "mailboxIds": {"in": true}
+                })).collect::<Vec<_>>()}),
+                _ => json!({"list": call[1]["ids"].as_array().unwrap().iter().map(|id| {
+                    let i: usize = id.as_str().unwrap().parse().unwrap();
+                    json!({"id": id, "digest:sha-256": base64::engine::general_purpose::STANDARD
+                        .encode(Sha256::digest(&messages[i]))})
+                }).collect::<Vec<_>>()}),
+            };
+            json!([name, result, call[2]])
+        })
+        .collect();
+    json!({ "methodResponses": responses })
+}
+
+/// The engine's archive: message `uid` of INBOX for each entry.
+fn archive(path: &std::path::Path, messages: &[Vec<u8>]) {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE mailboxes(id INTEGER PRIMARY KEY, name TEXT, parent_id INTEGER, role TEXT);
+         CREATE TABLE blobs(id INTEGER PRIMARY KEY, data BLOB);
+         CREATE TABLE emails(id INTEGER PRIMARY KEY, mailbox_ids TEXT, blob_id INTEGER);
+         CREATE TABLE sync_id_imap(type_name TEXT, folder TEXT, uidvalidity INTEGER, uid INTEGER, local_id INTEGER);
+         CREATE TABLE export_refused(type_name TEXT, local_id INTEGER, reason TEXT);
+         CREATE TABLE export_retry(type_name TEXT, local_id INTEGER);
+         INSERT INTO mailboxes VALUES(1, 'INBOX', NULL, 'inbox');",
+    )
+    .unwrap();
+    for (i, m) in messages.iter().enumerate() {
+        let id = i as i64 + 1;
+        db.execute("INSERT INTO blobs VALUES(?1, ?2)", params![id, m])
+            .unwrap();
+        db.execute("INSERT INTO emails VALUES(?1, '[1]', ?1)", [id])
+            .unwrap();
+        db.execute(
+            "INSERT INTO sync_id_imap VALUES('email', 'INBOX', 1000, ?1, ?1)",
+            [id],
+        )
+        .unwrap();
+    }
+}
+
+struct Case {
+    dir: TempDir,
+    fake: Fake,
+    messages: Vec<Vec<u8>>,
+}
+
+/// Three messages in INBOX: a small one, one above 300 bytes, and a small one the target turns down.
+fn case() -> Case {
+    let messages = vec![
+        message("a@x", "a", "body"),
+        message("b@x", "b", &"long ".repeat(100)),
+        message("c@x", "c", "body"),
+    ];
+    let fake = Fake::start(State {
+        gmail: false,
+        user: "user".into(),
+        password: "pw".into(),
+        folders: vec![folder(
+            "INBOX",
+            &[],
+            messages
+                .iter()
+                .enumerate()
+                .map(|(i, m)| msg(i as u64 + 1, &[], m.clone()))
+                .collect(),
+        )],
+        ..State::default()
+    });
+    Case {
+        dir: TempDir::new("large"),
+        fake,
+        messages,
+    }
+}
+
+fn job(c: &Case, target: &str, declared: Option<u64>, engine: &str) -> Job {
+    let pw = c.dir.write("pw", "pw");
+    let limits = declared.map_or(String::new(), |n| {
+        format!("[limits]\nmax_message_size = {n}\n")
+    });
+    let text = format!(
+        "[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\n\n[target]\nurl = \"{target}\"\nuser = \"admin\"\npassword = \"file:{}\"\naccount = \"person\"\n\n[archive]\npath = \"{}\"\n\n[engine]\nprogram = \"{engine}\"\n{limits}",
+        c.fake.url(),
+        pw.display(),
+        pw.display(),
+        c.dir.path().join("archive.sqlite").display()
+    );
+    Job::parse(&text, "test").unwrap()
+}
+
+#[test]
+fn verify_counts_them_and_leaves_them_out_of_the_receipt() {
+    let c = case();
+    archive(&c.dir.path().join("archive.sqlite"), &c.messages);
+    Connection::open(c.dir.path().join("archive.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT INTO export_refused VALUES('Email', 3, 'overSize')",
+            [],
+        )
+        .unwrap();
+    // The session's own limit counts when the job declares none, and the smaller of the two when it does.
+    for (advertised, declared) in [(300, None), (100_000, Some(300))] {
+        let target = jmap(advertised, vec![c.messages[0].clone()]);
+        let j = job(&c, &target, declared, "true");
+        let report = verify::run(
+            &j,
+            Options {
+                allow_cleartext: true,
+                retry_base: Duration::from_millis(1),
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert!(report.ok(), "{:?}", report.problems);
+        assert_eq!(
+            (report.too_large, report.expected, report.verified),
+            (2, 1, 1)
+        );
+        assert!(verify::render(&report).contains("2: larger than the target accepts"));
+        let r = Receipt::read(&j.receipt_path().unwrap()).unwrap();
+        assert_eq!(r.folders[0].messages.len(), 1);
+        assert_eq!(r.folders[0].messages[0].0, 1);
+        assert_eq!((r.too_large, r.target_limit), (2, Some(300)));
+    }
+}
+
+#[test]
+fn a_dry_run_names_how_many_there_are() {
+    let c = case();
+    let target = jmap(300, Vec::new());
+    let engine = c.dir.executable("engine", "#!/bin/sh\nexit 0\n");
+    let j = job(&c, &target, None, &engine.display().to_string());
+    let report = engine::run(&j, &RunOptions { dry_run: true }, &mut Vec::new()).unwrap();
+    assert_eq!(report.too_large, Some(1), "{:?}", report.notes);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.starts_with("1 messages are larger")),
+        "{:?}",
+        report.notes
+    );
+}
+
+/// The engine is a stand-in whose export ends partly failed, with `failures` recorded in the archive.
+fn export_that_fails(failures: &[i64]) -> (cmli::error::Result<engine::RunReport>, Case) {
+    let c = case();
+    archive(&c.dir.path().join("archive.sqlite"), &c.messages);
+    let db = Connection::open(c.dir.path().join("archive.sqlite")).unwrap();
+    for id in failures {
+        db.execute("INSERT INTO export_retry VALUES('Email', ?1)", [id])
+            .unwrap();
+    }
+    let target = jmap(300, Vec::new());
+    let program = c.dir.executable(
+        "engine",
+        "#!/bin/sh\n[ \"$1\" = export ] && exit 5\nexit 0\n",
+    );
+    let j = job(&c, &target, None, &program.display().to_string());
+    (engine::run(&j, &RunOptions::default(), &mut Vec::new()), c)
+}
+
+#[test]
+fn a_run_that_failed_only_on_messages_too_big_counts_them_instead() {
+    let (report, _c) = export_that_fails(&[2]);
+    let report = report.unwrap();
+    assert!(report.exported);
+    assert_eq!(report.too_large, Some(1));
+    // Any other failure still ends the run.
+    for failures in [&[2, 3][..], &[]] {
+        let (report, _c) = export_that_fails(failures);
+        assert!(report.is_err(), "{failures:?}");
+    }
+}

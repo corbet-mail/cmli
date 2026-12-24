@@ -14,6 +14,7 @@ use crate::error::{Error, Result};
 use crate::imap::{self, Connection};
 use crate::jmap::{Client, TargetMailbox};
 use crate::job::{Job, SourceKind};
+use crate::limits;
 use crate::receipt::{self, Receipt};
 use crate::survey;
 use serde::Serialize;
@@ -29,6 +30,8 @@ pub struct SourceMsg {
     pub message_id: Option<String>,
     /// Flagged `\Deleted` at the source: the engine does not import these.
     pub deleted: bool,
+    /// Gmail's `X-GM-MSGID`.
+    pub gm_msgid: Option<u64>,
 }
 
 /// One message at the target: its content hash and the mailboxes it is in (as role or path keys).
@@ -69,6 +72,8 @@ pub struct Report {
     pub lost: u64,
     /// A sorted run: too large for the target; not imported and not in the receipt.
     pub too_large: u64,
+    /// The largest message the target accepts, when one is known.
+    pub target_limit: Option<u64>,
     pub archive_emails: u64,
     pub target_emails: u64,
     /// The first problems, in words.
@@ -245,6 +250,41 @@ pub fn compare(
     (report, proven)
 }
 
+/// The archived messages the engine recorded as refused for their size.
+pub(crate) fn refused_for_size(archive: &Archive) -> HashSet<i64> {
+    archive
+        .refused
+        .iter()
+        .filter(|r| r.reason == limits::OVER_SIZE)
+        .map(|r| r.local_id)
+        .collect()
+}
+
+/// Takes out of the listing every message that is too big for the target: larger than its limit, or refused
+/// by it for its size and not there. Returns how many; they are neither expected nor ever proven.
+fn take_too_large(
+    source: &mut Vec<SourceMsg>,
+    archive: &Archive,
+    target: &[TargetItem],
+    limit: Option<u64>,
+) -> u64 {
+    let refused = refused_for_size(archive);
+    let held: HashSet<[u8; 32]> = target.iter().map(|t| t.sha256).collect();
+    let before = source.len();
+    source.retain(|m| {
+        if m.deleted {
+            return true;
+        }
+        let local = archive.imap.get(&(m.folder.clone(), m.uidvalidity, m.uid));
+        let archived = local.and_then(|l| archive.emails.get(l));
+        let over = limit.is_some_and(|max| m.size > max || archived.is_some_and(|e| e.size > max));
+        let turned_away = local.is_some_and(|l| refused.contains(l))
+            && archived.is_some_and(|e| !held.contains(&e.sha256));
+        !(over || turned_away)
+    });
+    (before - source.len()) as u64
+}
+
 /// Lists the source's messages the import reads, with their folder identity.
 pub fn list_imap(job: &Job, opts: imap::Options) -> Result<Vec<SourceMsg>> {
     let s = &job.source;
@@ -272,6 +312,7 @@ pub fn list_imap(job: &Job, opts: imap::Options) -> Result<Vec<SourceMsg>> {
                     size: m.size,
                     message_id: m.message_id.clone(),
                     deleted: m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")),
+                    gm_msgid: m.gm_msgid.as_deref().and_then(|v| v.parse().ok()),
                 });
             })?;
         }
@@ -319,7 +360,10 @@ pub fn receipt_path(job: &Job) -> Result<std::path::PathBuf> {
 }
 
 /// The proven messages as the receipt lists them: by source folder and UIDVALIDITY.
-fn by_folder(proven: Vec<(String, u64, u64, u64)>) -> Vec<receipt::Folder> {
+fn by_folder(
+    proven: Vec<(String, u64, u64, u64)>,
+    gm: &HashMap<(String, u64), u64>,
+) -> Vec<receipt::Folder> {
     let mut grouped: BTreeMap<(String, u64), Vec<(u64, u64)>> = BTreeMap::new();
     for (f, v, uid, size) in proven {
         grouped.entry((f, v)).or_default().push((uid, size));
@@ -328,11 +372,15 @@ fn by_folder(proven: Vec<(String, u64, u64, u64)>) -> Vec<receipt::Folder> {
         .into_iter()
         .map(|((name, uidvalidity), mut messages)| {
             messages.sort_unstable();
+            let gm_msgids = messages
+                .iter()
+                .filter_map(|(uid, _)| Some((*uid, *gm.get(&(name.clone(), *uid))?)))
+                .collect();
             receipt::Folder {
                 name,
                 uidvalidity,
                 messages,
-                gm_msgids: Default::default(),
+                gm_msgids,
             }
         })
         .collect()
@@ -353,6 +401,7 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
     let path = receipt_path(job)?;
     let mut report;
     let mut folders: Vec<receipt::Folder> = Vec::new();
+    let limit = limits::of(job)?.required()?;
     match job.source.kind {
         SourceKind::Jmap => {
             return Err(Error::Config(
@@ -360,17 +409,24 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
             ));
         }
         SourceKind::Imap => {
-            let source = list_imap(job, opts)?;
+            let mut source = list_imap(job, opts)?;
             let target = read_target(job, &archive)?;
+            let too_large = take_too_large(&mut source, &archive, &target, limit);
+            let gm = source
+                .iter()
+                .filter_map(|m| Some(((m.folder.clone(), m.uid), m.gm_msgid?)))
+                .collect();
             let (r, proven) = compare(&source, &archive, &target);
             report = r;
             report.source = "imap".into();
-            folders = by_folder(proven);
+            report.too_large = too_large;
+            folders = by_folder(proven, &gm);
         }
         SourceKind::Takeout | SourceKind::Maildir => {
-            report = verify_local(job, &archive)?;
+            report = verify_local(job, &archive, limit)?;
         }
     }
+    report.target_limit = limit;
     if report.ok() && job.source.kind == SourceKind::Imap {
         let receipt = Receipt {
             version: receipt::VERSION,
@@ -384,8 +440,8 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
                 who: target.account.clone(),
             },
             folders,
-            target_limit: None,
-            too_large: 0,
+            target_limit: limit,
+            too_large: report.too_large,
         };
         receipt.write(&path)?;
         report.receipt = Some(path.display().to_string());
@@ -397,7 +453,7 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
 
 /// A takeout or maildir source: every message the tree holds is in the archive (by Message-ID and
 /// count) and every archived message is at the target. These sources are never emptied, so there is no receipt.
-fn verify_local(job: &Job, archive: &Archive) -> Result<Report> {
+fn verify_local(job: &Job, archive: &Archive, limit: Option<u64>) -> Result<Report> {
     let mut source_ids: Vec<Option<String>> = Vec::new();
     match job.source.kind {
         SourceKind::Takeout => {
@@ -454,8 +510,13 @@ fn verify_local(job: &Job, archive: &Archive) -> Result<Report> {
         }
     }
     let at_target: HashSet<[u8; 32]> = target.iter().map(|t| t.sha256).collect();
-    for e in archive.emails.values() {
-        if !at_target.contains(&e.sha256) {
+    let refused = refused_for_size(archive);
+    for (local, e) in &archive.emails {
+        let too_big = limit.is_some_and(|max| e.size > max);
+        if too_big || (refused.contains(local) && !at_target.contains(&e.sha256)) {
+            report.too_large += 1;
+            report.expected = report.expected.saturating_sub(1);
+        } else if !at_target.contains(&e.sha256) {
             report.not_at_target += 1;
             note(
                 &mut report,
@@ -488,6 +549,10 @@ pub fn render(r: &Report) -> String {
         (r.not_at_target, "not at the target"),
         (r.refused_by_target, "refused by the target"),
         (
+            r.too_large,
+            "larger than the target accepts: not imported, left at the source, never emptied (not counted above)",
+        ),
+        (
             r.placement_differs,
             "at the target, in a different mailbox than the archive names",
         ),
@@ -507,10 +572,6 @@ pub fn render(r: &Report) -> String {
         (
             r.set_aside,
             "in a folder the job leaves out, or deleted (nothing was copied)",
-        ),
-        (
-            r.too_large,
-            "too large for the target (they stay at the source)",
         ),
         (
             r.left,
@@ -600,6 +661,7 @@ mod tests {
             size,
             message_id: mid.map(str::to_owned),
             deleted: false,
+            gm_msgid: None,
         }
     }
 

@@ -21,7 +21,7 @@ around it that makes a mailbox move safe to run once and safe to repeat:
 | `dedupe` | Merges mbox files into one without repeated messages. Reads and writes local files only. | available |
 | `verify` | Compares the source listing, the engine's archive and the target, message by message, and writes a receipt when everything is proven. | available |
 | `place` | Carries the outcomes of `sort` out on a JMAP account: creates the folders, moves the messages, keeps a journal, can undo. Changes nothing without the confirmation phrase it prints. | available |
-| `empty` | Removes from an IMAP source exactly the messages the receipt proves are in the target. Never part of any default flow; changes nothing unless given the confirmation phrase it prints. | available |
+| `empty` | Removes from an IMAP source (Gmail included) exactly the messages the receipt proves are in the target. Never part of any default flow; changes nothing unless given the confirmation phrase it prints. | available |
 
 ## Sources
 
@@ -64,7 +64,7 @@ addresses = ["person@example.net"]  # the addresses that name the target account
 max_mailboxes = 250                 # optional: warn above this many folders; default [limits] max_mailboxes
 
 [limits]                          # copied from the target server's declaration
-max_message_size = 26214400
+max_message_size = 26214400       # optional; the target's own `maxSizeUpload` is asked as well
 max_mailboxes = 250
 ```
 
@@ -433,6 +433,11 @@ reads an IMAP source; Takeout and Maildir sources are not supported by it yet.
   holds, so a repeated or resumed run adds only what is missing.
 * Mail without a label lands in the folder named after the Takeout file it came from; renaming that
   folder is a decision for the person whose mail it is.
+* A message too big for the target is not an error of the run. The limit is the smaller of the JMAP session's
+  `maxSizeUpload` and the job's `limits.max_message_size`. `run --dry-run` names how many source messages
+  are above it (an unsorted IMAP source is listed for this, headers and sizes only). A run prints how many
+  the engine left out. Should the engine end as partly failed, that is accepted only when every failure it
+  recorded is a message above the limit.
 * A dry run still lets the engine create an empty archive file; it copies no mail into it and writes nothing to the target.
 * The archive is a full local copy of the source mail, kept until the owner removes it. It is not a backup.
 
@@ -450,10 +455,15 @@ A source message counts as proven when
 * the target holds a message with the archived copy's SHA-256, in as many copies as the busiest single
   mailbox needs (two identical messages in one folder need two at the target).
 
+A message larger than the target accepts (see above), or refused by the target for its size and not there,
+is counted on a line of its own. It is not expected, does not block the receipt, is not listed in it, and so
+is never emptied.
+
 A message at the target in another mailbox than the archive names is still proven (its content is safe) and
 is reported as a placement difference. Mail flagged `\Deleted` at the source is not imported and not expected.
 Anything not proven is listed, the command exits with status 3, and any older receipt is removed. On success
-an IMAP source gets a receipt: the proven UIDs of each folder with their sizes. A Takeout or Maildir source
+an IMAP source gets a receipt: the proven UIDs of each folder with their sizes, and for Gmail their message
+ids (`X-GM-MSGID`). A Takeout or Maildir source
 is verified by Message-ID and count and gets no receipt, because it is never emptied.
 
 Not covered: the bytes of the source messages are not downloaded a second time, so the link between source
@@ -477,24 +487,54 @@ block; only in trash or spam blocks).
 
 ## What `empty` does
 
-`cmli empty --job job.toml --mode trash|delete` is the only command that changes the source. The way the mail
-leaves is chosen on every call; there is no default. Without `--confirm` it only shows the plan and prints the
-phrase that carries it out. The phrase names the count, the way, the login and the receipt, so a confirmation
-cannot be reused for another plan, and a source that changed since the plan was shown is refused.
+`cmli empty --job job.toml --mode trash|delete [--limit N]` is the only command that changes the source. The
+way the mail leaves is chosen on every call; there is no default. Without `--confirm` it only shows the plan and
+prints the phrase that carries it out. The phrase names the count, the way, the login, the limit and the
+receipt, so a confirmation cannot be reused for another plan, and a source that changed since the plan was shown
+is refused.
 
 * it needs the receipt from `verify`: not older than a day (`receipt.max_age_hours`), made for this very job,
   and every folder in it must still have the UIDVALIDITY it recorded (a renumbered folder means the UIDs name
   other messages, so nothing at all is done);
 * only the receipt's UIDs are touched, and only those whose size is still the one that was proven;
-* `trash` copies into the source's Trash folder first and removes from the folder only after the copy was
-  accepted; `delete` removes at once;
+* `--limit N` looks at the first N proven messages of the receipt and no others, for a supervised first trial.
+  Running it again with the same receipt takes nothing further;
+* `trash` moves into the source's Trash folder with `UID MOVE` where the server offers it. Without it, it
+  copies first and removes from the folder only after the copy was accepted; a run stopped between those two
+  steps leaves a second copy in Trash when it is run again. `delete` removes at once (Gmail: see below);
 * removal is `UID STORE` plus `UID EXPUNGE` on exact UIDs. A plain `EXPUNGE` is never sent, and a server without
   UIDPLUS is refused;
 * after the removal the folder is read again and must no longer hold those UIDs;
-* a Gmail source is refused: its delete semantics differ from plain IMAP and have not been proven against it;
-  a Takeout or Maildir tree is never touched.
+* a run that was stopped is finished by running the command again;
+* a Takeout or Maildir tree is never touched.
 
 Forwarding of new mail from the old address is a setting of the old provider, not of this tool.
+
+### Gmail
+
+Gmail shows labels as folders: one message is in "All Mail" and in one folder per label. Removing a message from
+a folder therefore need not delete it, and what it does depends on settings of the account. `empty` does not
+rely on them:
+
+* a message is the one that was proven only when its UID in All Mail, its `X-GM-MSGID` and its size all agree.
+  A mismatch leaves it alone and is counted. Only All Mail is emptied;
+* the job must skip the trash role, and the server must offer `MOVE` and `UIDPLUS` and declare the All Mail and
+  Trash folders (whatever their localized names; a name alone is not trusted);
+* `trash` is `UID MOVE` from All Mail into the Trash folder. Gmail itself deletes what is in Trash after 30 days;
+* `delete` is the same move first, then `UID EXPUNGE` in the Trash folder of exactly the messages this tool
+  moved. They are recorded, before the move, in a journal beside the receipt (`<receipt>.journal`), and found
+  again by their Gmail id. What the owner had put in Trash is never touched, and neither is a moved message
+  the owner took out and trashed again. A `delete` after a `trash` run removes what that run moved. Keep the
+  journal as long as the mailbox is being emptied;
+* the first batch is one message, the following ones are 100. After each, both folders are read back: the moved
+  messages must have left All Mail and arrived in Trash, and nothing else may have gone or appeared but new
+  mail. The first surprise stops the run;
+* Gmail limits IMAP traffic per day (published: 2500 MB down, 500 MB up). `empty` reads headers and sizes, never
+  bodies; a refusal for bandwidth ends the run with status 75 and a later run goes on.
+
+Google does not document what `MOVE` and `EXPUNGE` do to a message in All Mail or Trash, which is why the
+folders are read back rather than assumed. Try a new account with `--limit` first and look at it in the web
+interface.
 
 ## Safety properties
 

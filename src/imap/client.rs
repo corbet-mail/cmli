@@ -872,6 +872,31 @@ impl Connection {
         self.run_ok(&format!("UID COPY {uids} {dest}")).map(drop)
     }
 
+    /// Moves exactly these uids into another folder (RFC 6851).
+    pub fn uid_move(&mut self, uids: &str, destination: &str) -> Result<()> {
+        let dest = quote(destination)
+            .ok_or_else(|| Error::Source("a folder name holds a control character".into()))?;
+        self.run_ok(&format!("UID MOVE {uids} {dest}")).map(drop)
+    }
+
+    /// Uid, size and Gmail message id of the messages of the open folder that a uid set names. A uid that
+    /// is not there is simply not answered.
+    pub fn uid_identities(&mut self, uids: &str) -> Result<Vec<Msg>> {
+        let gm = if self.is_gmail() { " X-GM-MSGID" } else { "" };
+        let reply = self.run_ok(&format!("UID FETCH {uids} (UID RFC822.SIZE{gm})"))?;
+        Ok(reply
+            .data
+            .iter()
+            .filter(|d| d.len() == 3 && d[1].is_atom("FETCH"))
+            .filter_map(|d| d[2].list())
+            .map(parse_fetch)
+            .collect())
+    }
+
+    pub fn has_move(&self) -> bool {
+        self.caps.contains("MOVE")
+    }
+
     pub fn logout(mut self) {
         let _ = self.run("LOGOUT", None);
     }

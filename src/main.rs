@@ -192,6 +192,9 @@ enum Command {
         /// How the mail leaves the source. There is no default.
         #[arg(long, value_enum)]
         mode: EmptyMode,
+        /// Only the first this many proven messages, for a supervised first trial.
+        #[arg(long)]
+        limit: Option<usize>,
         /// The phrase the plan prints. Without it the plan is only shown.
         #[arg(long)]
         confirm: Option<String>,
@@ -383,7 +386,12 @@ fn dispatch(cli: Cli) -> Result<()> {
                 ))
             }
         }
-        Command::Empty { job, mode, confirm } => {
+        Command::Empty {
+            job,
+            mode,
+            limit,
+            confirm,
+        } => {
             let job = Job::load(&job)?;
             let opts = cmli::imap::Options {
                 allow_cleartext: job.source.allow_cleartext,
@@ -393,7 +401,14 @@ fn dispatch(cli: Cli) -> Result<()> {
                 EmptyMode::Trash => empty::Mode::Trash,
                 EmptyMode::Delete => empty::Mode::Delete,
             };
-            let done = empty::run(&job, mode, confirm.as_deref(), opts, &mut std::io::stdout())?;
+            let done = empty::run(
+                &job,
+                mode,
+                limit,
+                confirm.as_deref(),
+                opts,
+                &mut std::io::stdout(),
+            )?;
             if let Some(done) = done {
                 println!("removed {} messages from the source", done.removed);
             }
@@ -425,6 +440,9 @@ fn dispatch(cli: Cli) -> Result<()> {
             )?;
             for note in &report.skipped {
                 println!("skipped {note}");
+            }
+            if let Some(n) = report.too_large {
+                println!("too large for the target: {n} (not imported, left at the source)");
             }
             for note in &report.notes {
                 println!("note: {note}");

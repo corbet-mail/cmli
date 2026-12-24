@@ -80,6 +80,35 @@ pub struct State {
     pub no_uidplus: bool,
     /// Refuse `UID COPY` for good (not a transient answer).
     pub refuse_copy: bool,
+    /// Offer MOVE on a server that is not Gmail (a Gmail-flavoured one always does, unless `no_move`).
+    pub offer_move: bool,
+    pub no_move: bool,
+    /// Where a Gmail-flavoured server departs from what is expected of it.
+    pub hostile: Option<Hostile>,
+    /// Gmail's Auto-Expunge: a message flagged in Trash is gone at once.
+    pub auto_expunge: bool,
+    /// Drop the connection instead of answering the n-th `UID MOVE` (after doing it) or `UID EXPUNGE` (before).
+    pub cut_after_move: Option<u32>,
+    pub cut_before_expunge: bool,
+    pub moves: u32,
+    /// `verb folder uid-set` of every command that changes something.
+    pub changes: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hostile {
+    /// MOVE answers OK and leaves the message in All Mail (only a label changed).
+    MoveKeepsInAll,
+    /// MOVE takes the message out of All Mail and it never shows up in Trash.
+    MoveLoses,
+    /// MOVE drags another message of All Mail along.
+    MoveTakesMore,
+    /// EXPUNGE in Trash puts the message back into All Mail.
+    ExpungeArchives,
+    /// EXPUNGE in Trash also removes what else is there.
+    ExpungeEmptiesTrash,
+    /// EXPUNGE in Trash answers OK and does nothing.
+    ExpungeIgnored,
 }
 
 pub struct Fake {
@@ -228,7 +257,92 @@ macro_rules! say {
     };
 }
 
+fn folder_at<'a>(st: &'a mut State, name: &str) -> Option<&'a mut FakeFolder> {
+    st.folders.iter_mut().find(|f| f.name == name)
+}
+
+fn with_attr(st: &State, attr: &str) -> String {
+    st.folders
+        .iter()
+        .find(|f| f.attrs.iter().any(|a| a == attr))
+        .map(|f| f.name.clone())
+        .unwrap_or_default()
+}
+
+fn arrive(st: &mut State, dest: &str, mut m: FakeMsg) {
+    st.next_uid = st.next_uid.max(5000) + 1;
+    m.uid = st.next_uid;
+    m.flags.retain(|f| f != "\\Deleted");
+    if let Some(d) = folder_at(st, dest) {
+        d.messages.push(m);
+    }
+}
+
+/// MOVE. On Gmail a move into Trash takes the message out of every label too (matched by its id).
+fn move_messages(st: &mut State, from: &str, dest: &str, set: &str) {
+    let Some(src) = folder_at(st, from) else {
+        return;
+    };
+    let present: Vec<u64> = src.messages.iter().map(|m| m.uid).collect();
+    let mut wanted = uid_set(set, &present);
+    let hostile = st.hostile;
+    if hostile == Some(Hostile::MoveTakesMore)
+        && let Some(other) = present.iter().find(|u| !wanted.contains(u))
+    {
+        wanted.push(*other);
+    }
+    let Some(src) = folder_at(st, from) else {
+        return;
+    };
+    let moved: Vec<FakeMsg> = src
+        .messages
+        .iter()
+        .filter(|m| wanted.contains(&m.uid))
+        .cloned()
+        .collect();
+    if hostile != Some(Hostile::MoveKeepsInAll) {
+        src.messages.retain(|m| !wanted.contains(&m.uid));
+        if st.gmail {
+            let trash = with_attr(st, "\\Trash");
+            for f in st.folders.iter_mut().filter(|f| f.name != trash) {
+                f.messages
+                    .retain(|m| !moved.iter().any(|x| x.gm_msgid == m.gm_msgid));
+            }
+        }
+    }
+    if hostile != Some(Hostile::MoveLoses) {
+        for m in moved {
+            arrive(st, dest, m);
+        }
+    }
+}
+
+fn expunge(st: &mut State, name: &str, wanted: &[u64]) {
+    let trash = with_attr(st, "\\Trash");
+    let all = with_attr(st, "\\All");
+    let hostile = st.hostile.filter(|_| name == trash);
+    if hostile == Some(Hostile::ExpungeIgnored) {
+        return;
+    }
+    let Some(f) = folder_at(st, name) else {
+        return;
+    };
+    let gone = |m: &FakeMsg| {
+        hostile == Some(Hostile::ExpungeEmptiesTrash)
+            || (wanted.contains(&m.uid) && m.flags.iter().any(|x| x == "\\Deleted"))
+    };
+    let removed: Vec<FakeMsg> = f.messages.iter().filter(|m| gone(m)).cloned().collect();
+    f.messages.retain(|m| !gone(m));
+    if hostile == Some(Hostile::ExpungeArchives) {
+        for m in removed {
+            arrive(st, &all, m);
+        }
+    }
+}
+
 fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
+    // Answers are written in small pieces; without this each waits for the client's delayed acknowledgement.
+    let _ = stream.set_nodelay(true);
     let Ok(mut out) = stream.try_clone() else {
         return;
     };
@@ -263,9 +377,14 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
             "CAPABILITY" => {
                 let gm = if st.gmail { " X-GM-EXT-1" } else { "" };
                 let plus = if st.no_uidplus { "" } else { " UIDPLUS" };
+                let mv = if (st.gmail && !st.no_move) || st.offer_move {
+                    " MOVE"
+                } else {
+                    ""
+                };
                 say!(
                     out,
-                    "* CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR{plus}{gm}\r\n{tag} OK done\r\n"
+                    "* CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR{plus}{gm}{mv}\r\n{tag} OK done\r\n"
                 );
             }
             "LOGIN" => {
@@ -322,7 +441,13 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                             "* {} EXISTS\r\n* OK [UIDVALIDITY {}] valid\r\n* OK [UIDNEXT {}] next\r\n{tag} OK [{}] done\r\n",
                             f.messages.len(),
                             f.uidvalidity,
-                            f.messages.iter().map(|m| m.uid).max().unwrap_or(0) + 1,
+                            f.messages
+                                .iter()
+                                .map(|m| m.uid)
+                                .max()
+                                .unwrap_or(0)
+                                .max(st.next_uid.max(4999))
+                                + 1,
                             if verb == "EXAMINE" {
                                 "READ-ONLY"
                             } else {
@@ -440,7 +565,29 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                             continue;
                         }
                         let folder = st.folders.iter().find(|f| f.name == name).cloned();
-                        if let Some(f) = folder {
+                        let gm = st.gmail;
+                        if let Some(ref f) = folder
+                            && !args.contains("BODY")
+                        {
+                            let present: Vec<u64> = f.messages.iter().map(|m| m.uid).collect();
+                            let wanted = uid_set(&set, &present);
+                            for (i, m) in f.messages.iter().enumerate() {
+                                if wanted.contains(&m.uid) {
+                                    let id = if gm {
+                                        format!(" X-GM-MSGID {}", m.gm_msgid)
+                                    } else {
+                                        String::new()
+                                    };
+                                    say!(
+                                        out,
+                                        "* {} FETCH (UID {} RFC822.SIZE {}{id})\r\n",
+                                        i + 1,
+                                        m.uid,
+                                        m.raw.len()
+                                    );
+                                }
+                            }
+                        } else if let Some(f) = folder {
                             let present: Vec<u64> = f.messages.iter().map(|m| m.uid).collect();
                             let wanted = uid_set(&set, &present);
                             for (i, m) in f.messages.iter().enumerate() {
@@ -465,6 +612,7 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                         say!(out, "{tag} OK done\r\n");
                     }
                     "STORE" => {
+                        st.changes.push(format!("STORE {name} {set}"));
                         let present: Vec<u64> = st
                             .folders
                             .iter()
@@ -479,9 +627,28 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                                 }
                             }
                         }
+                        if st.auto_expunge {
+                            expunge(&mut st, &name, &wanted);
+                        }
+                        say!(out, "{tag} OK done\r\n");
+                    }
+                    "MOVE" => {
+                        st.moves += 1;
+                        st.changes.push(format!("MOVE {name} {set}"));
+                        let dest = args.trim().trim_matches('"').to_owned();
+                        move_messages(&mut st, &name, &dest, &set);
+                        if st.cut_after_move == Some(st.moves) {
+                            st.cut_after_move = None;
+                            return;
+                        }
                         say!(out, "{tag} OK done\r\n");
                     }
                     "EXPUNGE" => {
+                        st.changes.push(format!("EXPUNGE {name} {set}"));
+                        if st.cut_before_expunge {
+                            st.cut_before_expunge = false;
+                            return;
+                        }
                         let present: Vec<u64> = st
                             .folders
                             .iter()
@@ -489,12 +656,7 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                             .map(|f| f.messages.iter().map(|m| m.uid).collect())
                             .unwrap_or_default();
                         let wanted = uid_set(&set, &present);
-                        if let Some(f) = st.folders.iter_mut().find(|f| f.name == name) {
-                            f.messages.retain(|m| {
-                                !(wanted.contains(&m.uid)
-                                    && m.flags.iter().any(|x| x == "\\Deleted"))
-                            });
-                        }
+                        expunge(&mut st, &name, &wanted);
                         say!(out, "{tag} OK done\r\n");
                     }
                     "COPY" if st.refuse_copy => {

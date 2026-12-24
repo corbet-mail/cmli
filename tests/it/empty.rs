@@ -101,14 +101,14 @@ fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut 
             receipt::Folder {
                 name: "INBOX".into(),
                 uidvalidity: 1000,
-                gm_msgids: Default::default(),
                 messages: vec![(1, sizes.0), (2, sizes.1), (3, sizes.2)],
+                gm_msgids: Default::default(),
             },
             receipt::Folder {
                 name: "Receipts".into(),
                 uidvalidity: 1000,
-                gm_msgids: Default::default(),
                 messages: vec![(1, sizes.3)],
+                gm_msgids: Default::default(),
             },
         ],
         target_limit: None,
@@ -120,7 +120,7 @@ fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut 
 }
 
 fn plan_phrase(c: &Case, mode: Mode) -> String {
-    empty::plan(&c.job, mode, quick(), receipt::now())
+    empty::plan(&c.job, mode, None, quick(), receipt::now())
         .unwrap()
         .phrase
 }
@@ -158,7 +158,7 @@ fn uids(c: &Case, folder: &str) -> Vec<u64> {
 fn without_the_phrase_the_plan_is_shown_and_nothing_changes() {
     let c = case(|_| {}, |_| {});
     let mut out = Vec::new();
-    let done = empty::run(&c.job, Mode::Delete, None, quick(), &mut out).unwrap();
+    let done = empty::run(&c.job, Mode::Delete, None, None, quick(), &mut out).unwrap();
     assert!(done.is_none());
     let text = String::from_utf8(out).unwrap();
     assert!(
@@ -180,12 +180,30 @@ fn without_the_phrase_the_plan_is_shown_and_nothing_changes() {
 #[test]
 fn a_wrong_phrase_is_refused_and_changes_nothing() {
     let c = case(|_| {}, |_| {});
-    let err = empty::run(&c.job, Mode::Delete, Some("yes"), quick(), &mut Vec::new()).unwrap_err();
+    let err = empty::run(
+        &c.job,
+        Mode::Delete,
+        None,
+        Some("yes"),
+        quick(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
     assert!(matches!(err, Error::Refused(_)), "{err}");
     assert_eq!(write_verbs(&c), Vec::<String>::new());
     // The phrase of the other way does not carry this one out.
     let other = plan_phrase(&c, Mode::Trash);
-    assert!(empty::run(&c.job, Mode::Delete, Some(&other), quick(), &mut Vec::new()).is_err());
+    assert!(
+        empty::run(
+            &c.job,
+            Mode::Delete,
+            None,
+            Some(&other),
+            quick(),
+            &mut Vec::new()
+        )
+        .is_err()
+    );
     assert_eq!(uids(&c, "INBOX"), [1, 2, 3, 4]);
 }
 
@@ -196,6 +214,7 @@ fn deleting_removes_exactly_the_proven_uids_and_never_sends_a_plain_expunge() {
     let done = empty::run(
         &c.job,
         Mode::Delete,
+        None,
         Some(&phrase),
         quick(),
         &mut Vec::new(),
@@ -219,7 +238,7 @@ fn deleting_removes_exactly_the_proven_uids_and_never_sends_a_plain_expunge() {
 
     // A second call finds nothing left to do.
     let mut out = Vec::new();
-    let again = empty::run(&c.job, Mode::Delete, None, quick(), &mut out).unwrap();
+    let again = empty::run(&c.job, Mode::Delete, None, None, quick(), &mut out).unwrap();
     assert_eq!(again.unwrap().removed, 0);
     assert!(
         String::from_utf8(out)
@@ -236,7 +255,15 @@ fn moving_to_trash_copies_first_and_then_removes() {
         phrase.starts_with("move to the Trash folder 4 messages"),
         "{phrase}"
     );
-    let done = empty::run(&c.job, Mode::Trash, Some(&phrase), quick(), &mut Vec::new()).unwrap();
+    let done = empty::run(
+        &c.job,
+        Mode::Trash,
+        None,
+        Some(&phrase),
+        quick(),
+        &mut Vec::new(),
+    )
+    .unwrap();
     assert_eq!(done.unwrap().removed, 4);
     assert_eq!(uids(&c, "INBOX"), [4]);
     assert_eq!(
@@ -257,19 +284,27 @@ fn moving_to_trash_copies_first_and_then_removes() {
 fn moving_to_trash_needs_a_job_that_skips_the_trash_role() {
     let mut c = case(|_| {}, |_| {});
     c.job.source.skip_roles.clear();
-    let err = empty::plan(&c.job, Mode::Trash, quick(), receipt::now()).unwrap_err();
+    let err = empty::plan(&c.job, Mode::Trash, None, quick(), receipt::now()).unwrap_err();
     assert!(
         matches!(err, Error::Refused(_)) && err.to_string().contains("skips the trash role"),
         "{err}"
     );
-    assert!(empty::plan(&c.job, Mode::Delete, quick(), receipt::now()).is_ok());
+    assert!(empty::plan(&c.job, Mode::Delete, None, quick(), receipt::now()).is_ok());
 }
 
 #[test]
 fn a_refused_copy_leaves_the_source_whole() {
     let c = case(|s| s.refuse_copy = true, |_| {});
     let phrase = plan_phrase(&c, Mode::Trash);
-    let err = empty::run(&c.job, Mode::Trash, Some(&phrase), quick(), &mut Vec::new()).unwrap_err();
+    let err = empty::run(
+        &c.job,
+        Mode::Trash,
+        None,
+        Some(&phrase),
+        quick(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
     assert!(matches!(err, Error::Source(_)), "{err}");
     assert_eq!(uids(&c, "INBOX"), [1, 2, 3, 4]);
     assert!(
@@ -299,7 +334,7 @@ fn a_message_that_changed_or_is_gone_is_left_alone_or_skipped() {
     );
     let mut out = Vec::new();
     let phrase = plan_phrase(&c, Mode::Delete);
-    empty::run(&c.job, Mode::Delete, Some(&phrase), quick(), &mut out).unwrap();
+    empty::run(&c.job, Mode::Delete, None, Some(&phrase), quick(), &mut out).unwrap();
     assert_eq!(uids(&c, "INBOX"), [2, 4], "the changed message stays");
     let text = String::from_utf8(out).unwrap();
     assert!(
@@ -320,7 +355,7 @@ fn a_renumbered_folder_stops_everything_before_any_change() {
         },
         |_| {},
     );
-    let err = empty::plan(&c.job, Mode::Delete, quick(), receipt::now()).unwrap_err();
+    let err = empty::plan(&c.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
     assert!(
         matches!(err, Error::Refused(_)) && err.to_string().contains("renumbered"),
         "{err}"
@@ -331,31 +366,104 @@ fn a_renumbered_folder_stops_everything_before_any_change() {
 #[test]
 fn a_stale_foreign_or_missing_receipt_is_refused() {
     let stale = case(|_| {}, |r| r.created = receipt::now() - 48 * 3600);
-    let err = empty::plan(&stale.job, Mode::Delete, quick(), receipt::now()).unwrap_err();
+    let err = empty::plan(&stale.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
     assert!(
         matches!(err, Error::Refused(_)) && err.to_string().contains("hours old"),
         "{err}"
     );
 
     let foreign = case(|_| {}, |r| r.target.who = "somebody else".into());
-    let err = empty::plan(&foreign.job, Mode::Delete, quick(), receipt::now()).unwrap_err();
+    let err = empty::plan(&foreign.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
     assert!(err.to_string().contains("another job"), "{err}");
 
     let none = case(|_| {}, |_| {});
     std::fs::remove_file(none.job.receipt_path().unwrap()).unwrap();
-    let err = empty::plan(&none.job, Mode::Delete, quick(), receipt::now()).unwrap_err();
+    let err = empty::plan(&none.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
     assert!(err.to_string().contains("verify"), "{err}");
 }
 
 #[test]
-fn a_server_that_cannot_remove_exact_uids_or_is_gmail_is_refused() {
+fn a_server_that_cannot_remove_exact_uids_is_refused() {
     let plain = case(|s| s.no_uidplus = true, |_| {});
-    let err = empty::plan(&plain.job, Mode::Delete, quick(), receipt::now()).unwrap_err();
+    let err = empty::plan(&plain.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
     assert!(err.to_string().contains("UIDPLUS"), "{err}");
+}
 
-    let gmail = case(|s| s.gmail = true, |_| {});
-    let err = empty::plan(&gmail.job, Mode::Delete, quick(), receipt::now()).unwrap_err();
-    assert!(err.to_string().contains("Gmail"), "{err}");
+#[test]
+fn a_limit_takes_only_the_first_proven_messages_and_the_phrase_names_it() {
+    let c = case(|_| {}, |_| {});
+    let p = empty::plan(&c.job, Mode::Delete, Some(2), quick(), receipt::now()).unwrap();
+    assert_eq!(p.total, 2);
+    assert!(p.phrase.contains("only the first 2 proven"), "{}", p.phrase);
+    // The phrase of the unlimited plan does not carry out the limited one, nor the other way round.
+    let whole = plan_phrase(&c, Mode::Delete);
+    let refused = empty::run(
+        &c.job,
+        Mode::Delete,
+        Some(2),
+        Some(&whole),
+        quick(),
+        &mut Vec::new(),
+    );
+    assert!(refused.is_err());
+    for expected in [2, 0] {
+        let mut out = Vec::new();
+        let p = empty::plan(&c.job, Mode::Delete, Some(2), quick(), receipt::now()).unwrap();
+        let done = empty::run(
+            &c.job,
+            Mode::Delete,
+            Some(2),
+            Some(&p.phrase),
+            quick(),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            done.unwrap().removed,
+            expected,
+            "a second trial takes nothing more"
+        );
+    }
+    assert_eq!(uids(&c, "INBOX"), [3, 4]);
+    assert_eq!(uids(&c, "Receipts"), [1]);
+}
+
+#[test]
+fn a_message_above_the_declared_limit_is_left_at_the_source() {
+    let mut c = case(|_| {}, |r| r.too_large = 3);
+    let max = c.fake.folder("INBOX").messages[0].raw.len() as u64 - 1;
+    c.job.limits.max_message_size = Some(max);
+    let mut out = Vec::new();
+    empty::run(&c.job, Mode::Delete, None, None, quick(), &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("too large for the target (left alone)")
+            && text.contains("never touched: 3")
+            && text.contains("total to remove: 0"),
+        "{text}"
+    );
+    assert_eq!(write_verbs(&c), Vec::<String>::new());
+}
+
+#[test]
+fn a_server_with_move_needs_no_copy_to_reach_the_trash() {
+    let c = case(|s| s.offer_move = true, |_| {});
+    let phrase = plan_phrase(&c, Mode::Trash);
+    empty::run(
+        &c.job,
+        Mode::Trash,
+        None,
+        Some(&phrase),
+        quick(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(uids(&c, "INBOX"), [4]);
+    assert_eq!(c.fake.folder("Trash").messages.len(), 4);
+    assert_eq!(
+        write_verbs(&c).iter().filter(|v| *v == "UID COPY").count(),
+        0
+    );
 }
 
 #[test]

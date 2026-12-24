@@ -11,20 +11,23 @@
 //!   have the UIDVALIDITY it recorded (a changed UIDVALIDITY means the UIDs name other messages);
 //! * only the exact UIDs of the receipt are touched, and only those whose size is still the one proven;
 //! * a call without the confirmation phrase only shows the plan and the phrase, and changes nothing;
-//! * messages are removed with `UID STORE` and `UID EXPUNGE` on exact UIDs; a plain `EXPUNGE`, which
-//!   would also remove what somebody else flagged, is never sent;
-//! * a server that is Gmail is refused: its delete semantics differ and have not been proven against it.
+//! * messages are removed with `UID MOVE`, or with `UID STORE` and `UID EXPUNGE`, on exact UIDs; a plain
+//!   `EXPUNGE`, which would also remove what somebody else flagged, is never sent;
+//! * with a limit, only the first that many proven messages are looked at; the phrase names it;
+//! * Gmail has labels instead of folders and is handled by itself (see [`gmail`]).
+
+mod gmail;
 
 use crate::error::{Error, Result};
-use crate::imap::{self, Connection, Role};
+use crate::imap::{self, Connection, Folder, Role};
 use crate::job::{Job, SourceKind};
 use crate::receipt::{self, Receipt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Copy into the Trash folder, then remove from the folder. The provider's own retention applies.
+    /// Move into the Trash folder (or copy there, then remove from the folder). The provider's own retention applies.
     Trash,
     /// Remove at once.
     Delete,
@@ -49,6 +52,12 @@ pub struct FolderPlan {
     pub gone: u64,
     /// In the receipt, but of another size now: left alone.
     pub changed: u64,
+    /// Larger than the target accepts by the job's declared limit: left alone.
+    pub too_large: u64,
+    /// Gmail: the uid now names another message id, or the message is in the Trash folder too: left alone.
+    pub other_id: u64,
+    /// Gmail: not All Mail, the only folder emptied there: left alone.
+    pub not_all_mail: u64,
     /// This folder is the Trash folder itself and the mode moves mail there: left alone.
     pub is_trash: bool,
 }
@@ -59,6 +68,11 @@ pub struct Plan {
     pub folders: Vec<FolderPlan>,
     pub trash: Option<String>,
     pub total: u64,
+    /// Only the first this many proven messages.
+    pub limit: Option<usize>,
+    /// Source messages `verify` found too big for the target; they are not in the receipt.
+    pub too_large: u64,
+    gmail: Option<gmail::Work>,
     /// What must be typed to carry the plan out. It names the count, the way, the login and the receipt.
     pub phrase: String,
 }
@@ -135,34 +149,42 @@ fn load_receipt(job: &Job, now: u64) -> Result<Receipt> {
 }
 
 /// Works out what would be removed, reading the source and changing nothing.
-pub fn plan(job: &Job, mode: Mode, opts: imap::Options, now: u64) -> Result<Plan> {
+pub fn plan(
+    job: &Job,
+    mode: Mode,
+    limit: Option<usize>,
+    opts: imap::Options,
+    now: u64,
+) -> Result<Plan> {
     let receipt = load_receipt(job, now)?;
     let mut conn = open(job, opts)?;
-    let result = plan_on(&mut conn, job, mode, &receipt);
+    let result = plan_on(&mut conn, job, mode, limit, &receipt);
     conn.logout();
     result
 }
 
-fn plan_on(conn: &mut Connection, job: &Job, mode: Mode, receipt: &Receipt) -> Result<Plan> {
-    if conn.is_gmail() {
-        return Err(Error::Refused(
-            "this server is Gmail, whose delete semantics differ from plain IMAP and have not been proven; \
-             empty it by hand once the copy is verified"
-                .into(),
-        ));
-    }
+/// Whether moved mail would be copied again by a later run.
+fn skips_trash(job: &Job) -> bool {
+    job.source
+        .skip_roles
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case("trash"))
+}
+
+fn plan_on(
+    conn: &mut Connection,
+    job: &Job,
+    mode: Mode,
+    limit: Option<usize>,
+    receipt: &Receipt,
+) -> Result<Plan> {
     if !conn.has_uidplus() {
         return Err(Error::Refused(
             "the server has no UIDPLUS, so it cannot remove exact UIDs; a plain EXPUNGE is never used".into(),
         ));
     }
-    if mode == Mode::Trash
-        && !job
-            .source
-            .skip_roles
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case("trash"))
-    {
+    // On Gmail both ways go through the Trash folder.
+    if (mode == Mode::Trash || conn.is_gmail()) && !skips_trash(job) {
         return Err(Error::Refused(
             "moving mail into the Trash folder needs a job that skips the trash role (source.skip_roles), \
              or a later run would copy that mail again"
@@ -170,17 +192,48 @@ fn plan_on(conn: &mut Connection, job: &Job, mode: Mode, receipt: &Receipt) -> R
         ));
     }
     let listed = conn.list()?;
-    let trash = listed
-        .iter()
-        .find(|f| f.role == Some(Role::Trash))
-        .map(|f| f.name.clone());
-    if mode == Mode::Trash && trash.is_none() {
+    let mut plan = Plan {
+        mode,
+        folders: Vec::new(),
+        trash: listed
+            .iter()
+            .find(|f| f.role == Some(Role::Trash))
+            .map(|f| f.name.clone()),
+        total: 0,
+        limit,
+        too_large: receipt.too_large,
+        gmail: None,
+        phrase: String::new(),
+    };
+    if conn.is_gmail() {
+        gmail::plan(conn, job, receipt, &listed, &mut plan)?;
+    } else {
+        plan_folders(conn, job, receipt, &listed, &mut plan)?;
+    }
+    let first = limit.map_or(String::new(), |n| format!(", only the first {n} proven"));
+    plan.phrase = format!(
+        "{} {} messages from {}{first} (receipt {})",
+        mode.words(),
+        plan.total,
+        job.source.user.as_deref().unwrap_or_default(),
+        receipt.created
+    );
+    Ok(plan)
+}
+
+fn plan_folders(
+    conn: &mut Connection,
+    job: &Job,
+    receipt: &Receipt,
+    listed: &[Folder],
+    plan: &mut Plan,
+) -> Result<()> {
+    if plan.mode == Mode::Trash && plan.trash.is_none() {
         return Err(Error::Refused(
             "the source has no Trash folder to move the mail into".into(),
         ));
     }
-    let mut folders = Vec::new();
-    let mut total = 0u64;
+    let mut room = plan.limit.unwrap_or(usize::MAX);
     for rf in &receipt.folders {
         if !listed.iter().any(|f| f.name == rf.name) {
             return Err(Error::Refused(format!(
@@ -201,46 +254,53 @@ fn plan_on(conn: &mut Connection, job: &Job, mode: Mode, receipt: &Receipt) -> R
                 now_sizes.insert(m.uid, m.size);
             })?;
         }
-        let is_trash = mode == Mode::Trash && trash.as_deref() == Some(rf.name.as_str());
-        let (mut uids, mut gone, mut changed) = (Vec::new(), 0u64, 0u64);
-        for (uid, size) in &rf.messages {
+        let is_trash = plan.mode == Mode::Trash && plan.trash.as_deref() == Some(rf.name.as_str());
+        let mut f = FolderPlan::empty(&rf.name, rf.uidvalidity);
+        f.is_trash = is_trash;
+        let mut messages = rf.messages.clone();
+        messages.sort_unstable();
+        messages.truncate(room);
+        room -= messages.len();
+        for (uid, size) in &messages {
             match now_sizes.get(uid) {
-                None => gone += 1,
-                Some(s) if s != size => changed += 1,
+                None => f.gone += 1,
+                Some(s) if s != size => f.changed += 1,
+                Some(_) if job.limits.max_message_size.is_some_and(|max| *size > max) => {
+                    f.too_large += 1
+                }
                 Some(_) if is_trash => {}
-                Some(_) => uids.push(*uid),
+                Some(_) => f.uids.push(*uid),
             }
         }
-        uids.sort_unstable();
-        total += uids.len() as u64;
-        folders.push(FolderPlan {
-            name: rf.name.clone(),
-            uidvalidity: rf.uidvalidity,
-            uids,
-            gone,
-            changed,
-            is_trash,
-        });
+        plan.total += f.uids.len() as u64;
+        plan.folders.push(f);
     }
-    let phrase = format!(
-        "{} {total} messages from {} (receipt {})",
-        mode.words(),
-        job.source.user.as_deref().unwrap_or_default(),
-        receipt.created
-    );
-    Ok(Plan {
-        mode,
-        folders,
-        trash,
-        total,
-        phrase,
-    })
+    Ok(())
+}
+
+impl FolderPlan {
+    fn empty(name: &str, uidvalidity: u64) -> FolderPlan {
+        FolderPlan {
+            name: name.to_owned(),
+            uidvalidity,
+            uids: Vec::new(),
+            gone: 0,
+            changed: 0,
+            too_large: 0,
+            other_id: 0,
+            not_all_mail: 0,
+            is_trash: false,
+        }
+    }
 }
 
 pub fn render(plan: &Plan) -> String {
     use std::fmt::Write as _;
     let mut s = String::new();
     let _ = writeln!(s, "way: {}", plan.mode.words());
+    if let Some(n) = plan.limit {
+        let _ = writeln!(s, "limit: only the first {n} proven messages are looked at");
+    }
     for f in &plan.folders {
         let _ = write!(s, "  {}: {} to remove", f.name, f.uids.len());
         if f.gone > 0 {
@@ -249,10 +309,41 @@ pub fn render(plan: &Plan) -> String {
         if f.changed > 0 {
             let _ = write!(s, ", {} changed since verification (left alone)", f.changed);
         }
+        if f.too_large > 0 {
+            let _ = write!(s, ", {} too large for the target (left alone)", f.too_large);
+        }
+        if f.other_id > 0 {
+            let _ = write!(
+                s,
+                ", {} with another Gmail id than verified, or in the Trash folder too (left alone)",
+                f.other_id
+            );
+        }
+        if f.not_all_mail > 0 {
+            let _ = write!(s, ", {} outside All Mail (left alone)", f.not_all_mail);
+        }
         if f.is_trash {
             let _ = write!(s, ", the Trash folder itself (left alone)");
         }
         let _ = writeln!(s);
+    }
+    if let Some(n) = plan
+        .gmail
+        .as_ref()
+        .map(gmail::Work::waiting)
+        .filter(|n| *n > 0)
+    {
+        let _ = writeln!(
+            s,
+            "  moved into the Trash folder by an earlier run, to be removed from there: {n}"
+        );
+    }
+    if plan.too_large > 0 {
+        let _ = writeln!(
+            s,
+            "too large for the target, never touched: {}",
+            plan.too_large
+        );
     }
     let _ = writeln!(s, "total to remove: {}", plan.total);
     s
@@ -268,12 +359,13 @@ pub struct Done {
 pub fn run(
     job: &Job,
     mode: Mode,
+    limit: Option<usize>,
     confirm: Option<&str>,
     opts: imap::Options,
     out: &mut dyn Write,
 ) -> Result<Option<Done>> {
     let now = receipt::now();
-    let p = plan(job, mode, opts.clone(), now)?;
+    let p = plan(job, mode, limit, opts.clone(), now)?;
     let _ = write!(out, "{}", render(&p));
     if p.total == 0 {
         let _ = writeln!(out, "nothing to remove");
@@ -293,7 +385,10 @@ pub fn run(
 
 fn execute(job: &Job, plan: &Plan, opts: imap::Options) -> Result<Done> {
     let mut conn = open(job, opts)?;
-    let result = execute_on(&mut conn, plan);
+    let result = match &plan.gmail {
+        Some(work) => gmail::execute(&mut conn, job, plan.mode, work),
+        None => execute_on(&mut conn, plan),
+    };
     conn.logout();
     result
 }
@@ -310,6 +405,12 @@ fn execute_on(conn: &mut Connection, plan: &Plan) -> Result<Done> {
         }
         for chunk in f.uids.chunks(CHUNK) {
             let set = uid_set(chunk);
+            if plan.mode == Mode::Trash && conn.has_move() {
+                // One step: a stopped run leaves no second copy behind.
+                conn.uid_move(&set, plan.trash.as_deref().unwrap_or_default())?;
+                done.removed += chunk.len() as u64;
+                continue;
+            }
             if plan.mode == Mode::Trash {
                 // The copy comes first: if it fails, nothing has left the folder.
                 let trash = plan.trash.as_deref().unwrap_or_default();
@@ -323,7 +424,7 @@ fn execute_on(conn: &mut Connection, plan: &Plan) -> Result<Done> {
         let after = conn.examine(&f.name)?;
         let mut left = 0u64;
         if after.exists > 0 {
-            let wanted: std::collections::HashSet<u64> = f.uids.iter().copied().collect();
+            let wanted: HashSet<u64> = f.uids.iter().copied().collect();
             conn.listing(after.exists, &mut |m| {
                 if wanted.contains(&m.uid) {
                     left += 1;
