@@ -48,6 +48,14 @@ fn table() -> String {
     }
     table += "[[row]]\nname = \"sent\"\nrole = \"sent\"\nwhen = { sent = true }\n";
     table += "[[row]]\nname = \"lists\"\nto = \"box9+lists@example.org\"\nwhen = { list_id = \"*.lists.example.org\" }\n";
+    // long lists of exact sender domains, as a hand-made table has them; none of them sends here
+    for r in 0..25 {
+        let domains: Vec<String> = (0..107).map(|d| format!("\"d{d}.list{r}.test\"")).collect();
+        table += &format!(
+            "[[row]]\nname = \"list{r}\"\nto = \"box1+list@example.org\"\nwhen = {{ from_domain = [{}] }}\n",
+            domains.join(", ")
+        );
+    }
     for g in 0..GROUPS.len() {
         table += &format!(
             "[[row]]\nname = \"g{g}\"\nto = \"box{}+{{service}}@example.org\"\nwhen = {{ group = \"g{g}\" }}\n",
