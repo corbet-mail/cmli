@@ -202,14 +202,13 @@ fn joined(tools: &Tools, before_place: bool) {
 }
 
 #[test]
-fn what_moved_or_arrived_after_the_plan_was_shown_is_not_touched() {
-    let Some(tools) =
-        stalwart::tools("what_moved_or_arrived_after_the_plan_was_shown_is_not_touched")
+fn the_phrase_holds_for_new_mail_and_not_for_another_table() {
+    let Some(tools) = stalwart::tools("the_phrase_holds_for_new_mail_and_not_for_another_table")
     else {
         return;
     };
     let server = Server::start(&tools);
-    let dir = TempDir::new("shown");
+    let dir = TempDir::new("phrase");
     let new = server.new_account();
     let own = client(&server.http_url(), &new.user, &new.password, &dir);
     let old: Vec<_> = (0..3)
@@ -223,11 +222,13 @@ fn what_moved_or_arrived_after_the_plan_was_shown_is_not_touched() {
     server.move_first(&new, "Old", "INBOX");
     put(&server, "Old", &[message("late@example.org", "s", "")]);
     let (done, text) = place_run(&job, Some(&phrase(&shown)));
-    assert_eq!(done.unwrap().unwrap().moved, 2, "{text}");
-    assert!(text.contains("1 more would move now"), "{text}");
+    assert_eq!(done.unwrap().unwrap().moved, 3, "{text}");
     let at = places(&own);
     assert_eq!(at["o0@example.org"], "Inbox", "{at:?}");
-    assert_eq!(at["late@example.org"], "Old", "{at:?}");
+    assert_ne!(at["late@example.org"], "Old", "{at:?}");
+    // another table is another phrase
+    let other = self::job(&dir, &url, &new.user, &new.password, "other", &["Old"]);
+    assert_ne!(phrase(&place_run(&other, None).1), phrase(&shown));
 }
 
 #[test]

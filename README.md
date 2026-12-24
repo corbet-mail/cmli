@@ -342,15 +342,16 @@ from = ["Imported", "INBOX"]      # only messages in or below these folders are 
 
 ```
 cmli place  --job account.toml      # shows the plan and the phrase, moves nothing
-cmli place  --job account.toml --confirm "place 812 messages of person (1f0c9a2b7d4e)"
+cmli place  --job account.toml --confirm "place mail of person (1f0c9a2b7d4e)"
 ```
 
 * Each kept message goes to the folder of its outcome: a plus part is a folder path, no plus part the inbox, a
   role the account's folder of that role. Missing folders are created, parents first. A folder of the account
   that differs only by case from a wanted one stops the run.
 * Every `place` reads what is new in the account and sorts it before it plans, so nothing decided earlier is
-  carried out. The plan it shows is kept beside the journal; `--confirm` moves what is in that plan and still
-  holds, and names how many more would move now.
+  carried out. The phrase belongs to the job and the table (its text, `rare`, the accounts, `[place] from` and
+  the version of the rules), not to the list of messages: new mail and a restart need no new phrase, a changed
+  table does.
 * Only messages that are in or below a folder of `from`, or in no folder at all, are touched. They are taken out of those
   folders and put into the new one; folders outside `from` that they are also in stay.
 * Within the account a message is moved by setting its folders (`Email/set`): nothing is destroyed, no flag changes, and folders

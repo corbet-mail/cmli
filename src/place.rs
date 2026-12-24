@@ -9,8 +9,8 @@
 //! * without the confirmation phrase it only shows the plan and the phrase;
 //! * only messages that were in or below the folders of `[place] from` at the survey are touched, and only
 //!   those folders are taken away from them;
-//! * every run surveys what is new and sorts before it plans; the plan that was shown is kept, and the
-//!   confirmation moves what is in that plan and still holds;
+//! * every run surveys what is new and sorts before it plans; the phrase belongs to the job and the table, not
+//!   to the list of messages, so new mail and a restart need no new one and a changed table does;
 //! * a message is followed by the id of its content when the server gives it another id;
 //! * a message whose folders changed since the survey is left alone and counted;
 //! * at the end every message handled is looked for again, and the run fails when one is in no folder;
@@ -793,40 +793,6 @@ fn clients<'a>(
     Ok(all)
 }
 
-/// The plan that was shown: the confirmation moves what is in it and still holds.
-#[derive(Serialize, Deserialize)]
-struct Shown {
-    phrase: String,
-    table: String,
-    /// Per message: what names it, the account and the folder.
-    moves: BTreeSet<(String, String, String)>,
-}
-
-fn shown_path(journal: &Path) -> PathBuf {
-    let mut name = journal.as_os_str().to_owned();
-    name.push(".shown");
-    PathBuf::from(name)
-}
-
-fn keep_shown(journal: &Path, shown: &Shown) -> Result<()> {
-    let path = shown_path(journal);
-    let io = |e: std::io::Error| Error::Io(format!("the plan {}: {e}", path.display()));
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path).map_err(io)?;
-    file.write_all(json_line(shown)?.as_bytes()).map_err(io)?;
-    file.sync_all().map_err(io)
-}
-
-fn read_shown(journal: &Path) -> Option<Shown> {
-    serde_json::from_slice(&std::fs::read(shown_path(journal)).ok()?).ok()
-}
-
 /// Writes transfer steps to the journal.
 fn writer<'a>(path: &'a Path, head: &'a Head) -> impl FnMut(&[Step]) -> Result<()> + 'a {
     move |steps| {
@@ -1006,48 +972,17 @@ pub fn run(
             });
         }
     }
-    let line = |p: &Planned| {
-        let key = if p.blob.is_empty() { &p.id } else { &p.blob };
-        (key.clone(), p.account.clone(), format!("{:?}", p.spec))
-    };
-    // with a confirmation: what the shown plan holds, of what holds now
-    let shown = confirm.and_then(|_| read_shown(&journal));
-    let mut unseen = 0u64;
-    if let Some(shown) = &shown {
-        if shown.table != table.hash {
-            return Err(Error::Refused(
-                "the table changed since the plan was shown: nothing was changed (run without --confirm to see it)".into(),
-            ));
-        }
-        let before = planned.len();
-        planned.retain(|p| shown.moves.contains(&line(p)));
-        unseen = (before - planned.len()) as u64;
-    }
-    let phrase = match &shown {
-        Some(shown) => shown.phrase.clone(),
-        None => format!(
-            "place {} messages of {account_name} ({})",
-            planned.len(),
-            digest(
-                [url.clone(), account_name.clone(), table.hash.clone()]
-                    .into_iter()
-                    .chain(planned.iter().map(|p| {
-                        let (key, account, spec) = line(p);
-                        format!("{key} {} {account} {spec}", set(&p.before))
-                    }))
-            )
-        ),
-    };
-    if confirm.is_none() {
-        keep_shown(
-            &journal,
-            &Shown {
-                phrase: phrase.clone(),
-                table: table.hash.clone(),
-                moves: planned.iter().map(line).collect(),
-            },
-        )?;
-    }
+    // what the owner approves is the table and where it is applied
+    let mut folders = from.clone();
+    folders.sort();
+    let phrase = format!(
+        "place mail of {account_name} ({})",
+        digest(
+            [url.clone(), account_name.clone(), table.identity()]
+                .into_iter()
+                .chain(folders)
+        )
+    );
 
     // what the account says now
     let ids: Vec<String> = planned.iter().map(|p| p.id.clone()).collect();
@@ -1202,12 +1137,6 @@ pub fn run(
         done.changed,
         done.gone
     )?;
-    if unseen > 0 {
-        writeln!(
-            out,
-            "{unseen} more would move now and were not in the plan that was shown: run without --confirm to see them"
-        )?;
-    }
     if elsewhere > 0 {
         writeln!(
             out,

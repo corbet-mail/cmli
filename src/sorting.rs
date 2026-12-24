@@ -562,6 +562,12 @@ impl Table {
     }
 
     /// The declared accounts with their own folder limits; empty when there is only one, unnamed account.
+    /// Names everything that decides where a message goes, apart from the messages themselves: the table's
+    /// text, the version of the rules, `rare` and the accounts.
+    pub fn identity(&self) -> String {
+        format!("{} {:?}", self.hash, self.accounts)
+    }
+
     pub fn accounts(&self) -> Vec<(&str, Option<u64>)> {
         self.accounts
             .0
