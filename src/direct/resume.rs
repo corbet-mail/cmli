@@ -12,7 +12,8 @@ use super::{Key, LONGEST_WAIT, key, sql, utc};
 use crate::error::{Error, Result};
 use crate::inventory::Store;
 use crate::sorting::{Item, Work};
-use cmll::AccountId;
+use cmll::{AccountId, Set, Value};
+use serde_json::Map;
 use rusqlite::{OptionalExtension as _, params};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -37,7 +38,7 @@ struct Open {
 
 impl Open {
     fn could_be(&self, h: &Held) -> bool {
-        h.size == self.size && (self.received <= 0 || h.received == utc(self.received))
+        h.size == self.size && h.received == utc(self.received)
     }
 }
 
@@ -164,7 +165,7 @@ fn resume_account(store: &mut Store, t: &Target, name: &str, rows: &[&Open]) -> 
         match found {
             Some(h) => {
                 tx.execute(
-                    "UPDATE arrived SET state = 'done', email = ?4, blob = ?5 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                    "UPDATE arrived SET state = 'bad', email = ?4, blob = ?5 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
                     params![o.folder, o.uidvalidity, o.uid, h.email, h.blob],
                 )
                 .map_err(sql)?;
@@ -207,41 +208,112 @@ fn made_since(t: &Target, a: &AccountId, state: &str) -> Result<Vec<String>> {
     }
 }
 
-/// One that was found otherwise than sent right after its import, because somebody moved, marked or deleted it
-/// at that moment, is looked at again: with its own content it counts as arrived.
+/// What was written down about one arrival.
+struct Arrival {
+    key: Key,
+    blob: String,
+    sha: String,
+    /// The carried keywords it was sent with.
+    flags: String,
+    received: i64,
+}
+
+/// One that is not proven yet, because it was found otherwise than sent or because an interrupted run never
+/// read it back. It counts as arrived only with its own content, the source's arrival date and the keywords it
+/// was sent with; the folder may differ, since somebody may have filed it.
+/// - Keywords that are missing are set, and asked for again.
+/// - One with another date is brought once more; the copy made wrongly is removed when the right one is
+///   proven (see `tidy`). Should that one be wrong too, it stays not proven and `verify` names it.
+/// - One that is not there any more is brought again.
 fn look_again(store: &mut Store, t: &Target) -> Result<()> {
     for (name, a) in t.names.iter().zip(&t.accounts) {
-        let rows: Vec<(String, String)> = {
+        let rows: Vec<Arrival> = {
             let mut st = store
                 .db()
-                .prepare("SELECT blob, sha256 FROM arrived WHERE state = 'bad' AND account = ?1")
+                .prepare(
+                    "SELECT folder, uidvalidity, uid, blob, sha256, flags, received FROM arrived
+                     WHERE state = 'bad' AND account = ?1",
+                )
                 .map_err(sql)?;
-            st.query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(sql)?
-                .collect::<std::result::Result<_, _>>()
-                .map_err(sql)?
+            st.query_map([name], |r| {
+                Ok(Arrival {
+                    key: (
+                        r.get(0)?,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                    ),
+                    blob: r.get(3)?,
+                    sha: r.get(4)?,
+                    flags: r.get(5)?,
+                    received: r.get(6)?,
+                })
+            })
+            .map_err(sql)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(sql)?
         };
         if rows.is_empty() {
             continue;
         }
-        let there: HashSet<String> = held(&t.client, a, &every_email(&t.client, a)?)?
+        let there: HashMap<String, Held> = held(&t.client, a, &every_email(&t.client, a)?)?
             .into_iter()
-            .map(|h| h.blob)
+            .map(|h| (h.blob.clone(), h))
             .collect();
         let blobs: Vec<String> = rows
             .iter()
-            .map(|r| r.0.clone())
-            .filter(|b| there.contains(b))
+            .map(|r| r.blob.clone())
+            .filter(|b| there.contains_key(b))
             .collect();
         let found = digests(&t.client, a, &blobs)?;
-        for (blob, sha) in rows {
-            // One that is not there any more is `done` for a moment: `missing` follows it.
-            if !there.contains(&blob) || found.get(&blob) == Some(&sha) {
+        for row in rows {
+            let at = params![row.key.0, row.key.1 as i64, row.key.2 as i64];
+            let proven = match there.get(&row.blob) {
+                None => {
+                    store
+                        .db()
+                        .execute(
+                            "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                            at,
+                        )
+                        .map_err(sql)?;
+                    continue;
+                }
+                Some(_) if found.get(&row.blob) != Some(&row.sha) => false,
+                Some(h) if h.received != utc(row.received) => {
+                    let first = store
+                        .db()
+                        .execute(
+                            "INSERT OR IGNORE INTO wrongs(folder, uidvalidity, uid, account, blob, sha256)
+                             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![
+                                row.key.0,
+                                row.key.1 as i64,
+                                row.key.2 as i64,
+                                name,
+                                row.blob,
+                                row.sha
+                            ],
+                        )
+                        .map_err(sql)?;
+                    if first > 0 {
+                        store
+                            .db()
+                            .execute(
+                                "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                                at,
+                            )
+                            .map_err(sql)?;
+                    }
+                    continue;
+                }
+                Some(h) => give_keywords(t, a, &h.email, &row.flags)?,
+            };
+            if proven {
                 store
                     .db()
                     .execute(
-                        "UPDATE arrived SET state = 'done' WHERE state = 'bad' AND account = ?1 AND blob = ?2",
-                        params![name, blob],
+                        "UPDATE arrived SET state = 'done' WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                        at,
                     )
                     .map_err(sql)?;
             }
@@ -250,15 +322,102 @@ fn look_again(store: &mut Store, t: &Target) -> Result<()> {
     Ok(())
 }
 
+/// Sets the keywords an email lacks of those it was sent with; whether it has them all, asked anew.
+fn give_keywords(t: &Target, a: &AccountId, email: &str, flags: &str) -> Result<bool> {
+    let lacking = || -> Result<Option<Vec<&str>>> {
+        let got = t
+            .client
+            .get(a, "Email", &[email.to_owned()], &["id", "keywords"])
+            .map_err(target)?;
+        Ok(got.list.first().map(|e| {
+            flags
+                .split_whitespace()
+                .filter(|k| e["keywords"][*k] != true)
+                .collect()
+        }))
+    };
+    let Some(missing) = lacking()? else {
+        return Ok(false);
+    };
+    if missing.is_empty() {
+        return Ok(true);
+    }
+    let patch: Map<String, Value> = missing
+        .iter()
+        .map(|k| (format!("keywords/{k}"), Value::Bool(true)))
+        .collect();
+    let mut update = Map::new();
+    update.insert(email.to_owned(), Value::Object(patch));
+    t.client
+        .set(
+            a,
+            "Email",
+            Set {
+                update,
+                ..Set::default()
+            },
+        )
+        .map_err(target)?;
+    Ok(lacking()?.is_some_and(|m| m.is_empty()))
+}
+
+/// Removes our own wrongly dated copies of messages that have since arrived rightly.
+pub(super) fn tidy(store: &mut Store, t: &Target) -> Result<()> {
+    for (name, a) in t.names.iter().zip(&t.accounts) {
+        let wrong: Vec<(String, String)> = {
+            let mut st = store
+                .db()
+                .prepare(
+                    "SELECT w.blob, w.sha256 FROM wrongs w JOIN arrived r USING (folder, uidvalidity, uid)
+                     WHERE w.account = ?1 AND r.state = 'done' AND r.blob != w.blob",
+                )
+                .map_err(sql)?;
+            st.query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(sql)?
+                .collect::<std::result::Result<_, _>>()
+                .map_err(sql)?
+        };
+        if wrong.is_empty() {
+            continue;
+        }
+        let there = held(&t.client, a, &every_email(&t.client, a)?)?;
+        let blobs: Vec<String> = wrong.iter().map(|w| w.0.clone()).collect();
+        let found = digests(&t.client, a, &blobs)?;
+        let destroy: Vec<String> = there
+            .iter()
+            .filter(|h| {
+                wrong
+                    .iter()
+                    .any(|(blob, sha)| *blob == h.blob && found.get(blob) == Some(sha))
+            })
+            .map(|h| h.email.clone())
+            .collect();
+        if destroy.is_empty() {
+            continue;
+        }
+        t.client
+            .set(
+                a,
+                "Email",
+                Set {
+                    destroy,
+                    ..Set::default()
+                },
+            )
+            .map_err(target)?;
+    }
+    Ok(())
+}
+
 /// A proven message of the work whose content left its account: moved or copied within the job's accounts it
 /// is followed, gone altogether it is marked lost and so brought again if the source still has it.
 pub(super) fn missing(store: &mut Store, t: &Target, work: &Work) -> Result<u64> {
     look_again(store, t)?;
-    let done: HashMap<Key, (String, String, String)> = {
+    let done: HashMap<Key, (String, String, String, i64)> = {
         let mut st = store
             .db()
             .prepare(
-                "SELECT folder, uidvalidity, uid, account, sha256, blob FROM arrived WHERE state = 'done'",
+                "SELECT folder, uidvalidity, uid, account, sha256, blob, received FROM arrived WHERE state = 'done'",
             )
             .map_err(sql)?;
         st.query_map([], |r| {
@@ -268,14 +427,14 @@ pub(super) fn missing(store: &mut Store, t: &Target, work: &Work) -> Result<u64>
                     r.get::<_, i64>(1)? as u64,
                     r.get::<_, i64>(2)? as u64,
                 ),
-                (r.get(3)?, r.get(4)?, r.get(5)?),
+                (r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?),
             ))
         })
         .map_err(sql)?
         .collect::<std::result::Result<_, _>>()
         .map_err(sql)?
     };
-    let current: Vec<(&Item, &(String, String, String))> = work
+    let current: Vec<(&Item, &(String, String, String, i64))> = work
         .messages
         .iter()
         .filter_map(|m| Some((m, done.get(&key(m))?)))
@@ -293,32 +452,36 @@ pub(super) fn missing(store: &mut Store, t: &Target, work: &Work) -> Result<u64>
         .collect();
     let gone: Vec<_> = current
         .iter()
-        .filter(|(_, (_, _, blob))| !there.contains(blob.as_str()))
+        .filter(|(_, (_, _, blob, _))| !there.contains(blob.as_str()))
         .collect();
     if gone.is_empty() {
         return Ok(0);
     }
     // Where else the content may be: every email that stands for no message yet.
     let mut used: HashSet<String> = done.values().map(|d| d.2.clone()).collect();
-    let mut free: Vec<(&str, String, String)> = Vec::new();
+    let mut free: Vec<(&str, String, String, &str)> = Vec::new();
     for ((name, list), a) in listed.iter().zip(&t.accounts) {
         let blobs: Vec<String> = list
             .iter()
             .filter(|h| !used.contains(&h.blob))
             .map(|h| h.blob.clone())
             .collect();
-        for (blob, sha) in digests(&t.client, a, &blobs)? {
-            free.push((name, blob, sha));
+        let found = digests(&t.client, a, &blobs)?;
+        for h in list {
+            if let Some(sha) = found.get(&h.blob) {
+                free.push((name, h.blob.clone(), sha.clone(), &h.received));
+            }
         }
     }
     let mut forgotten = 0;
     let tx = store.db_mut().transaction().map_err(sql)?;
-    for (item, (_, sha, _)) in gone {
+    for (item, (_, sha, _, received)) in gone {
+        let date = utc(*received);
         match free
             .iter()
-            .find(|(_, blob, s)| s == sha && !used.contains(blob))
+            .find(|(_, blob, s, at)| s == sha && *at == date && !used.contains(blob))
         {
-            Some((account, blob, _)) => {
+            Some((account, blob, _, _)) => {
                 used.insert(blob.clone());
                 tx.execute(
                     "UPDATE arrived SET account = ?4, blob = ?5 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
@@ -394,7 +557,7 @@ pub(super) fn taken_over(
         .db()
         .prepare_cached(
             "SELECT folder, uidvalidity, uid FROM arrived
-             WHERE state = 'done' AND sha256 = ?1 AND account = ?2 AND gm = ?4
+             WHERE state = 'done' AND sha256 = ?1 AND account = ?2 AND gm = ?4 AND received = ?7
                    AND (?4 != '' OR folder = ?5 AND uidvalidity != ?6)
              ORDER BY target != ?3, uid",
         )
@@ -407,7 +570,8 @@ pub(super) fn taken_over(
                 m.target,
                 gm,
                 m.item.folder,
-                m.item.uidvalidity as i64
+                m.item.uidvalidity as i64,
+                m.item.received.unwrap_or(0)
             ],
             |r| {
                 Ok((

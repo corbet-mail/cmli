@@ -29,6 +29,8 @@ pub enum Do {
     Then(Box<dyn FnOnce() + Send>),
     /// The server's JSON answer, changed.
     Edit(Box<dyn FnOnce(&mut Value) + Send>),
+    /// The server gets this request instead.
+    Send(Value),
 }
 
 type Hook = Arc<Mutex<Box<dyn FnMut(&str, &[u8]) -> Do + Send>>>;
@@ -94,6 +96,21 @@ fn pass(client: TcpStream, to: u16, hook: &Hook) -> std::io::Result<()> {
     let what = (hook.lock().unwrap())(&first, &body);
     if let Do::Reply(status, v) = &what {
         return say(&mut out, *status, v.to_string().as_bytes());
+    }
+    if let Do::Send(v) = &what {
+        body = v.to_string().into_bytes();
+        let text = String::from_utf8_lossy(&head);
+        head = text
+            .lines()
+            .map(|l| {
+                if l.to_ascii_lowercase().starts_with("content-length:") {
+                    format!("Content-Length: {}\r\n", body.len())
+                } else {
+                    format!("{l}\r\n")
+                }
+            })
+            .collect::<String>()
+            .into_bytes();
     }
     let mut server = TcpStream::connect(("127.0.0.1", to))?;
     server.write_all(&head)?;
@@ -1313,4 +1330,66 @@ fn post(port: u16, path: &str, auth: &str, q: &Value) {
     let mut a = String::new();
     s.read_to_string(&mut a).unwrap();
     assert!(a.starts_with("HTTP/1.1 200"), "{a}");
+}
+
+/// A message that arrived with another date than the source's, or without its keywords, is not proven by its
+/// content alone on the next run: the keywords are set, the wrongly dated one is brought again and our own
+/// wrong copy removed once the right one is there.
+#[test]
+fn a_wrong_date_or_missing_keywords_are_not_forgotten() {
+    let Some(t) = given("a_wrong_date_or_missing_keywords_are_not_forgotten") else {
+        return;
+    };
+    let mut m = some(6, "m");
+    for x in &mut m {
+        x.flags = vec!["\\Seen".into()];
+    }
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], m)]), "");
+    c.on(|_, body| {
+        if !has(body, "\"Email/import\"") {
+            return Do::Pass;
+        }
+        let mut q: Value = serde_json::from_slice(body).unwrap();
+        let mut all: Vec<&mut Value> = q["methodCalls"][0][1]["emails"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .collect();
+        all[0]["receivedAt"] = json!("2030-01-01T00:00:00Z");
+        all[1]["keywords"] = json!({});
+        Do::Send(q)
+    });
+    c.must("one wrongly dated, one unread", "run", 3, 6, 0, None);
+    c.off();
+    c.must("put right", "run", 0, 6, 0, None);
+    c.must("put right", "verify", 0, 6, 0, Some(6));
+    for m in c.server.read(&c.server.new_account()).values().flatten() {
+        let date = m.internal_date.as_deref().unwrap_or_default();
+        assert!(!date.contains("2030"), "{date}");
+        assert!(m.flags.iter().any(|f| f == "\\Seen"), "{:?}", m.flags);
+    }
+}
+
+/// A server that keeps saying another date: brought once more, then named and left at the source.
+#[test]
+fn a_date_that_stays_wrong_is_a_named_exception() {
+    let Some(t) = given("a_date_that_stays_wrong_is_a_named_exception") else {
+        return;
+    };
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], some(3, "m"))]), "");
+    c.on(|_, body| {
+        if !(has(body, "\"Email/get\"") && has(body, "\"receivedAt\"")) {
+            return Do::Pass;
+        }
+        Do::Edit(Box::new(|v| {
+            for e in v["methodResponses"][0][1]["list"].as_array_mut().unwrap() {
+                e["receivedAt"] = json!("2030-01-01T00:00:00Z");
+            }
+        }))
+    });
+    c.must("first", "run", 3, 3, 0, None);
+    c.must("brought once more", "run", 3, 6, 3, None);
+    c.must("and no third time", "run", 3, 6, 3, None);
+    c.must("named", "verify", 0, 6, 3, Some(0));
+    c.says("verify", &["3: arrived otherwise than they were sent"]);
 }

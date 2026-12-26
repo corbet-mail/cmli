@@ -6,7 +6,7 @@
 
 use super::plan::largest_taken;
 use super::target::{Held, Target, digests, every_email, held, mailbox_of, target, target_key};
-use super::{Key, SCHEMA, carried, key, sql};
+use super::{Key, SCHEMA, carried, key, sql, utc};
 use crate::disposable::disposable;
 use crate::journal::{self, Record};
 use crate::error::{Error, Result};
@@ -78,13 +78,15 @@ struct Row {
     /// What was brought, in bytes.
     size: u64,
     why: String,
+    /// The source's arrival date, which the copy must have.
+    received: i64,
 }
 
 fn rows(store: &Store) -> Result<HashMap<Key, Row>> {
     let mut st = store
         .db()
         .prepare(
-            "SELECT folder, uidvalidity, uid, state, account, sha256, blob, flags, size, why FROM arrived WHERE state != 'open'",
+            "SELECT folder, uidvalidity, uid, state, account, sha256, blob, flags, size, why, received FROM arrived WHERE state != 'open'",
         )
         .map_err(sql)?;
     st.query_map([], |r| {
@@ -102,6 +104,7 @@ fn rows(store: &Store) -> Result<HashMap<Key, Row>> {
                 flags: r.get(7)?,
                 size: r.get::<_, i64>(8)?.max(0) as u64,
                 why: r.get(9)?,
+                received: r.get(10)?,
             },
         ))
     })
@@ -134,14 +137,18 @@ impl Listed {
         })
     }
 
-    fn free(&self, h: &Held, sha: &str) -> bool {
-        self.sha.get(&h.blob).is_some_and(|s| s == sha) && !self.used.contains(&h.blob)
+    /// Whether this email is a copy of what was brought, with its date, that stands for no message yet.
+    /// Keywords are not asked: they were confirmed at arrival, and what somebody changed since is theirs.
+    fn free(&self, h: &Held, row: &Row) -> bool {
+        self.sha.get(&h.blob).is_some_and(|s| *s == row.sha)
+            && h.received == utc(row.received)
+            && !self.used.contains(&h.blob)
     }
 
     /// Claims the email of this blob id, if its content is still the one brought.
     fn claim_blob(&mut self, row: &Row) -> Option<usize> {
         let i = *self.at.get(&row.blob)?;
-        if !self.free(&self.there[i], &row.sha) {
+        if !self.free(&self.there[i], row) {
             return None;
         }
         self.used.insert(row.blob.clone());
@@ -222,6 +229,10 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
         let mut items: Vec<(&Item, &Row)> = Vec::new();
         for item in work.messages.iter().filter(|m| m.account == i) {
             match rows.get(&key(item)) {
+                None if item.received.is_none() => {
+                    proof.expected += 1;
+                    proof.stay("no arrival date at the source", 1);
+                }
                 // The survey has just seen it, so it is not gone.
                 Some(row) if row.state == "gone" => {
                     proof.expected += 1;
@@ -261,7 +272,7 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
                 || account
                     .there
                     .iter()
-                    .find(|h| account.free(h, &row.sha))
+                    .find(|h| account.free(h, row))
                     .map(|h| h.blob.clone())
                     .is_some_and(|blob| account.used.insert(blob));
             if !found {
@@ -291,7 +302,7 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
             let blob = account
                 .there
                 .iter()
-                .find(|h| account.free(h, &row.sha))?
+                .find(|h| account.free(h, row))?
                 .blob
                 .clone();
             Some(account.used.insert(blob))
@@ -369,7 +380,7 @@ fn prove(
     // Then by content, for what was copied and deleted since.
     for (item, row) in later {
         let wanted = mailbox_of(&folders, &target_key(work, item)?);
-        let free = |i: &usize| account.free(&account.there[*i], &row.sha);
+        let free = |i: &usize| account.free(&account.there[*i], row);
         let held = &account.there;
         let one = (0..held.len())
             .find(|i| {

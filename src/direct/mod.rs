@@ -28,7 +28,7 @@ mod verify;
 use carry::carry;
 pub use plan::{AccountPlan, Plan, plan};
 use plan::{largest_taken, plan_for, wanted_of};
-use resume::{missing, resume, snapshot};
+use resume::{missing, resume, snapshot, tidy};
 use target::{Target, folders, target_key};
 use transfer::transfer;
 pub use verify::{Proof, verify};
@@ -73,6 +73,17 @@ CREATE TABLE IF NOT EXISTS arrived(
   PRIMARY KEY(folder, uidvalidity, uid)
 );
 CREATE INDEX IF NOT EXISTS arrived_content ON arrived(sha256);
+-- a copy of ours that arrived with another date than the source's: removed once the message has arrived
+-- rightly. A message is brought again for this only once.
+CREATE TABLE IF NOT EXISTS wrongs(
+  folder TEXT NOT NULL,
+  uidvalidity INTEGER NOT NULL,
+  uid INTEGER NOT NULL,
+  account TEXT NOT NULL,
+  blob TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  PRIMARY KEY(folder, uidvalidity, uid)
+);
 -- the contents an account held when the last run began: none of them is a message of an interrupted batch
 CREATE TABLE IF NOT EXISTS before(account TEXT NOT NULL, blob TEXT NOT NULL, PRIMARY KEY(account, blob));
 ";
@@ -322,6 +333,7 @@ pub fn run(
         )?;
     }
     check(store, &t, work, &todo, summary)?;
+    tidy(store, &t)?;
     Ok(())
 }
 
