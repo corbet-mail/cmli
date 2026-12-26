@@ -16,7 +16,8 @@ around it that makes a mailbox move safe to run once and safe to repeat:
 | `report` | Reads the inventory file (no network) and prints tables: who writes, to which addresses (plus parts included), how much is mail from lists or machines, whom the owner ever wrote to, per year and per label. | available |
 | `sort` | Applies the owner's sorting table to the inventory (no network): every message gets one recorded outcome, an address of the target account (its plus part is a folder), a special folder, left where it is, or review. `--dry-run` shows the effect and writes nothing. | available |
 | `run` | Drives the import (source into a local archive) and the export (archive into the target account) for one job. A rerun converges instead of duplicating; `--dry-run` plans without writing to the target. | available |
-| `extract` | Gets the messages out of what a mail program left on disk (Apple Mail's `.emlx` files, an Outlook for Mac `.olm` archive, a tree of `.eml` files) into one `.eml` file per message, one mbox and a checksum manifest. Reads local files only. | available |
+| `extract` | Gets the messages out of what a mail program left on disk (Apple Mail's `.emlx` files, an Outlook for Mac `.olm` archive, a tree of `.eml` files, the newer Outlook for Mac's cache, a `.pst` file) into one `.eml` file per message, one mbox and a checksum manifest. Reads local files only. | available |
+| `carve` | Finds each domain in any binary file, as ASCII and as UTF-16LE, and writes one JSON line per hit with its offset and context. Reads and writes local files only. | available |
 | `dedupe` | Merges mbox files into one without repeated messages. Reads and writes local files only. | available |
 | `verify` | Compares the source listing, the engine's archive and the target, message by message, and writes a receipt when everything is proven. | available |
 | `empty` | Removes from an IMAP source exactly the messages the receipt proves are in the target. Never part of any default flow; changes nothing unless given the confirmation phrase it prints. | available |
@@ -148,10 +149,13 @@ table; the next `sort` replaces the outcomes in one transaction.
 program left on a disk, `extract` turns it into plain files first:
 
 ```
-cmli extract apple-mail <account-dir> --out <dir> [--domain example.org]...
-cmli extract olm        <archive.olm>  --out <dir> [--domain example.org]...
-cmli extract eml        <tree>         --out <dir> [--domain example.org]...
+cmli extract apple-mail  <account-dir> --out <dir> [--domain example.org]...
+cmli extract olm         <archive.olm> --out <dir> [--domain example.org]...
+cmli extract eml         <tree>        --out <dir> [--domain example.org]...
+cmli extract outlook-mac <profile>     --out <dir> [--domain example.org]... [--no-attachments]
+cmli extract pst         <file.pst>    --out <dir> [--domain example.org]...
 cmli dedupe --out merged.mbox first.mbox second.mbox ...
+cmli carve <file> --domain example.org... --out hits.jsonl
 ```
 
 | Kind | Reads | Notes |
@@ -159,6 +163,8 @@ cmli dedupe --out merged.mbox first.mbox second.mbox ...
 | `apple-mail` | Every `.emlx` file below an Apple Mail account directory | The byte count line and the trailing property list are dropped; the message is written as it is. Files named `*.partial.emlx` (never fully downloaded) are skipped. The folder is the nearest `*.mbox` directory. |
 | `olm` | An Outlook for Mac `.olm` archive (a ZIP of one XML file per message) | When the XML holds the complete RFC 822 text it is taken as it is. Otherwise the message is rebuilt from the XML fields and carries the header `X-Cmli-Rebuilt: olm`, so a rebuilt message is never mistaken for an original. The field names are the ones the earlier script used; not checked against a real archive. |
 | `eml` | Every `*.eml` file below a directory | For a cache that keeps complete messages among other files (forwarded mail inside an attachment store, an export folder). |
+| `outlook-mac` | The newer Outlook for Mac's local cache: complete `.eml` messages below `Files/S0/<n>/Attachments/`, HTML bodies below `Files/S0/<n>/EFMData/` as `*.dat`, and every other file below an `Attachments/` directory | The message store itself (`HxStore.hxd`) is an undocumented format and is not read. Messages go through the sink like `eml`, with the path relative to the profile as folder. Bodies are copied byte for byte to `bodies/S0-<n>__<stem>.html`; with `--domain`, only bodies containing `@domain` or `.domain` (case-blind) are kept. Attachments are copied byte for byte to `attachments/` (the path inside `Attachments/`, `/` as `__`, safe names, no overwriting) unless `--no-attachments` is given. **The domain filter cannot be applied to attachments**: which message one belongs to is recorded only in the closed store, so every attachment is copied whether or not its message was kept. |
+| `pst` | An Outlook `.pst` file (Unicode and ANSI), read with Microsoft's `outlook-pst` crate | A PST stores properties, not RFC 822 text: the transport headers, plain and HTML bodies separately, and attachments as objects. Every message is therefore **rebuilt**: the transport headers without `Content-Type`, `Content-Transfer-Encoding` and `MIME-Version`, then new MIME headers (plain text, HTML or both, UTF-8, quoted-printable or base64) and the attachments read with the crate's own attachment readers. The recipient table gives `To`/`Cc`/`Bcc`; the display properties only when the table is missing or empty. `From` is the person sending in the sender's behalf when that person has an SMTP address, else the sender, with a `Sender:` header when both differ; an Exchange address is no address and goes into `X-Cmli-Exchange-From:`. An embedded message attachment is rebuilt with the same rebuild and attached as `message/rfc822` (its own attachments are named in it as not contained, because they cannot be reached from the trait object). A message with neither plain nor HTML body but with compressed RTF says so and carries the RTF bytes as `body.rtf.compressed`. An attachment that cannot be read is never written as an empty file: a text part in its place says so, the report gets an `attachments_unreadable` line and the run exits 1. Attachment MIME types are kept only as `token/token` in printable ASCII, and non-ASCII attachment names survive as RFC 2231 `filename*=` beside an ASCII fallback. HTML and String8 text are decoded with the code pages the message names. Every rebuilt message carries `X-Cmli-Rebuilt: pst`. A damaged message is named by folder and row number and skipped; a panic inside the reader is caught around the tables, each message and each attachment and reported the same way, and the run exits 1. |
 
 The output directory must be new or empty (a rerun into a used directory is refused) and receives:
 
@@ -166,18 +172,38 @@ The output directory must be new or empty (a rerun into a used directory is refu
 |---|---|
 | `eml/<folder>__<name>.eml` | One file per kept message, the bytes exactly as found (never parsed and written again). Names hold letters, digits, `.`, `_`, `-`; equal names get `-2`, `-3`. |
 | `extracted.mbox` (`--mbox-name`) | The same messages in one mbox (`mboxrd` quoting), in the order found. It is a valid `takeout` source for a job. |
-| `manifest.sha256` | `sha256sum`-format lines for every `.eml` file; `sha256sum -c manifest.sha256` inside the directory checks it. |
+| `manifest.sha256` | `sha256sum`-format lines for every `.eml` file (and, for `outlook-mac`, every body and attachment); `sha256sum -c manifest.sha256` inside the directory checks it. |
+| `bodies/` (`outlook-mac` only) | One `<store>__<stem>.html` per kept body, the bytes exactly as found. |
+| `attachments/` (`outlook-mac` only) | The copied attachment files, streamed so no whole attachment is held in memory. |
+| `attachments.jsonl` (`outlook-mac` only, when any attachment was copied) | One JSON object per attachment: `source`, `stored_as`, `sha256`, `size`, `suffix`. |
 
 * `--domain` (repeatable, `@` optional, case-blind) keeps only messages that have an address of exactly that
   domain in `From`, `To`, `Cc`, `Bcc`, `Reply-To`, `Sender` or `Return-Path`. Subdomains do not match.
 * An input that is not a message (a damaged file, a half-downloaded one) is named in the report, never
-  quoted; everything else is still written and the exit status is 1. `--json` prints the report as data.
+  quoted; everything else is still written and the exit status is 1. A PST attachment that cannot be
+  read is named the same way (`Folder/3: name`, in the report and in the `attachments_unreadable`
+  JSON field) and also ends the run with exit 1. `--json` prints the report as data. The text report
+  prints `bodies:` and `attachments:` only when there are any.
 * The inputs are never changed, and nothing is sent anywhere.
 
 `dedupe` reads the mbox files in the order given and writes the first copy of every message. Two messages are
 the same when their Message-ID is the same; without a Message-ID, when sender, date, subject and the first
 2000 bytes of the body (as stored, line endings ignored) are the same. It writes a new file only (an existing
 output is refused, a failed run leaves nothing behind) and reports how many messages each input added.
+
+`carve` searches any binary file for domains — a damaged database, a memory or disk image, a store whose
+format is not understood — as ASCII and as UTF-16LE, case-blind. At least one `--domain` is required; an
+empty or `@`-only domain is refused with exit 2, and domains that are equal after normalization are
+searched once. An existing output file is refused, and a failed run removes its partial output. The file is read in overlapping 1 MiB blocks, so a hit on a block border is
+found once and a file of many gigabytes needs little memory. Each hit is one JSON line: `source`, `domain`
+(as asked for), `encoding` (`ascii` or `utf16`), `offset`, `window` (the 4096 bytes each side, clamped to
+the file) and `fragments` with the printable runs of at least six characters in that window, per encoding.
+It proves only that the bytes are there; it does not reconstruct the message they came from.
+
+Limits that apply to `extract`'s newer kinds: the Outlook for Mac store `HxStore.hxd` is not read at all
+(bodies without headers and loose attachment files are what can be saved), and a PST message's original
+MIME structure is gone, so what is written is a correct rebuilt message carrying the header
+`X-Cmli-Rebuilt: pst`, not the message as it was sent. Nothing quoted from a damaged input is ever written.
 
 ## What `survey` keeps and `report` shows
 

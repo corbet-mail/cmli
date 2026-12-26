@@ -13,13 +13,16 @@
 pub mod apple;
 pub mod eml;
 pub mod olm;
+pub mod outlook_mac;
+pub mod pst;
 
 use crate::error::{Error, Result};
 use crate::{headers, mbox, stage};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The address headers the domain filter looks at.
@@ -54,6 +57,19 @@ pub struct Item {
     pub raw: Vec<u8>,
 }
 
+/// One copied file that is not a message: a body without headers, or an attachment.
+#[derive(Debug, Serialize)]
+pub struct ExtraFile {
+    /// Where the file lives in the source (a path relative to the profile).
+    pub source: String,
+    /// Where it was stored, relative to the output directory.
+    pub stored_as: String,
+    pub sha256: String,
+    pub size: u64,
+    /// The file name suffix (`.pdf`, `.txt`), or an empty string when there is none.
+    pub suffix: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub scanned: u64,
@@ -68,6 +84,16 @@ pub struct Report {
     pub eml_dir: PathBuf,
     pub mbox: PathBuf,
     pub manifest: PathBuf,
+    /// Bodies without headers, copied as they are (Outlook for Mac cache).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<ExtraFile>,
+    /// Attachments copied as they are (Outlook for Mac cache).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ExtraFile>,
+    /// Attachments of rebuilt messages that could not be read (`Folder/3: name`); they are in
+    /// their message as a text part saying so. Counted separately, like unreadable messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments_unreadable: Vec<String>,
 }
 
 impl Report {
@@ -87,6 +113,18 @@ impl Report {
             self.eml_dir.display(),
             self.manifest.display()
         );
+        if !self.bodies.is_empty() {
+            out.push_str(&format!("bodies:     {}\n", self.bodies.len()));
+        }
+        if !self.attachments.is_empty() {
+            out.push_str(&format!("attachments: {}\n", self.attachments.len()));
+        }
+        if !self.attachments_unreadable.is_empty() {
+            out.push_str(&format!(
+                "attachments unreadable: {}\n",
+                self.attachments_unreadable.len()
+            ));
+        }
         if !self.by_folder.is_empty() {
             out.push_str("\nmessages per folder:\n");
             let mut rows: Vec<_> = self.by_folder.iter().collect();
@@ -117,6 +155,7 @@ pub struct Sink {
     eml_dir: PathBuf,
     mbox_path: PathBuf,
     manifest_path: PathBuf,
+    attachments_path: PathBuf,
     mbox: BufWriter<fs::File>,
     manifest: Vec<(String, String)>,
     used: HashSet<String>,
@@ -148,7 +187,14 @@ impl Sink {
         let eml_dir = out.join("eml");
         let mbox_path = out.join(&opts.mbox_name);
         let manifest_path = out.join("manifest.sha256");
-        if mbox_path.exists() || manifest_path.exists() || non_empty(&eml_dir) {
+        let attachments_path = out.join("attachments.jsonl");
+        if mbox_path.exists()
+            || manifest_path.exists()
+            || attachments_path.exists()
+            || non_empty(&eml_dir)
+            || non_empty(&out.join("bodies"))
+            || non_empty(&out.join("attachments"))
+        {
             return Err(Error::Refused(format!(
                 "{} already holds output of an earlier run; use a new directory",
                 out.display()
@@ -164,6 +210,7 @@ impl Sink {
             eml_dir: eml_dir.clone(),
             mbox_path: mbox_path.clone(),
             manifest_path: manifest_path.clone(),
+            attachments_path,
             mbox: BufWriter::new(file),
             manifest: Vec::new(),
             used: HashSet::new(),
@@ -177,6 +224,9 @@ impl Sink {
                 eml_dir,
                 mbox: mbox_path,
                 manifest: manifest_path,
+                bodies: Vec::new(),
+                attachments: Vec::new(),
+                attachments_unreadable: Vec::new(),
             },
         })
     }
@@ -187,6 +237,18 @@ impl Sink {
         self.report.unreadable += 1;
         if self.report.unreadable_names.len() < MAX_NAMED_ERRORS {
             self.report.unreadable_names.push(what.into());
+        }
+    }
+
+    /// Notes an attachment of a rebuilt message that could not be read. Like an unreadable
+    /// message it is named in the report and ends the run with exit 1 (see `main`).
+    pub fn note_attachment_unreadable(&mut self, what: impl Into<String>) {
+        if self.report.attachments_unreadable.len() < MAX_NAMED_ERRORS {
+            self.report.attachments_unreadable.push(what.into());
+        } else {
+            // The count still has to be right when the names are capped; keep one marker per
+            // further attachment so the length stays the count.
+            self.report.attachments_unreadable.push(what.into());
         }
     }
 
@@ -217,6 +279,69 @@ impl Sink {
         Ok(())
     }
 
+    /// The domain filter, in the form this sink keeps it (lowercase, without a leading `@`).
+    pub fn domains(&self) -> &[String] {
+        &self.domains
+    }
+
+    /// Takes one body without headers: an HTML fragment copied byte for byte into `bodies/`.
+    /// The name is made unique like message names, so two bodies whose names become equal after
+    /// [`safe_name`] never stop the run. A copy that fails halfway leaves no partial file and is
+    /// reported as unreadable. `source` names the file in the source, for the report.
+    pub fn offer_body(&mut self, source: &str, stored_as: &str, raw: &[u8]) -> Result<()> {
+        let name = self.unique_extra(stored_as);
+        let dir = self.out_dir().join("bodies");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(&name);
+        let opened = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(raw));
+        if let Err(e) = opened {
+            let _ = fs::remove_file(&path);
+            self.unreadable(source.to_owned());
+            return Err(Error::Io(format!("{}: {e}", path.display())));
+        }
+        let hash = stage::sha256(raw);
+        self.manifest.push((hash.clone(), format!("bodies/{name}")));
+        self.report.bodies.push(ExtraFile {
+            source: source.to_owned(),
+            stored_as: format!("bodies/{name}"),
+            sha256: hash,
+            size: raw.len() as u64,
+            suffix: suffix_of(&name),
+        });
+        Ok(())
+    }
+
+    /// Copies one attachment file, streaming it so that no whole attachment is held in memory.
+    /// It lands in `attachments/` under `stored_as`, made unique the same way message names are.
+    /// Returns the name it was stored as, relative to the output directory.
+    pub fn offer_attachment(
+        &mut self,
+        source_path: &Path,
+        source: &str,
+        wanted: &str,
+    ) -> Result<String> {
+        let name = self.unique_extra(wanted);
+        let dir = self.out_dir().join("attachments");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(&name);
+        let (hash, size) = copy_streaming(source_path, &path)?;
+        self.manifest
+            .push((hash.clone(), format!("attachments/{name}")));
+        let stored_as = format!("attachments/{name}");
+        self.report.attachments.push(ExtraFile {
+            source: source.to_owned(),
+            stored_as: stored_as.clone(),
+            sha256: hash,
+            size,
+            suffix: suffix_of(&name),
+        });
+        Ok(stored_as)
+    }
+
     /// Writes the manifest and closes the files.
     pub fn finish(mut self) -> Result<Report> {
         self.mbox.flush()?;
@@ -225,8 +350,60 @@ impl Sink {
             text.push_str(&format!("{hash}  {file}\n"));
         }
         fs::write(&self.manifest_path, text)?;
+        if !self.report.attachments.is_empty() {
+            let mut jsonl = String::new();
+            for a in &self.report.attachments {
+                jsonl.push_str(&serde_json::to_string(a).map_err(|e| Error::Io(e.to_string()))?);
+                jsonl.push('\n');
+            }
+            fs::write(&self.attachments_path, jsonl)?;
+        }
         let _ = &self.mbox_path;
         Ok(self.report)
+    }
+
+    fn out_dir(&self) -> PathBuf {
+        self.manifest_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default()
+    }
+
+    /// A unique extra name: `-2`, `-3` go before the suffix (`a-2.pdf`), not after it. The
+    /// base is cut at 180 bytes first, the suffix kept whole, so a cut name still ends in it.
+    fn unique_extra(&mut self, wanted: &str) -> String {
+        let (stem, suffix) = wanted
+            .rsplit_once('.')
+            .filter(|(head, tail)| {
+                !head.is_empty()
+                    && !tail.is_empty()
+                    && tail.len() <= 12
+                    && tail.chars().all(|c| c.is_ascii_alphanumeric())
+            })
+            .map_or((wanted, ""), |(head, tail)| (head, tail));
+        let suffix = if suffix.is_empty() {
+            String::new()
+        } else {
+            format!(".{suffix}")
+        };
+        let mut base = stem.to_owned();
+        let room = 180usize.saturating_sub(suffix.len());
+        if base.len() > room {
+            base.truncate(room);
+            while !base.is_char_boundary(base.len()) {
+                base.pop();
+            }
+        }
+        let mut candidate = format!("{base}{suffix}");
+        let mut n = 1;
+        while !self
+            .used
+            .insert(format!("extra:{candidate}").to_ascii_lowercase())
+        {
+            n += 1;
+            candidate = format!("{base}-{n}{suffix}");
+        }
+        candidate
     }
 
     fn unique_name(&mut self, folder: &str, name: &str) -> String {
@@ -250,6 +427,67 @@ impl Sink {
 
 fn non_empty(dir: &Path) -> bool {
     fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some())
+}
+
+/// A plain file name made safe the way message names are, with `/` becoming `__` so a path stays readable.
+/// The result never contains a separator and never starts with a dot.
+pub fn safe_name(text: &str) -> String {
+    sanitize(text)
+}
+
+/// The suffix of a stored name (`.pdf`), or an empty string when there is none.
+fn suffix_of(name: &str) -> String {
+    name.rsplit_once('.')
+        .filter(|(head, tail)| {
+            !head.is_empty()
+                && !tail.is_empty()
+                && tail.len() <= 12
+                && tail.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+        .map_or_else(String::new, |(_, tail)| format!(".{tail}"))
+}
+
+/// Copies a file in chunks, hashing as it goes; the destination must not exist. A copy that
+/// fails halfway removes its partial file before the error is returned.
+fn copy_streaming(source: &Path, target: &Path) -> Result<(String, u64)> {
+    let mut input = BufReader::new(
+        fs::File::open(source).map_err(|e| Error::Io(format!("{}: {e}", source.display())))?,
+    );
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .map_err(|e| Error::Io(format!("{}: {e}", target.display())))?;
+    let mut hasher = Sha256::new();
+    let mut size: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    let result: Result<()> = loop {
+        let n = match input.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                drop(output);
+                let _ = fs::remove_file(target);
+                return Err(Error::Io(format!("{}: {e}", source.display())));
+            }
+        };
+        if n == 0 {
+            break Ok(());
+        }
+        if let Err(e) = output.write_all(&buf[..n]) {
+            drop(output);
+            let _ = fs::remove_file(target);
+            return Err(Error::Io(format!("{}: {e}", target.display())));
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    };
+    let _ = result;
+    let hash: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((hash, size))
 }
 
 /// A file name made of letters, digits, `.`, `_` and `-` only; `/` becomes `__` so a folder path stays readable.
@@ -329,5 +567,100 @@ pub fn relative(root: &Path, path: &Path) -> String {
 pub fn note_bad_dirs(sink: &mut Sink, root: &Path, bad: &[PathBuf]) {
     for dir in bad {
         sink.unreadable(format!("{}/", relative(root, dir)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sink(dir: &Path) -> Sink {
+        Sink::create(
+            dir,
+            &Options {
+                domains: Vec::new(),
+                mbox_name: "extracted.mbox".to_owned(),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_body_whose_name_collides_after_sanitizing_is_made_unique() {
+        let dir = std::env::temp_dir().join(format!("cmli-sink-body-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = sink(&dir);
+        s.offer_body("src/a b.dat", "body.html", b"<p>one</p>")
+            .unwrap();
+        s.offer_body("src/a_b.dat", "body.html", b"<p>two</p>")
+            .unwrap();
+        let names: Vec<String> = fs::read_dir(dir.join("bodies"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"body.html".to_owned()), "{names:?}");
+        assert!(names.contains(&"body-2.html".to_owned()), "{names:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_unique_number_goes_before_the_suffix_even_after_a_cut() {
+        let dir = std::env::temp_dir().join(format!("cmli-sink-attach-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = sink(&dir);
+        assert_eq!(s.unique_extra("a.pdf"), "a.pdf");
+        assert_eq!(s.unique_extra("a.pdf"), "a-2.pdf");
+        assert_eq!(s.unique_extra("a.pdf"), "a-3.pdf");
+        assert_eq!(s.unique_extra("noext"), "noext");
+        assert_eq!(s.unique_extra("noext"), "noext-2");
+        let long = format!("{}.pdf", "x".repeat(200));
+        let first = s.unique_extra(&long);
+        assert_eq!(first.len(), 180, "{first}");
+        assert!(first.ends_with(".pdf"), "{first}");
+        let second = s.unique_extra(&long);
+        assert!(second.ends_with("-2.pdf"), "{second}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_that_fails_halfway_leaves_no_partial_file() {
+        let dir = std::env::temp_dir().join(format!("cmli-sink-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("partial.bin");
+        fs::create_dir_all(&dir).unwrap();
+        // a directory as the source opens but fails on read, after the target was created:
+        // the copy helper must remove that partial file
+        let source_dir = dir.join("srcdir");
+        fs::create_dir_all(&source_dir).unwrap();
+        assert!(copy_streaming(&source_dir, &target).is_err());
+        assert!(!target.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_text_report_prints_bodies_and_attachments_only_when_there_are_any() {
+        let dir = std::env::temp_dir().join(format!("cmli-sink-report-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let s = sink(&dir);
+        let report = s.finish().unwrap();
+        let rendered = report.render(&[]);
+        assert!(!rendered.contains("bodies:"), "{rendered}");
+        assert!(!rendered.contains("attachments:"), "{rendered}");
+        assert!(!rendered.contains("attachments unreadable"), "{rendered}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_attachment_is_named_with_its_folder_and_row() {
+        let dir = std::env::temp_dir().join(format!("cmli-sink-note-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = sink(&dir);
+        s.note_attachment_unreadable("Inbox/3: broken.pdf".to_owned());
+        let report = s.finish().unwrap();
+        assert_eq!(report.attachments_unreadable, ["Inbox/3: broken.pdf"]);
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("\"attachments_unreadable\""), "{json}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

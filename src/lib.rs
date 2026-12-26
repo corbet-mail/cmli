@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod archive;
+pub mod carve;
 pub mod dates;
 pub mod dedupe;
 pub mod empty;

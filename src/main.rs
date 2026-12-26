@@ -76,16 +76,51 @@ enum ExtractKind {
         #[command(flatten)]
         args: ExtractArgs,
     },
+    /// The newer Outlook for Mac's local cache: complete `.eml` messages and HTML bodies
+    /// beside the closed store, plus the attachment files lying there. `--domain` filters the
+    /// messages, and the bodies by `@domain`/`.domain`; it cannot filter the attachments
+    /// (which message one belongs to is only in the closed store), so use --no-attachments
+    /// to leave those out.
+    OutlookMac {
+        /// The profile directory.
+        input: PathBuf,
+        /// Do not copy the attachment files.
+        #[arg(long)]
+        no_attachments: bool,
+        #[command(flatten)]
+        args: ExtractArgs,
+    },
+    /// An Outlook `.pst` file (Unicode or ANSI). Messages are rebuilt (X-Cmli-Rebuilt: pst)
+    /// because a PST stores bodies and attachments as properties, not as MIME.
+    Pst {
+        /// The `.pst` file.
+        input: PathBuf,
+        #[command(flatten)]
+        args: ExtractArgs,
+    },
 }
 
 #[derive(Subcommand)]
 enum Command {
     /// Get the messages out of what a mail program left on disk (Apple Mail, an Outlook for Mac archive, a tree
-    /// of `.eml` files) into `.eml` files, one mbox and a checksum manifest. Nothing at the input is changed;
-    /// the mbox can be the `takeout` source of a job.
+    /// of `.eml` files, the newer Outlook for Mac's cache, a `.pst` file) into `.eml` files, one mbox and a
+    /// checksum manifest. Nothing at the input is changed; the mbox can be the `takeout` source of a job.
     Extract {
         #[command(subcommand)]
         kind: ExtractKind,
+    },
+    /// Find each domain in any binary file, as ASCII and as UTF-16LE, case-blind. One JSON line per hit
+    /// with its offset, a 4096-byte window each side, and the printable fragments in that window.
+    /// The file is read in overlapping blocks; the output file must not exist.
+    Carve {
+        /// The file to search.
+        file: PathBuf,
+        /// A domain to find (`@` optional). Repeat for several domains; at least one is required.
+        #[arg(long = "domain", required = true)]
+        domains: Vec<String>,
+        /// The JSONL file to write.
+        #[arg(long, short)]
+        out: PathBuf,
     },
     /// Merge mbox files into one mbox without repeated messages (same Message-ID, or the same sender, date,
     /// subject and start of the body). The first copy wins. The output file must not exist.
@@ -190,7 +225,9 @@ fn dispatch(cli: Cli) -> Result<()> {
             let (input, args) = match &kind {
                 ExtractKind::AppleMail { input, args }
                 | ExtractKind::Olm { input, args }
-                | ExtractKind::Eml { input, args } => (input, args),
+                | ExtractKind::Eml { input, args }
+                | ExtractKind::OutlookMac { input, args, .. }
+                | ExtractKind::Pst { input, args } => (input, args),
             };
             let mut sink = extract::Sink::create(
                 &args.out,
@@ -203,6 +240,10 @@ fn dispatch(cli: Cli) -> Result<()> {
                 ExtractKind::AppleMail { .. } => extract::apple::run(input, &mut sink)?,
                 ExtractKind::Olm { .. } => extract::olm::run(input, &mut sink)?,
                 ExtractKind::Eml { .. } => extract::eml::run(input, &mut sink)?,
+                ExtractKind::OutlookMac { no_attachments, .. } => {
+                    extract::outlook_mac::run(input, &mut sink, no_attachments)?
+                }
+                ExtractKind::Pst { .. } => extract::pst::run(input, &mut sink)?,
             }
             let report = sink.finish()?;
             if args.json {
@@ -214,12 +255,18 @@ fn dispatch(cli: Cli) -> Result<()> {
             } else {
                 print!("{}", report.render(&args.domains));
             }
-            if report.unreadable > 0 {
+            if report.unreadable > 0 || !report.attachments_unreadable.is_empty() {
                 return Err(cmli::error::Error::Io(format!(
-                    "{} inputs could not be read as messages (everything else was written)",
-                    report.unreadable
+                    "{} inputs could not be read as messages and {} attachments could not be read (everything else was written)",
+                    report.unreadable,
+                    report.attachments_unreadable.len()
                 )));
             }
+            Ok(())
+        }
+        Command::Carve { file, domains, out } => {
+            let report = cmli::carve::run(&file, &domains, &out)?;
+            print!("{}", report.render());
             Ok(())
         }
         Command::Dedupe { out, json, inputs } => {
