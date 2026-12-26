@@ -223,6 +223,9 @@ enum Command {
         /// Plan only: nothing is written anywhere.
         #[arg(long)]
         dry_run: bool,
+        /// Bring at most this many messages, the oldest first: the same ones every time. With a sorting table.
+        #[arg(long)]
+        limit: Option<usize>,
     },
 }
 
@@ -429,7 +432,11 @@ fn dispatch(cli: Cli) -> Result<()> {
             };
             Ok(())
         }
-        Command::Run { job, dry_run } => {
+        Command::Run {
+            job,
+            dry_run,
+            limit,
+        } => {
             let job = Job::load(&job)?;
             let _lock = job.lock()?;
             if job.sorting.is_some() && job.source.kind != SourceKind::Jmap {
@@ -437,7 +444,12 @@ fn dispatch(cli: Cli) -> Result<()> {
                     allow_cleartext: job.source.allow_cleartext,
                     ..cmli::imap::Options::default()
                 };
-                return direct::command::run(&job, dry_run, opts, &mut std::io::stdout());
+                return direct::command::run(&job, dry_run, limit, opts, &mut std::io::stdout());
+            }
+            if limit.is_some() {
+                return Err(cmli::error::Error::Config(
+                    "--limit is for a run with a sorting table over an IMAP source".into(),
+                ));
             }
             let report = engine::run(
                 &job,

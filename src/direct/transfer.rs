@@ -350,15 +350,23 @@ pub(super) fn import(
                     .received
                     .is_none_or(|r| e["receivedAt"].as_str() == Some(utc(r).as_str()))
         });
+        // a target that cannot hold such a date is not asked again: the message stays at the source
+        let early = !proven
+            && found.get(blob) == Some(&m.sha)
+            && m.item.received.is_some_and(|r| {
+                r < 0 && email.is_some_and(|e| e["receivedAt"].as_str() != Some(utc(r).as_str()))
+            });
         let id = email.and_then(|e| e["id"].as_str()).unwrap_or_default();
         tx.execute(
             "UPDATE arrived SET state = ?4, email = ?5 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
-            params![m.item.folder, m.item.uidvalidity as i64, m.item.uid as i64, if proven { "done" } else { "bad" }, id],
+            params![m.item.folder, m.item.uidvalidity as i64, m.item.uid as i64, if proven { "done" } else if early { "early" } else { "bad" }, id],
         )
         .map_err(sql)?;
         if proven {
             summary.imported += 1;
             summary.bytes += m.raw.len() as u64;
+        } else if early {
+            summary.early += 1;
         } else {
             summary.bad += 1;
         }
@@ -420,6 +428,7 @@ pub(super) fn transfer(
     let listed: HashSet<Key> = work.messages.iter().map(key).collect();
     let adopted_before = summary.adopted;
     let bad_before = summary.bad;
+    let early_before = summary.early;
     // An account that has no room left: its mail is not read from the source for nothing.
     let full: Vec<AtomicBool> = t.names.iter().map(|_| AtomicBool::new(false)).collect();
     let full = &full[..];
@@ -488,7 +497,8 @@ pub(super) fn transfer(
     let brought = summary.imported + (summary.adopted - adopted_before);
     summary.arrived += brought;
     summary.left_to_do = (todo.len() as u64).saturating_sub(
-        brought + summary.vanished + (summary.refused - too_large) + (summary.bad - bad_before),
+        brought + summary.vanished + (summary.refused - too_large) + (summary.bad - bad_before)
+            + (summary.early - early_before),
     );
     result
 }

@@ -12,6 +12,7 @@ use crate::inventory::Store;
 use crate::job::Job;
 use crate::sorting::{Item, Work};
 use cmll::Value;
+use rusqlite::OptionalExtension as _;
 use serde_json::Map;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -50,7 +51,8 @@ CREATE TABLE IF NOT EXISTS arrived(
   uidvalidity INTEGER NOT NULL,
   uid INTEGER NOT NULL,
   -- open (about to be imported), done (proven), bad (arrived otherwise than sent), gone (not delivered),
-  -- refused (the target would not take it: asked again by the next run)
+  -- refused (the target would not take it: asked again by the next run), early (dated before 1970, which the
+  -- target did not keep)
   state TEXT NOT NULL,
   sha256 TEXT NOT NULL DEFAULT '',
   account TEXT NOT NULL DEFAULT '',
@@ -113,6 +115,15 @@ pub struct Summary {
     /// Arrived otherwise than sent, in this run or an earlier one.
     pub bad: u64,
     pub left_to_do: u64,
+    /// Without an arrival date at the source: not brought, since the target would date them now.
+    pub undated: u64,
+    /// Arrived before 1970 at the source, and the target gives them another date: they stay at the source.
+    pub early: u64,
+    /// At the target as the source delivered them, which is less than the size it lists, in this run or an
+    /// earlier one.
+    pub short: u64,
+    /// Still to bring, but not among the first `--limit` messages.
+    pub beyond_limit: u64,
     /// Messages whose keywords changed at the source and were changed at the target to match.
     pub flags_carried: u64,
     /// Deleted at the target since it arrived, and brought again.
@@ -180,7 +191,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn handled(store: &Store) -> Result<HashSet<Key>> {
-    keys(store, "state IN ('done', 'bad')")
+    keys(store, "state IN ('done', 'bad', 'early')")
 }
 
 fn bad(store: &Store) -> Result<HashSet<Key>> {
@@ -271,13 +282,48 @@ fn check(
     Ok(())
 }
 
-/// Brings everything the work lists that is not proven yet. `summary` is filled as the run goes, so that
+/// The first `limit` messages of the work that can be brought, the oldest arrivals first: the same ones every
+/// time, whatever of them has arrived, and mail that comes later comes after them.
+fn first(work: &Work, limit: usize, largest: u64) -> HashSet<Key> {
+    let mut items: Vec<&Item> = work
+        .messages
+        .iter()
+        .filter(|i| i.received.is_some() && i.size <= largest)
+        .collect();
+    items.sort_by(|a, b| (a.received, &a.folder, a.uid).cmp(&(b.received, &b.folder, b.uid)));
+    items.into_iter().take(limit).map(key).collect()
+}
+
+/// How many proven messages were delivered with less than the size the source lists.
+fn short(store: &Store, work: &Work) -> Result<u64> {
+    let mut st = store
+        .db()
+        .prepare(
+            "SELECT size FROM arrived WHERE state = 'done' AND folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+        )
+        .map_err(sql)?;
+    let mut n = 0;
+    for m in &work.messages {
+        let size: Option<i64> = st
+            .query_row(
+                rusqlite::params![m.folder, m.uidvalidity as i64, m.uid as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        n += u64::from(size.is_some_and(|s| (s.max(0) as u64) < m.size));
+    }
+    Ok(n)
+}
+
+/// Brings everything the work lists that is not proven yet, or only the first `limit` of it. `summary` is filled as the run goes, so that
 /// what arrived and what is left can be said also when it stops.
 pub fn run(
     job: &Job,
     store: &mut Store,
     work: &Work,
     source: Options,
+    limit: Option<usize>,
     out: &mut dyn Write,
     summary: &mut Summary,
 ) -> Result<()> {
@@ -299,7 +345,24 @@ pub fn run(
         .iter()
         .filter(|i| bad.contains(&key(i)))
         .count() as u64;
-    summary.arrived = (work.messages.len() - todo.len()) as u64 - summary.bad;
+    let early = keys(store, "state = 'early'")?;
+    summary.early = work
+        .messages
+        .iter()
+        .filter(|i| early.contains(&key(i)))
+        .count() as u64;
+    summary.arrived = (work.messages.len() - todo.len()) as u64 - summary.bad - summary.early;
+    let undated = todo.len();
+    todo.retain(|i| i.received.is_some());
+    summary.undated = (undated - todo.len()) as u64;
+    let largest = largest_taken(job, &t.client);
+    if let Some(n) = limit {
+        let chosen = first(work, n, largest);
+        let all = todo.len();
+        // one too large is refused and named whatever the limit is
+        todo.retain(|i| i.size > largest || chosen.contains(&key(i)));
+        summary.beyond_limit = (all - todo.len()) as u64;
+    }
     summary.left_to_do = todo.len() as u64;
     todo.sort_by(|a, b| (&a.folder, a.uid).cmp(&(&b.folder, b.uid)));
     for item in &todo {
@@ -313,7 +376,6 @@ pub fn run(
     // Refusals come before anything is read.
     plan_for(job, &t, work, &todo)?;
     snapshot(store, &t, &todo)?;
-    let largest = largest_taken(job, &t.client);
     let before = todo.len();
     todo.retain(|i| i.size <= largest);
     summary.refused += (before - todo.len()) as u64;
@@ -334,6 +396,7 @@ pub fn run(
     }
     check(store, &t, work, &todo, summary)?;
     tidy(store, &t)?;
+    summary.short = short(store, work)?;
     Ok(())
 }
 

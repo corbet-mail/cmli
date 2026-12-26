@@ -407,6 +407,8 @@ fn half_a_message() {
     m[3].size_listed = Some(m[3].raw.len() as u64 * 2);
     let c = Case::new(&t, state(vec![folder("INBOX", &[], m)]), "");
     c.must("uid 4 is listed with twice its size", "run", 0, 6, 0, None);
+    // said by `run` itself, not only by `verify`
+    c.says("run", &["1: delivered by the source with less than the size it lists"]);
     c.must(
         "uid 4 is listed with twice its size",
         "verify",
@@ -1392,4 +1394,82 @@ fn a_date_that_stays_wrong_is_a_named_exception() {
     c.must("and no third time", "run", 3, 6, 3, None);
     c.must("named", "verify", 0, 6, 3, Some(0));
     c.says("verify", &["3: arrived otherwise than they were sent"]);
+}
+
+/// The source gives no arrival date for one message and one from before 1970 for another, which the test
+/// server does not keep: both are named and stay at the source, and nothing else is held up.
+#[test]
+fn no_date_and_a_date_before_1970() {
+    let Some(t) = given("no_date_and_a_date_before_1970") else {
+        return;
+    };
+    let mut m = some(4, "m");
+    m[1] = m[1].clone().dated("");
+    m[2] = m[2].clone().dated("01-Jun-1965 10:00:00 +0000");
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], m)]), "");
+    let (code, said) = c.cmli("run");
+    assert_eq!(code, 0, "{said}");
+    for why in [
+        "1: without an arrival date at the source",
+        "1: arrived before 1970 at the source",
+    ] {
+        assert!(said.contains(why), "{said}");
+    }
+    let there = c.server.read(&c.server.new_account());
+    let dates: Vec<&str> = there
+        .values()
+        .flatten()
+        .filter_map(|m| m.internal_date.as_deref())
+        .collect();
+    let now = dates.iter().filter(|d| d.contains("Mar-2024")).count();
+    assert_eq!((dates.len(), now), (3, 2), "{dates:?}");
+    // nor is it brought a second time
+    let (_, said) = c.cmli("run");
+    assert_eq!(c.count().0, 3, "{said}");
+    c.says(
+        "verify",
+        &[
+            "the source lists 4: 2 proven, 2 stay at the source",
+            "1: no arrival date at the source",
+            "1: arrived before 1970 at the source",
+        ],
+    );
+}
+
+/// `--limit` brings the oldest so many, the same ones every time; a run without it brings the rest.
+#[test]
+fn a_limited_run_takes_the_same_messages_and_the_next_one_goes_on() {
+    let Some(t) = given("a_limited_run_takes_the_same_messages_and_the_next_one_goes_on") else {
+        return;
+    };
+    let mut m = some(6, "m");
+    for (day, x) in m.iter_mut().enumerate() {
+        // the last uid is the oldest
+        *x = x.clone().dated(&format!("{:02}-Mar-2024 12:00:00 +0000", 20 - day));
+    }
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], m)]), "");
+    let run = |more: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_cmli"))
+            .args(["run", "--job"])
+            .arg(&c.job)
+            .args(more)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(o.status.success(), "{said}");
+        said
+    };
+    let plan = run(&["--limit", "2", "--dry-run"]);
+    for words in ["2 messages", "1 into rest", "1 into shop"] {
+        assert!(plan.contains(words), "{words}: {plan}");
+    }
+    assert_eq!(c.count(), (0, 0));
+    for _ in 0..2 {
+        let said = run(&["--limit", "2"]);
+        assert!(said.contains("4: after the limit"), "{said}");
+        let ids: Vec<String> = c.there().into_values().flatten().collect();
+        assert_eq!(ids, ["m5", "m6"]);
+    }
+    run(&[]);
+    assert_eq!(c.count(), (6, 0));
 }

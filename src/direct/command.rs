@@ -62,7 +62,13 @@ fn record_found(job: &Job, store: &mut Store, table: &Table) -> Result<()> {
     sorting::record_folders(store, table, there.iter().map(|(a, p)| (*a, p.as_str())))
 }
 
-pub fn run(job: &Job, dry_run: bool, opts: Options, out: &mut dyn Write) -> Result<()> {
+pub fn run(
+    job: &Job,
+    dry_run: bool,
+    limit: Option<usize>,
+    opts: Options,
+    out: &mut dyn Write,
+) -> Result<()> {
     let (mut store, table, work, warnings) = sorted(job, opts.clone(), true)?;
     let bytes: u64 = work.messages.iter().map(|m| m.size).sum();
     let _ = writeln!(
@@ -84,12 +90,12 @@ pub fn run(job: &Job, dry_run: bool, opts: Options, out: &mut dyn Write) -> Resu
         let _ = writeln!(out, "note: {warning}");
     }
     if dry_run {
-        let planned = plan(job, &store, &work)?;
+        let planned = plan(job, &store, &work, limit)?;
         let _ = write!(out, "{}", render(&planned));
         return Ok(());
     }
     let mut summary = Summary::default();
-    let done = super::run(job, &mut store, &work, opts, out, &mut summary);
+    let done = super::run(job, &mut store, &work, opts, limit, out, &mut summary);
     // also the folders this run made, when it did not get to its end
     let recorded = record_found(job, &mut store, &table);
     let _ = write!(out, "{}", report(&summary));
@@ -124,6 +130,10 @@ fn render(p: &Plan) -> String {
         if a.too_large > 0 {
             let _ = writeln!(s, "    {} too large for the target: they stay", a.too_large);
         }
+        for (folder, n) in &a.folders {
+            let name = folder.strip_prefix("path:").unwrap_or(folder);
+            let _ = writeln!(s, "    {n} into {name}");
+        }
     }
     if let Some(days) = p.source_days {
         let _ = writeln!(s, "days at the source's daily limit: {days}");
@@ -139,6 +149,22 @@ fn report(r: &Summary) -> String {
     );
     for (n, label) in [
         (r.left_to_do, "still to bring: run again"),
+        (
+            r.beyond_limit,
+            "after the limit: a run without it brings them",
+        ),
+        (
+            r.undated,
+            "without an arrival date at the source: not brought, they stay there",
+        ),
+        (
+            r.early,
+            "arrived before 1970 at the source, a date the target does not keep: they stay at the source",
+        ),
+        (
+            r.short,
+            "delivered by the source with less than the size it lists: at the target as delivered, they stay at the source",
+        ),
         (r.refused, "refused by the target or too large for it"),
         (r.bad, "arrived otherwise than they were sent"),
         (

@@ -739,6 +739,7 @@ impl World {
             &mut store,
             work,
             opts,
+            None,
             &mut out,
             &mut summary,
         );
@@ -819,7 +820,7 @@ fn a_run_stopped_at_any_request_goes_on_and_every_message_arrives_once() {
     // A plan reads nothing and names what a run would make.
     jmap.empty(accounts);
     let store = Store::open(Some(&world.dir.path().join("plan")), "test").unwrap();
-    let plan = direct::plan(&world.job(&world.server.http_url()), &store, &work).unwrap();
+    let plan = direct::plan(&world.job(&world.server.http_url()), &store, &work, None).unwrap();
     assert_eq!(plan.accounts.iter().map(|a| a.messages).sum::<u64>(), 12);
     assert!(
         plan.accounts
@@ -829,7 +830,7 @@ fn a_run_stopped_at_any_request_goes_on_and_every_message_arrives_once() {
     );
     let mut other = work.clone();
     other.accounts[1].name = format!("nobody@{DOMAIN}");
-    assert!(direct::plan(&world.job(&world.server.http_url()), &store, &other).is_err());
+    assert!(direct::plan(&world.job(&world.server.http_url()), &store, &other, None).is_err());
 
     assert!(
         read_source(&world.server) == before,

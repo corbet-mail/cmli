@@ -25,6 +25,8 @@ pub struct AccountPlan {
     pub largest: u64,
     /// Messages the target or `[limits]` will not take because of their size; they are not read.
     pub too_large: u64,
+    /// What it would bring into each folder (a path, or `role:x`): messages.
+    pub folders: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -127,6 +129,9 @@ pub(super) fn plan_for(job: &Job, t: &Target, work: &Work, items: &[&Item]) -> R
             one.bytes += item.size;
             one.largest = one.largest.max(item.size);
             one.too_large += u64::from(item.size > largest);
+            if item.size <= largest {
+                *one.folders.entry(target_key(work, item)?).or_default() += 1;
+            }
         }
         let wanted = wanted_of(work, items, i)?;
         look(&t.client, a, i + 1, &wanted, &mut one)?;
@@ -142,15 +147,22 @@ pub(super) fn plan_for(job: &Job, t: &Target, work: &Work, items: &[&Item]) -> R
 }
 
 /// What a run would bring now; nothing is read from the source and nothing is changed.
-pub fn plan(job: &Job, store: &Store, work: &Work) -> Result<Plan> {
+pub fn plan(job: &Job, store: &Store, work: &Work, limit: Option<usize>) -> Result<Plan> {
     store.db().execute_batch(SCHEMA).map_err(sql)?;
     let names: Vec<String> = work.accounts.iter().map(|a| a.name.clone()).collect();
     let t = Target::connect(job, &names)?;
     let done = handled(store)?;
+    let largest = largest_taken(job, &t.client);
+    let chosen = limit.map(|n| super::first(work, n, largest));
     let todo: Vec<&Item> = work
         .messages
         .iter()
-        .filter(|i| !done.contains(&key(i)))
+        .filter(|i| !done.contains(&key(i)) && i.received.is_some())
+        .filter(|i| {
+            chosen
+                .as_ref()
+                .is_none_or(|c| i.size > largest || c.contains(&key(i)))
+        })
         .collect();
     plan_for(job, &t, work, &todo)
 }

@@ -250,6 +250,13 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
                 row if item.size > largest && row.is_none_or(|r| r.state == "refused") => {
                     proof.too_large += 1
                 }
+                Some(row) if row.state == "early" => {
+                    proof.expected += 1;
+                    proof.stay(
+                        "arrived before 1970 at the source, a date the target does not keep",
+                        1,
+                    );
+                }
                 Some(row) if row.state == "refused" => {
                     proof.expected += 1;
                     proof.stay(&format!("refused by the target: {}", row.why), 1);
@@ -310,7 +317,11 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
         proof.lost += u64::from(found.is_none());
     }
     proof.lost = proof.lost.max(still_held(&t, &emptied, &mut listed)?);
-    let brought: HashSet<&str> = rows.values().map(|r| r.sha.as_str()).collect();
+    let brought: HashSet<&str> = rows
+        .values()
+        .filter(|r| r.state != "early")
+        .map(|r| r.sha.as_str())
+        .collect();
     for (_, account) in &listed {
         proof.surplus += account
             .there
