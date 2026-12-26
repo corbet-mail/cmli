@@ -86,6 +86,8 @@ pub struct State {
     /// Every command verb received, in order (`UID STORE` counts as `UID STORE`).
     pub verbs: Vec<String>,
     pub next_uid: u64,
+    /// Called with every command before it is carried out.
+    pub tick: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Answer `UID SEARCH` with this many uids too few (a listing that was cut).
     pub search_short: usize,
     /// Refuse `UID SEARCH` for good.
@@ -442,6 +444,9 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
             verb.clone()
         };
         st.verbs.push(verb_logged);
+        if let Some(tick) = st.tick.clone() {
+            tick();
+        }
         match verb.as_str() {
             "CAPABILITY" => {
                 let gm = if st.gmail { " X-GM-EXT-1" } else { "" };

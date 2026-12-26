@@ -21,6 +21,8 @@ mod gmail_empty;
 mod held;
 mod inventory;
 #[cfg(unix)]
+mod kills;
+#[cfg(unix)]
 mod real;
 #[cfg(unix)]
 mod repairs;
