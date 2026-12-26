@@ -12,7 +12,7 @@ use super::{Key, LONGEST_WAIT, key, sql, utc};
 use crate::error::{Error, Result};
 use crate::inventory::Store;
 use crate::sorting::{Item, Work};
-use cmll::{AccountId, Set, Value};
+use cmll::{AccountId, Set, Value, mail};
 use rusqlite::{OptionalExtension as _, params};
 use serde_json::Map;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -375,37 +375,94 @@ fn give_keywords(t: &Target, a: &AccountId, email: &str, flags: &str) -> Result<
     Ok(lacking()?.is_some_and(|m| m.is_empty()))
 }
 
-/// Removes our own wrongly dated copies of messages that have since arrived rightly.
-pub(super) fn tidy(store: &mut Store, t: &Target) -> Result<()> {
+/// One wrongly dated copy of ours, and the right one of the same message.
+struct Wrong {
+    folder: String,
+    uid: i64,
+    blob: String,
+    sha: String,
+    right: String,
+    right_sha: String,
+    right_account: String,
+    received: i64,
+}
+
+/// Removes our own wrongly dated copies of messages that have since arrived rightly. A copy is destroyed only
+/// while the right one is seen at the target: the same content and date, outside trash and junk. The removal
+/// holds to the state of the account that was looked at. Returns what is kept, and why.
+pub(super) fn tidy(store: &mut Store, t: &Target) -> Result<Vec<String>> {
+    let mut kept = Vec::new();
     for (name, a) in t.names.iter().zip(&t.accounts) {
-        let wrong: Vec<(String, String)> = {
+        let wrong: Vec<Wrong> = {
             let mut st = store
                 .db()
                 .prepare(
-                    "SELECT w.blob, w.sha256 FROM wrongs w JOIN arrived r USING (folder, uidvalidity, uid)
-                     WHERE w.account = ?1 AND r.state = 'done' AND r.blob != w.blob",
+                    "SELECT w.folder, w.uid, w.blob, w.sha256, r.blob, r.sha256, r.account, r.received
+                     FROM wrongs w JOIN arrived r USING (folder, uidvalidity, uid)
+                     WHERE w.account = ?1 AND r.state = 'done' AND r.blob != w.blob
+                       AND w.blob NOT IN (SELECT blob FROM arrived WHERE state = 'done' AND account = ?1)",
                 )
                 .map_err(sql)?;
-            st.query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(sql)?
-                .collect::<std::result::Result<_, _>>()
-                .map_err(sql)?
+            st.query_map([name], |r| {
+                Ok(Wrong {
+                    folder: r.get(0)?,
+                    uid: r.get(1)?,
+                    blob: r.get(2)?,
+                    sha: r.get(3)?,
+                    right: r.get(4)?,
+                    right_sha: r.get(5)?,
+                    right_account: r.get(6)?,
+                    received: r.get(7)?,
+                })
+            })
+            .map_err(sql)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(sql)?
         };
         if wrong.is_empty() {
             continue;
         }
+        // taken before anything is looked at: whatever changes from here on stops the removal
+        let state = t.client.get(a, "Email", &[], &[]).map_err(target)?.state;
+        let folders = mail::folders(&t.client, a).map_err(target)?;
+        let discard = crate::disposable::disposable(&folders.list);
         let there = held(&t.client, a, &every_email(&t.client, a)?)?;
-        let blobs: Vec<String> = wrong.iter().map(|w| w.0.clone()).collect();
-        let found = digests(&t.client, a, &blobs)?;
-        let destroy: Vec<String> = there
+        let blobs: Vec<String> = wrong
             .iter()
-            .filter(|h| {
-                wrong
-                    .iter()
-                    .any(|(blob, sha)| *blob == h.blob && found.get(blob) == Some(sha))
-            })
-            .map(|h| h.email.clone())
+            .flat_map(|w| [w.blob.clone(), w.right.clone()])
+            .filter(|b| there.iter().any(|h| h.blob == *b))
             .collect();
+        let found = digests(&t.client, a, &blobs)?;
+        let mut destroy = Vec::new();
+        for w in &wrong {
+            let ours: Vec<&Held> = there
+                .iter()
+                .filter(|h| h.blob == w.blob && found.get(&w.blob) == Some(&w.sha))
+                .collect();
+            if ours.is_empty() {
+                continue;
+            }
+            let proven = w.right_account == *name
+                && w.right_sha == w.sha
+                && found.get(&w.right) == Some(&w.sha)
+                && there.iter().any(|h| {
+                    h.blob == w.right
+                        && h.received == utc(w.received)
+                        && !h.mailboxes.is_empty()
+                        && !h.mailboxes.iter().any(|m| discard.contains(m))
+                });
+            for h in ours {
+                if proven {
+                    destroy.push(h.email.clone());
+                    continue;
+                }
+                kept.push(format!(
+                    "the wrongly dated copy of {} uid {} in the account {name} stays: the right copy is not proven to be at the target",
+                    crate::utf7::decode(&w.folder),
+                    w.uid
+                ));
+            }
+        }
         if destroy.is_empty() {
             continue;
         }
@@ -415,12 +472,13 @@ pub(super) fn tidy(store: &mut Store, t: &Target) -> Result<()> {
                 "Email",
                 Set {
                     destroy,
+                    if_in_state: Some(state),
                     ..Set::default()
                 },
             )
             .map_err(target)?;
     }
-    Ok(())
+    Ok(kept)
 }
 
 /// A proven message of the work whose content left its account: moved or copied within the job's accounts it

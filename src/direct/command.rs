@@ -201,6 +201,9 @@ fn report(r: &Summary) -> String {
             let _ = writeln!(s, "  {n}: {label}");
         }
     }
+    for line in &r.kept {
+        let _ = writeln!(s, "  {line}");
+    }
     for (why, n) in &r.reasons {
         let _ = writeln!(s, "  refused by the target: {why} ({n})");
     }

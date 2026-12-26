@@ -269,6 +269,22 @@ impl Case {
             .collect()
     }
 
+    /// The arrival dates of everything at the target.
+    fn dates(&self) -> Vec<String> {
+        self.server
+            .read(&self.server.new_account())
+            .into_values()
+            .flatten()
+            .filter_map(|m| m.internal_date)
+            .collect()
+    }
+
+    fn source_cleared(&self) {
+        for f in &mut self.fake.state.lock().unwrap().folders {
+            f.messages.clear();
+        }
+    }
+
     fn count(&self) -> (usize, usize) {
         let all: Vec<String> = self.there().into_values().flatten().collect();
         let mut one = all.clone();
@@ -1379,13 +1395,14 @@ fn the_server_goes_on_after_the_program_is_gone() {
 
 static AUTH: Mutex<String> = Mutex::new(String::new());
 
-fn post(port: u16, path: &str, auth: &str, q: &Value) {
+fn post(port: u16, path: &str, auth: &str, q: &Value) -> String {
     let body = q.to_string();
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     write!(s, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     let mut a = String::new();
     s.read_to_string(&mut a).unwrap();
     assert!(a.starts_with("HTTP/1.1 200"), "{a}");
+    a.split_once("\r\n\r\n").unwrap().1.to_owned()
 }
 
 /// A message that arrived with another date than the source's, or without its keywords, is not proven by its
@@ -1441,6 +1458,84 @@ fn one_wrongly_dated(t: &Tools) -> Case {
     c.must("one wrongly dated", "run", 3, 3, 0, None);
     c.off();
     c
+}
+
+/// The right copy is gone while the inventory still names it, and the source no longer has the message: the
+/// wrong copy is all there is left and stays.
+#[test]
+fn a_wrong_copy_stays_when_the_right_one_is_gone() {
+    let Some(t) = given("a_wrong_copy_stays_when_the_right_one_is_gone") else {
+        return;
+    };
+    let c = one_wrongly_dated(&t);
+    c.must("brought again and ours removed", "run", 0, 3, 0, None);
+
+    let c = one_wrongly_dated(&t);
+    // the right one is brought again, but the removal does not get through this time
+    let asked: Arc<Mutex<Option<(String, Value)>>> = Arc::default();
+    let seen = asked.clone();
+    c.on(move |head, body| {
+        if !has(body, "\"destroy\"") {
+            return Do::Pass;
+        }
+        let path = head.split(' ').nth(1).unwrap().to_owned();
+        *seen.lock().unwrap() = Some((path, serde_json::from_slice(body).unwrap()));
+        Do::Reply(500, json!({}))
+    });
+    let (code, said) = c.cmli("run");
+    assert_ne!(code, 0, "{said}");
+    assert_eq!(c.count().0, 4, "{said}");
+    c.off();
+    let (path, q) = asked.lock().unwrap().take().unwrap();
+    destroy_all_others(c.server.http, &path, &q);
+    c.source_cleared();
+    let (_, said) = c.cmli("run");
+    let dates = c.dates();
+    assert_eq!(dates.len(), 1, "{said}");
+    assert!(dates[0].contains("2030"), "{dates:?}");
+}
+
+/// The owner deletes the right copy between the check and the removal: nothing else is removed.
+#[test]
+fn a_right_copy_deleted_between_check_and_removal_keeps_the_wrong_one() {
+    let Some(t) = given("a_right_copy_deleted_between_check_and_removal_keeps_the_wrong_one")
+    else {
+        return;
+    };
+    let c = one_wrongly_dated(&t);
+    let port = c.server.http;
+    c.on(move |head, body| {
+        if has(body, "\"destroy\"") {
+            let q: Value = serde_json::from_slice(body).unwrap();
+            destroy_all_others(port, head.split(' ').nth(1).unwrap(), &q);
+        }
+        Do::Pass
+    });
+    let (code, said) = c.cmli("run");
+    assert_ne!(code, 0, "{said}");
+    let dates = c.dates();
+    assert_eq!(dates.len(), 1, "{said}");
+    assert!(dates[0].contains("2030"), "{dates:?}");
+}
+
+/// Destroys every email of the account but those a `destroy` request names, as the owner would.
+fn destroy_all_others(port: u16, path: &str, q: &Value) {
+    let auth = AUTH.lock().unwrap().clone();
+    let call = |method: &str, mut args: Value| -> Value {
+        args["accountId"] = q["methodCalls"][0][1]["accountId"].clone();
+        let request = json!({"using": q["using"], "methodCalls": [[method, args, "0"]]});
+        serde_json::from_str(&post(port, path, &auth, &request)).unwrap()
+    };
+    let all = call("Email/query", json!({}));
+    let ours = q["methodCalls"][0][1]["destroy"].as_array().unwrap();
+    let others: Vec<&Value> = all["methodResponses"][0][1]["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|id| !ours.contains(id))
+        .collect();
+    assert_eq!(others.len(), 3);
+    call("Email/set", json!({ "destroy": others }));
 }
 
 /// A kill between the record of a wrong copy and the forgetting of its arrival cannot leave the one without

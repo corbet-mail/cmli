@@ -136,6 +136,8 @@ pub struct Summary {
     pub read_time: Duration,
     pub upload_time: Duration,
     pub import_time: Duration,
+    /// Wrongly dated copies of ours that are not removed, each with why.
+    pub kept: Vec<String>,
 }
 
 fn sql(e: rusqlite::Error) -> Error {
@@ -395,7 +397,7 @@ pub fn run(
         )?;
     }
     check(store, &t, work, &todo, summary)?;
-    tidy(store, &t)?;
+    summary.kept = tidy(store, &t)?;
     summary.short = short(store, work)?;
     Ok(())
 }
