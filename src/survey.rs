@@ -577,13 +577,12 @@ fn records(chunk: Vec<imap::client::Msg>, sent_folder: bool) -> Vec<Rec> {
         .collect()
 }
 
+/// What one pass over the folders found: the folder ids it visited, whether All Mail was read, the folders not
+/// delivered whole and the lines about folders IMAP is not shown.
+type Walked = (Vec<i64>, bool, Vec<Undelivered>, Vec<String>);
+
 /// Reads every folder of the plan into the inventory, continuing where an earlier run stopped.
-/// Returns the folder ids this pass visited and whether Gmail's All Mail enumeration was used.
-fn imap_folders(
-    conn: &mut Connection,
-    source: &Source,
-    store: &mut Store,
-) -> Result<(Vec<i64>, bool, Vec<Undelivered>, Vec<String>)> {
+fn imap_folders(conn: &mut Connection, source: &Source, store: &mut Store) -> Result<Walked> {
     let plan = plan_imap(conn, source)?;
     let all_mail = plan.all_mail;
     let mut visited = Vec::new();

@@ -524,11 +524,14 @@ fn has_exactly(t: &Target, a: &AccountId, email: &str, flags: &str) -> Result<bo
     }))
 }
 
+/// Account, SHA-256, blob id and arrival date of a proven arrival.
+type Done = (String, String, String, i64);
+
 /// A proven message of the work whose content left its account: moved or copied within the job's accounts it
 /// is followed, gone altogether it is marked lost and so brought again if the source still has it.
 pub(super) fn missing(store: &mut Store, t: &Target, work: &Work) -> Result<u64> {
     look_again(store, t)?;
-    let done: HashMap<Key, (String, String, String, i64)> = {
+    let done: HashMap<Key, Done> = {
         let mut st = store
             .db()
             .prepare(
@@ -549,7 +552,7 @@ pub(super) fn missing(store: &mut Store, t: &Target, work: &Work) -> Result<u64>
         .collect::<std::result::Result<_, _>>()
         .map_err(sql)?
     };
-    let current: Vec<(&Item, &(String, String, String, i64))> = work
+    let current: Vec<(&Item, &Done)> = work
         .messages
         .iter()
         .filter_map(|m| Some((m, done.get(&key(m))?)))
