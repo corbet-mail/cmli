@@ -630,6 +630,13 @@ pub(crate) fn stays(listed: u64, proven: u64, stays: &BTreeMap<String, u64>) -> 
 pub fn render(r: &Report) -> String {
     use std::fmt::Write;
     let mut s = String::new();
+    if r.receipt.is_some() && r.listed > 0 && r.excepted > 0 {
+        let _ = writeln!(
+            s,
+            "PARTIAL receipt: {} of {} messages the source lists are proven; the others stay at the source",
+            r.verified, r.listed
+        );
+    }
     let _ = writeln!(s, "source: {}", r.source);
     let _ = writeln!(s, "expected at the target: {}", r.expected);
     let _ = writeln!(s, "proven at the target:   {}", r.verified);

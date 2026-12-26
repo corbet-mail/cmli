@@ -707,3 +707,26 @@ fn a_message_the_source_lists_and_never_delivers_gives_no_receipt_and_is_named()
     assert!(said.contains("(uid 900)"), "{said}");
     assert!(case.receipt().is_none(), "{said}");
 }
+
+#[test]
+fn the_receipt_after_a_limited_run_says_first_that_it_is_partial() {
+    let Some(tools) = stalwart::server_tools("receipt_partial") else {
+        return;
+    };
+    let case = Case::new(&tools, gmail_account(), "");
+    let out = Command::new(env!("CARGO_BIN_EXE_cmli"))
+        .args(["run", "--limit", "2", "--job"])
+        .arg(&case.job)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said = case.done("verify");
+    let first = said.lines().next().unwrap();
+    assert!(
+        first.starts_with("PARTIAL receipt: 2 of 10 messages"),
+        "{said}"
+    );
+    case.done("run");
+    let said = case.done("verify");
+    assert!(!said.contains("PARTIAL"), "{said}");
+}
