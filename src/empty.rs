@@ -78,6 +78,9 @@ pub struct Plan {
     pub limit: Option<usize>,
     /// Source messages `verify` found too big for the target; they are not in the receipt.
     pub too_large: u64,
+    /// What the source listed at `verify`: the proven ones and why each other one stays. Empty without a
+    /// sorting table.
+    stays: String,
     gmail: Option<gmail::Work>,
     /// What must be typed to carry the plan out. It names the count, the way, the login and the receipt.
     /// Without labels: size and proving copy of every message to be taken, by folder and uid.
@@ -231,6 +234,11 @@ fn plan_on(
         total: 0,
         limit,
         too_large: receipt.too_large,
+        stays: if receipt.listed > 0 {
+            crate::verify::stays(receipt.listed, receipt.total(), &receipt.stays)
+        } else {
+            String::new()
+        },
         gmail: None,
         listed: HashMap::new(),
         phrase: String::new(),
@@ -403,7 +411,8 @@ pub fn render(plan: &Plan) -> String {
         }
         let _ = writeln!(s);
     }
-    if plan.too_large > 0 {
+    s.push_str(&plan.stays);
+    if plan.too_large > 0 && plan.stays.is_empty() {
         let _ = writeln!(
             s,
             "too large for the job or the target, never touched: {}",

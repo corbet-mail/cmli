@@ -378,6 +378,8 @@ mod tests {
                 }],
                 target_limit: None,
                 too_large: 0,
+                listed: 0,
+                stays: BTreeMap::new(),
             };
             let listed = [Folder {
                 name: folder.into(),

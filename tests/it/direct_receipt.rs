@@ -131,6 +131,12 @@ impl Case {
         assert!(self.receipt().is_none(), "an older receipt stays: {said}");
     }
 
+    /// `verify` gives a receipt that names why some stay.
+    fn excepts(&self, why: &str) {
+        let said = self.done("verify");
+        assert!(said.contains(why), "{said}");
+    }
+
     fn receipt(&self) -> Option<Receipt> {
         let text = std::fs::read(self.dir.path().join("inventory.sqlite.receipt.json")).ok()?;
         Some(serde_json::from_slice(&text).unwrap())
@@ -195,7 +201,8 @@ fn a_message_is_listed_only_when_the_target_holds_it_now_copy_for_copy() {
 
     // one of the two copies goes: the other cannot stand for both, whatever was recorded at the import
     case.lose("bank");
-    case.refused("1 messages are not at the target");
+    case.excepts("1: not at the target");
+    assert_eq!(case.listed().len(), 7, "the receipt leaves out the one without a copy");
 
     let said = case.done("run");
     assert!(said.contains("1: deleted at the target"), "{said}");
@@ -226,7 +233,8 @@ fn each_folder_is_listed_once_under_the_numbering_its_messages_were_read_with() 
             m.uid += 100;
         }
     });
-    case.refused("messages are not at the target");
+    case.excepts("7: not at the target");
+    assert!(case.listed().is_empty());
     case.done("run");
     assert_eq!(case.at_target(), 7, "known by content, not brought again");
     case.done("verify");
@@ -488,13 +496,6 @@ fn empty_takes_nothing_without_a_receipt_of_a_check_that_passed() {
     let path = case.dir.path().join("inventory.sqlite.receipt.json");
     let good: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
 
-    // a message is missing at the target: the check that sees it takes the older receipt away
-    case.lose("bank");
-    case.refused("1 messages are not at the target");
-    let (status, said) = empty(&case);
-    assert_ne!(status, 0, "{said}");
-    assert_eq!(held(&case, ALL), all, "{said}");
-
     // receipts as they were written before: without Google's ids, and of another version
     let mut without_ids = good.clone();
     for folder in without_ids["folders"].as_array_mut().unwrap() {
@@ -508,4 +509,13 @@ fn empty_takes_nothing_without_a_receipt_of_a_check_that_passed() {
         assert_ne!(status, 0, "{said}");
         assert_eq!(held(&case, ALL), all, "{said}");
     }
+
+    // a message is missing at the target: the new receipt does not list it, and `empty` says why it stays
+    case.lose("bank");
+    case.excepts("1: not at the target");
+    assert_eq!(case.listed().len(), 6);
+    let (_, said) = empty(&case);
+    assert!(said.contains("1: not at the target"), "{said}");
+    assert!(said.contains("total to remove: 6"), "{said}");
+    assert_eq!(held(&case, ALL), all - 6, "{said}");
 }

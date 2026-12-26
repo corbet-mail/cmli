@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS arrived(
   folder TEXT NOT NULL,
   uidvalidity INTEGER NOT NULL,
   uid INTEGER NOT NULL,
-  -- open (about to be imported), done (proven), bad (arrived otherwise than sent), gone (not delivered)
+  -- open (about to be imported), done (proven), bad (arrived otherwise than sent), gone (not delivered),
+  -- refused (the target would not take it: asked again by the next run)
   state TEXT NOT NULL,
   sha256 TEXT NOT NULL DEFAULT '',
   account TEXT NOT NULL DEFAULT '',
@@ -67,6 +68,8 @@ CREATE TABLE IF NOT EXISTS arrived(
   received INTEGER NOT NULL DEFAULT 0,
   -- Gmail's id of the message (X-GM-MSGID): what tells two identical messages apart
   gm TEXT NOT NULL DEFAULT '',
+  -- the target's word for a refusal
+  why TEXT NOT NULL DEFAULT '',
   PRIMARY KEY(folder, uidvalidity, uid)
 );
 CREATE INDEX IF NOT EXISTS arrived_content ON arrived(sha256);

@@ -80,6 +80,12 @@ pub struct Report {
     pub binned: u64,
     /// A sorted run: further copies at the target of messages brought.
     pub surplus: u64,
+    /// A sorted run: of the expected, how many are not proven and are named in `stays`.
+    pub excepted: u64,
+    /// A sorted run: the messages the source lists: the proven ones and every one of `stays`.
+    pub listed: u64,
+    /// A sorted run: why each message not proven stays at the source, and how many.
+    pub stays: BTreeMap<String, u64>,
     /// The largest message the target accepts, when one is known.
     pub target_limit: Option<u64>,
     pub archive_emails: u64,
@@ -91,7 +97,7 @@ pub struct Report {
 
 impl Report {
     pub fn ok(&self) -> bool {
-        self.expected == self.verified && self.problems.is_empty()
+        self.expected == self.verified + self.excepted && self.problems.is_empty()
     }
 }
 
@@ -495,6 +501,8 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
             folders,
             target_limit: limit,
             too_large: report.too_large,
+            listed: 0,
+            stays: BTreeMap::new(),
         };
         receipt.write(&path)?;
         report.receipt = Some(path.display().to_string());
@@ -581,12 +589,31 @@ fn verify_local(job: &Job, archive: &Archive, limit: Option<u64>) -> Result<Repo
     Ok(report)
 }
 
+/// What the source lists, told apart: proven, and each reason to stay. The numbers add up.
+pub(crate) fn stays(listed: u64, proven: u64, stays: &BTreeMap<String, u64>) -> String {
+    use std::fmt::Write;
+    let mut s = format!(
+        "the source lists {listed}: {proven} proven, {} stay at the source\n",
+        listed - proven.min(listed)
+    );
+    for (why, n) in stays {
+        let _ = writeln!(s, "  {n}: {why}");
+    }
+    s
+}
+
 pub fn render(r: &Report) -> String {
     use std::fmt::Write;
     let mut s = String::new();
     let _ = writeln!(s, "source: {}", r.source);
     let _ = writeln!(s, "expected at the target: {}", r.expected);
     let _ = writeln!(s, "proven at the target:   {}", r.verified);
+    // A sorted run says in one place why each message stays.
+    if r.listed > 0 {
+        s.push_str(&stays(r.listed, r.verified, &r.stays));
+    }
+    // what `stays` names is not said a second time
+    let other = |n| if r.listed > 0 { 0 } else { n };
     for (n, label) in [
         (
             r.ignored_deleted,
@@ -600,7 +627,7 @@ pub fn render(r: &Report) -> String {
         (r.not_at_target, "not at the target"),
         (r.refused_by_target, "refused by the target"),
         (
-            r.too_large,
+            other(r.too_large),
             "larger than the job or the target allows: left at the source, never emptied (not counted above)",
         ),
         (
@@ -608,15 +635,15 @@ pub fn render(r: &Report) -> String {
             "at the target, in a different mailbox than the archive names",
         ),
         (
-            r.misplaced,
+            other(r.misplaced),
             "at the target, but not in the folder the table names",
         ),
         (
-            r.binned,
+            other(r.binned),
             "in the trash or spam folder, which empties itself: they stay at the source",
         ),
         (
-            r.short,
+            other(r.short),
             "at the target, but the source delivered less than the size it lists: they stay at the source",
         ),
         (
@@ -624,19 +651,19 @@ pub fn render(r: &Report) -> String {
             "further copies at the target of messages brought: nothing is missing",
         ),
         (
-            r.flags_differ,
+            other(r.flags_differ),
             "keywords changed at the source since they were brought over (run again)",
         ),
         (r.lost, "brought earlier and no longer at the target"),
         (
-            r.set_aside,
+            other(r.set_aside),
             "in a folder the job leaves out, deleted, or no longer at the source (not counted above)",
         ),
         (
-            r.left,
+            other(r.left),
             "left at the source by the table (nothing was copied)",
         ),
-        (r.review, "waiting in review (nothing was copied)"),
+        (other(r.review), "waiting in review (nothing was copied)"),
     ] {
         if n > 0 {
             let _ = writeln!(s, "  {n}: {label}");

@@ -266,6 +266,8 @@ pub fn verify(job: &Job, opts: Options) -> Result<Report> {
         folders: folders(proof.proven, proof.copies, &gm)?,
         target_limit: Some(proof.target_limit),
         too_large: proof.too_large,
+        listed: proof.listed,
+        stays: proof.stays,
     }
     .write(&path)?;
     out.receipt = Some(path.display().to_string());
@@ -277,9 +279,10 @@ fn as_report(p: &Proof, work: &Work) -> Report {
         source: "imap".into(),
         expected: p.expected,
         verified: p.verified,
-        not_at_target: p.missing,
+        excepted: p.expected - p.verified,
+        listed: p.listed,
+        stays: p.stays.clone(),
         misplaced: p.discarded,
-        differs_from_archive: p.bad,
         placement_differs: p.misplaced,
         flags_differ: p.flags_differ,
         lost: p.lost,
@@ -292,26 +295,11 @@ fn as_report(p: &Proof, work: &Work) -> Report {
         set_aside: work.set_aside,
         ..Report::default()
     };
-    for (n, what) in [
-        (p.missing, "messages are not at the target"),
-        (
-            p.undelivered,
-            "of them the source did not deliver, though it lists them",
-        ),
-        (p.discarded, "messages are only in the trash or spam folder"),
-        (p.bad, "messages arrived otherwise than they were sent"),
-        (
-            p.flags_differ,
-            "messages have other keywords at the source than brought: run again",
-        ),
-        (
-            p.lost,
-            "messages brought earlier are no longer at the target",
-        ),
-    ] {
-        if n > 0 {
-            note(&mut r, format!("{n} {what}"));
-        }
+    if p.lost > 0 {
+        note(
+            &mut r,
+            format!("{} messages brought earlier are no longer at the target", p.lost),
+        );
     }
     r
 }

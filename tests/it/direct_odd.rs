@@ -284,6 +284,15 @@ impl Case {
             .collect()
     }
 
+    #[track_caller]
+    fn says(&self, command: &str, words: &[&str]) {
+        let (code, said) = self.cmli(command);
+        assert_eq!(code, 0, "{said}");
+        for word in words {
+            assert!(said.contains(word), "{word}: {said}");
+        }
+    }
+
     /// What must hold after a step: the exit status, the messages at the target, how many of them are there twice,
     /// and how many the receipt lists.
     #[track_caller]
@@ -334,8 +343,17 @@ fn one_body_left_out() {
     let c = Case::new(&t, state(vec![folder("INBOX", &[], some(6, "m"))]), "");
     c.fake.state.lock().unwrap().odd.insert(4, Odd::Omit);
     c.must("uid 4 is left out", "run", 3, 5, 0, None);
+    // one the source never delivers does not hold the others up: it is named and stays
+    c.must("uid 4 is left out", "verify", 0, 5, 0, Some(5));
+    c.says(
+        "verify",
+        &[
+            "the source lists 6: 5 proven, 1 stay at the source",
+            "1: not delivered by the source",
+        ],
+    );
     c.fake.state.lock().unwrap().odd.clear();
-    c.must("the source delivers it again", "run", 0, 6, 0, None);
+    c.must("the source delivers it again", "run", 0, 6, 0, Some(5));
     c.must("the source delivers it again", "verify", 0, 6, 0, Some(6));
 }
 
@@ -399,6 +417,11 @@ fn one_message_the_target_refuses() {
     });
     c.must("the upload of one is refused (413)", "run", 3, 249, 0, None);
     c.must("again", "run", 3, 249, 0, None);
+    c.must("without it", "verify", 0, 249, 0, Some(249));
+    c.says(
+        "verify",
+        &["1: refused by the target: upload answered 413"],
+    );
     let c = Case::new(&t, state(vec![folder("INBOX", &[], some(250, "m"))]), "");
     let once = Arc::new(AtomicBool::new(false));
     c.on(move |_, body| {
@@ -416,6 +439,8 @@ fn one_message_the_target_refuses() {
         }))
     });
     c.must("the import of one is refused", "run", 3, 250, 0, None);
+    c.must("without it", "verify", 0, 250, 0, Some(249));
+    c.says("verify", &["1: refused by the target: invalidEmail"]);
 }
 
 /// Over the message limit of the server but under its upload limit (the values of production: 50 MiB and 52 MiB).

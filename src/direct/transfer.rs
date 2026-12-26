@@ -158,6 +158,25 @@ pub(super) fn upload(
         .collect()
 }
 
+/// Writes down that the target would not take a message, so that `verify` can say why it stays.
+fn refusal(store: &Store, m: &Message, account: &str, why: &str) -> Result<()> {
+    store
+        .db()
+        .execute(
+            "INSERT OR REPLACE INTO arrived(folder, uidvalidity, uid, state, account, why)
+             VALUES(?1, ?2, ?3, 'refused', ?4, ?5)",
+            params![
+                m.item.folder,
+                m.item.uidvalidity as i64,
+                m.item.uid as i64,
+                account,
+                why
+            ],
+        )
+        .map_err(sql)?;
+    Ok(())
+}
+
 /// Imports the messages of one account and proves them.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn import(
@@ -197,6 +216,7 @@ pub(super) fn import(
                 blobs.push(blob);
             }
             Err(why) => {
+                refusal(store, m, name, &why)?;
                 summary.refused += 1;
                 *summary.reasons.entry(why).or_default() += 1;
             }
@@ -237,7 +257,7 @@ pub(super) fn import(
             "mailboxIds": {mailbox.clone(): true},
             "keywords": keywords(&m.flags),
         });
-        if let Some(received) = m.item.received.filter(|r| *r > 0) {
+        if let Some(received) = m.item.received {
             email["receivedAt"] = json!(utc(received));
         }
         emails.insert(m.item.message.to_string(), email);
@@ -304,15 +324,15 @@ pub(super) fn import(
     let tx = store.db_mut().transaction().map_err(sql)?;
     for m in messages {
         let Some(blob) = blob_of(m) else {
-            tx.execute(
-                "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
-                params![m.item.folder, m.item.uidvalidity as i64, m.item.uid as i64],
-            )
-            .map_err(sql)?;
             let why = answer
                 .not_created
                 .get(&m.item.message.to_string())
                 .map_or("no reason given", |r| r.kind.as_str());
+            tx.execute(
+                "UPDATE arrived SET state = 'refused', why = ?4 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                params![m.item.folder, m.item.uidvalidity as i64, m.item.uid as i64, why],
+            )
+            .map_err(sql)?;
             if why == "overQuota" {
                 full.store(true, Ordering::SeqCst);
             }
@@ -328,7 +348,6 @@ pub(super) fn import(
                 && keywords(&m.flags).keys().all(|k| e["keywords"][k] == true)
                 && m.item
                     .received
-                    .filter(|r| *r > 0)
                     .is_none_or(|r| e["receivedAt"].as_str() == Some(utc(r).as_str()))
         });
         let id = email.and_then(|e| e["id"].as_str()).unwrap_or_default();

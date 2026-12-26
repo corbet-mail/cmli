@@ -45,6 +45,10 @@ pub struct Proof {
     pub lost: u64,
     /// Further copies of messages brought, beyond the one each stands for: nothing is missing through them.
     pub surplus: u64,
+    /// Why each message the source lists is not in `proven`, and how many: each is counted once.
+    pub stays: std::collections::BTreeMap<String, u64>,
+    /// Messages the source lists: the proven ones and every one of `stays`.
+    pub listed: u64,
     /// The messages proven: source folder, `UIDVALIDITY`, uid and the size the source lists.
     pub proven: Vec<(String, u64, u64, u64)>,
     /// The copy that proves each of them, by source folder, `UIDVALIDITY` and uid.
@@ -52,13 +56,16 @@ pub struct Proof {
 }
 
 impl Proof {
+    /// Whether a receipt may be given: what was brought and has left the source is still there. Every
+    /// message the source lists and that is not proven is an exception in `stays`, never in the receipt.
     pub fn ok(&self) -> bool {
-        self.missing == 0
-            && self.discarded == 0
-            && self.bad == 0
-            && self.flags_differ == 0
-            && self.lost == 0
-            && self.verified == self.expected
+        self.lost == 0
+    }
+
+    fn stay(&mut self, why: &str, n: u64) {
+        if n > 0 {
+            *self.stays.entry(why.to_owned()).or_default() += n;
+        }
     }
 }
 
@@ -70,13 +77,14 @@ struct Row {
     flags: String,
     /// What was brought, in bytes.
     size: u64,
+    why: String,
 }
 
 fn rows(store: &Store) -> Result<HashMap<Key, Row>> {
     let mut st = store
         .db()
         .prepare(
-            "SELECT folder, uidvalidity, uid, state, account, sha256, blob, flags, size FROM arrived WHERE state != 'open'",
+            "SELECT folder, uidvalidity, uid, state, account, sha256, blob, flags, size, why FROM arrived WHERE state != 'open'",
         )
         .map_err(sql)?;
     st.query_map([], |r| {
@@ -93,6 +101,7 @@ fn rows(store: &Store) -> Result<HashMap<Key, Row>> {
                 blob: r.get(6)?,
                 flags: r.get(7)?,
                 size: r.get::<_, i64>(8)?.max(0) as u64,
+                why: r.get(9)?,
             },
         ))
     })
@@ -202,7 +211,8 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
     // Every message ever brought that the source no longer lists: `empty` or the owner took it from there.
     let mut old: HashMap<&str, Vec<&Row>> = HashMap::new();
     for (at, row) in &rows {
-        if row.state == "lost" || row.state == "done" && !now.contains(at) {
+        // one the source still lists and the target lost stays at the source: nothing is gone with it
+        if matches!(row.state.as_str(), "lost" | "done") && !now.contains(at) {
             old.entry(&row.account).or_default().push(row);
         }
     }
@@ -218,14 +228,21 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
                     proof.missing += 1;
                     proof.undelivered += 1;
                 }
-                // Counted with what was brought earlier.
-                Some(row) if row.state == "lost" => proof.expected += 1,
+                Some(row) if row.state == "lost" => {
+                    proof.expected += 1;
+                    proof.missing += 1;
+                }
                 Some(row) if row.state == "done" => {
                     proof.expected += 1;
-                    proof.flags_differ += u64::from(carried(&item.flags) != row.flags);
                     items.push((item, row));
                 }
-                None if item.size > largest => proof.too_large += 1,
+                row if item.size > largest && row.is_none_or(|r| r.state == "refused") => {
+                    proof.too_large += 1
+                }
+                Some(row) if row.state == "refused" => {
+                    proof.expected += 1;
+                    proof.stay(&format!("refused by the target: {}", row.why), 1);
+                }
                 row => {
                     proof.expected += 1;
                     proof.bad += u64::from(row.is_some());
@@ -296,6 +313,36 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
             })
             .count() as u64;
     }
+    for (why, n) in [
+        ("not at the target", proof.missing - proof.undelivered),
+        (
+            "not delivered by the source, though it lists them",
+            proof.undelivered,
+        ),
+        ("larger than the target takes", proof.too_large),
+        ("arrived otherwise than they were sent", proof.bad),
+        (
+            "only in the trash or spam folder, which empties itself",
+            proof.discarded + proof.binned,
+        ),
+        (
+            "at the target, but the source delivered less than the size it lists",
+            proof.short,
+        ),
+        (
+            "keywords changed at the source since they were brought over (run again)",
+            proof.flags_differ,
+        ),
+        ("left at the source by the table", work.left),
+        ("waiting in review", work.review),
+        (
+            "in a folder the job leaves out, deleted, or no longer at the source",
+            work.set_aside,
+        ),
+    ] {
+        proof.stay(why, n);
+    }
+    proof.listed = work.messages.len() as u64 + work.left + work.review + work.set_aside;
     Ok(proof)
 }
 
@@ -357,7 +404,6 @@ fn prove(
             }
             proof.misplaced += 1;
         }
-        proof.verified += 1;
         // the table asked for the trash or spam folder: it arrived, but that copy goes by itself
         if h.mailboxes.is_empty() || h.mailboxes.iter().any(|m| discard.contains(m.as_str())) {
             proof.binned += 1;
@@ -367,6 +413,11 @@ fn prove(
             proof.short += 1;
             continue;
         }
+        if carried(&item.flags) != row.flags {
+            proof.flags_differ += 1;
+            continue;
+        }
+        proof.verified += 1;
         let copy = Arrived {
             account: name.to_owned(),
             blob: h.blob.clone(),

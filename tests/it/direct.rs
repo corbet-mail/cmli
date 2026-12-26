@@ -799,7 +799,7 @@ fn a_run_stopped_at_any_request_goes_on_and_every_message_arrives_once() {
     }
     let inventory = format!("cut-{requests}-true");
     let proof = world.proof(&inventory, &work);
-    assert!(proof.ok(), "{proof:?}");
+    assert!(proof.ok() && proof.verified == proof.expected, "{proof:?}");
     // A server that asks for a short pause gets it; one that asks for a long one ends the run for later.
     jmap.empty(accounts);
     cut.pause.store(1, Ordering::SeqCst);
@@ -879,7 +879,7 @@ fn two_thousand_messages_for_ten_accounts_arrive_exactly_once() {
     let proving = Instant::now();
     let proof = world.proof("inventory", &work);
     println!("proof {:?}", proving.elapsed());
-    assert!(proof.ok(), "{proof:?}");
+    assert!(proof.ok() && proof.verified == proof.expected, "{proof:?}");
     assert_eq!((proof.verified, proof.misplaced), (2000, 0));
     assert_eq!(jmap.everything(accounts), expected(&world.specs));
     assert!(
@@ -968,7 +968,7 @@ fn what_an_interruption_and_a_later_change_leave_is_put_right() {
     assert_eq!(summary.arrived, 14, "{summary:?}");
     assert_eq!(jmap.everything(accounts).values().sum::<usize>(), 14);
     let proof = world.proof("lost", &unnamed);
-    assert!(proof.ok(), "{proof:?}");
+    assert!(proof.ok() && proof.verified == proof.expected, "{proof:?}");
     assert_eq!(proof.misplaced, moved);
 
     // A source that numbers its messages anew brings nothing twice.
@@ -1002,13 +1002,14 @@ fn what_an_interruption_and_a_later_change_leave_is_put_right() {
         item.flags = m.flags.clone();
     }
     let proof = world.proof("flags", &now);
-    assert!(!proof.ok() && proof.flags_differ > 0, "{proof:?}");
+    assert!(proof.flags_differ > 0, "{proof:?}");
+    assert_eq!(proof.proven.len() as u64 + proof.flags_differ, 14, "{proof:?}");
     let (summary, done) = world.run(&through, "flags", &now);
     done.unwrap();
     assert_eq!(summary.flags_carried, proof.flags_differ, "{summary:?}");
     assert_eq!(summary.imported, 0);
     let proof = world.proof("flags", &now);
-    assert!(proof.ok(), "{proof:?}");
+    assert!(proof.ok() && proof.verified == proof.expected, "{proof:?}");
     let changed = now
         .messages
         .iter()

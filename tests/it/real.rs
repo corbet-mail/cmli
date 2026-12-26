@@ -848,9 +848,10 @@ when = {{ folder = "Receipts" }}
     let report: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
     assert_eq!(
         (report["expected"].as_u64(), report["verified"].as_u64()),
-        (Some(10), Some(10)),
+        (Some(10), Some(8)),
         "{report}"
     );
+    assert_eq!(report["excepted"], 2, "{report}");
     assert_eq!(report["left"], 1, "{report}");
     assert_eq!(report["review"], 1, "{report}");
     assert_eq!(report["misplaced"], 0, "{report}");
@@ -858,14 +859,13 @@ when = {{ folder = "Receipts" }}
 
     // the target loses a message: the proof fails, and a rerun brings it back
     server.delete_first(&new, "shop");
-    let failed = cmli(&["verify"], &job);
-    assert_eq!(failed.status.code(), Some(3), "{}", show(&failed));
+    let without = cmli(&["verify"], &job);
+    assert!(without.status.success(), "{}", show(&without));
     assert!(
-        show(&failed).contains("not at the target"),
+        show(&without).contains("1: not at the target"),
         "{}",
-        show(&failed)
+        show(&without)
     );
-    assert!(!dir.path().join("archive.sqlite.receipt.json").exists());
     let again = cmli(&["run"], &job);
     assert!(again.status.success(), "{}", show(&again));
     let verified = cmli(&["verify"], &job);

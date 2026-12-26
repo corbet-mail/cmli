@@ -96,6 +96,8 @@ fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut 
         }],
         target_limit: None,
         too_large: 0,
+        listed: 0,
+        stays: Default::default(),
     };
     held.prove(&mut r.folders[0], &proven);
     mutate_receipt(&mut r);

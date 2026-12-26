@@ -26,6 +26,11 @@ pub struct Receipt {
     /// Source messages larger than that. They are in no folder list here, so `empty` never touches them.
     #[serde(default)]
     pub too_large: u64,
+    /// A sorted run: the messages the source listed, and why those in no folder list here stay.
+    #[serde(default)]
+    pub listed: u64,
+    #[serde(default)]
+    pub stays: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +165,8 @@ mod tests {
             }],
             target_limit: None,
             too_large: 0,
+            listed: 0,
+            stays: BTreeMap::new(),
         }
     }
 
