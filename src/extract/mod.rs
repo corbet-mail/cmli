@@ -169,8 +169,7 @@ impl Sink {
         let name = Path::new(&opts.mbox_name);
         if opts.mbox_name.is_empty()
             || name.components().count() != 1
-            || opts.mbox_name == "manifest.sha256"
-            || opts.mbox_name == "eml"
+            || RESERVED.contains(&opts.mbox_name.as_str())
         {
             return Err(Error::Config(format!(
                 "the mbox name {:?} must be a plain file name",
@@ -188,12 +187,16 @@ impl Sink {
         let mbox_path = out.join(&opts.mbox_name);
         let manifest_path = out.join("manifest.sha256");
         let attachments_path = out.join("attachments.jsonl");
-        if mbox_path.exists()
-            || manifest_path.exists()
-            || attachments_path.exists()
-            || non_empty(&eml_dir)
-            || non_empty(&out.join("bodies"))
-            || non_empty(&out.join("attachments"))
+        // Anything at the place of a file, a link too; and a link at the place of a directory,
+        // because it would lead the output elsewhere.
+        let taken = |p: &Path| fs::symlink_metadata(p).is_ok();
+        let used = |p: &Path| non_empty(p) || (taken(p) && !is_real_dir(p));
+        if taken(&mbox_path)
+            || taken(&manifest_path)
+            || taken(&attachments_path)
+            || used(&eml_dir)
+            || used(&out.join("bodies"))
+            || used(&out.join("attachments"))
         {
             return Err(Error::Refused(format!(
                 "{} already holds output of an earlier run; use a new directory",
@@ -349,14 +352,14 @@ impl Sink {
         for (hash, file) in &self.manifest {
             text.push_str(&format!("{hash}  {file}\n"));
         }
-        fs::write(&self.manifest_path, text)?;
+        write_new(&self.manifest_path, text.as_bytes())?;
         if !self.report.attachments.is_empty() {
             let mut jsonl = String::new();
             for a in &self.report.attachments {
                 jsonl.push_str(&serde_json::to_string(a).map_err(|e| Error::Io(e.to_string()))?);
                 jsonl.push('\n');
             }
-            fs::write(&self.attachments_path, jsonl)?;
+            write_new(&self.attachments_path, jsonl.as_bytes())?;
         }
         let _ = &self.mbox_path;
         Ok(self.report)
@@ -423,6 +426,28 @@ impl Sink {
         }
         candidate
     }
+}
+
+/// The names the output uses itself; the mbox cannot have one of them.
+const RESERVED: [&str; 5] = [
+    "manifest.sha256",
+    "attachments.jsonl",
+    "eml",
+    "bodies",
+    "attachments",
+];
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(bytes))
+        .map_err(|e| Error::Io(format!("{}: {e}", path.display())))
 }
 
 fn non_empty(dir: &Path) -> bool {
@@ -573,6 +598,41 @@ pub fn note_bad_dirs(sink: &mut Sink, root: &Path, bad: &[PathBuf]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_output_never_leaves_its_directory_and_its_own_names_are_reserved() {
+        let base = std::env::temp_dir().join(format!("cmli-sink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let elsewhere = base.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let options = |mbox: &str| Options {
+            domains: Vec::new(),
+            mbox_name: mbox.to_owned(),
+        };
+        for name in RESERVED {
+            assert!(
+                Sink::create(&base.join("names"), &options(name)).is_err(),
+                "{name}"
+            );
+        }
+        for name in RESERVED.into_iter().chain(["extracted.mbox"]) {
+            let out = base.join(format!("out-{name}"));
+            fs::create_dir_all(&out).unwrap();
+            // To a directory for the directories, dangling for the files.
+            let target = if name.contains('.') {
+                elsewhere.join("new")
+            } else {
+                elsewhere.clone()
+            };
+            std::os::unix::fs::symlink(target, out.join(name)).unwrap();
+            assert!(
+                Sink::create(&out, &options("extracted.mbox")).is_err(),
+                "{name}"
+            );
+        }
+        assert!(!non_empty(&elsewhere));
+        fs::remove_dir_all(&base).unwrap();
+    }
 
     fn sink(dir: &Path) -> Sink {
         Sink::create(

@@ -51,8 +51,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::rc::Rc;
 
-/// One attachment as the rebuild needs it: a name, a MIME type, and the bytes. An embedded message
-/// carries `embedded = true` and its rebuilt text in `bytes`. An attachment that could not be read
+/// One attachment as the rebuild needs it: a name, a MIME type, and the bytes. An attachment that could not be read
 /// carries `unreadable = Some(reason)` and no bytes; it is written as a text part saying so, never
 /// as an empty file.
 #[derive(Debug, Clone, Default)]
@@ -61,7 +60,6 @@ pub struct AttachmentPart {
     pub mime: String,
     pub content_id: Option<String>,
     pub bytes: Vec<u8>,
-    pub embedded: bool,
     pub unreadable: Option<String>,
 }
 
@@ -126,6 +124,12 @@ const PID_ATTACH_FILENAME: u16 = 0x3704;
 const PID_ATTACH_MIME_TAG: u16 = 0x370E;
 const PID_ATTACH_CONTENT_ID: u16 = 0x3712;
 const PID_ATTACH_METHOD: u16 = 0x3705;
+
+/// `PidTagAttachMethod` of a message inside a message.
+const METHOD_EMBEDDED: i32 = 5;
+const EMBEDDED: &str = "it is a message inside this message, which the PST library cannot open";
+/// Folders deeper than this are reported, not read: a damaged file can chain them without end.
+const MAX_DEPTH: usize = 256;
 
 /// The concrete store and message types of one PST kind. The folder walk is generic over this
 /// trait, so it is written once; only opening a message and reading one of its attachments (which
@@ -232,7 +236,7 @@ fn walk_store<K: Kind>(path: &Path, store: Rc<K::Store>, sink: &mut Sink) -> Res
         }
     };
     let mut seen: HashSet<u32> = HashSet::new();
-    walk_folder::<K>(&store, &root, String::new(), sink, &mut seen)
+    walk_folder::<K>(&store, &root, String::new(), sink, &mut seen, 0)
 }
 
 fn dyn_store<K: Kind>(store: &Rc<K::Store>) -> Rc<dyn Store>
@@ -248,7 +252,12 @@ fn walk_folder<K: Kind>(
     prefix: String,
     sink: &mut Sink,
     seen: &mut HashSet<u32>,
+    depth: usize,
 ) -> Result<()> {
+    if depth > MAX_DEPTH {
+        sink.unreadable(format!("{prefix}: more than {MAX_DEPTH} folders deep"));
+        return Ok(());
+    }
     let node = u32::from(entry.node_id());
     if !seen.insert(node) {
         return Ok(()); // a folder that points back at itself: read it once
@@ -283,6 +292,9 @@ fn walk_folder<K: Kind>(
             None
         }
     };
+    if hierarchy.is_none() && folder.properties().has_sub_folders().unwrap_or(false) {
+        sink.unreadable(format!("{here}/folder table"));
+    }
     if let Ok(entries) =
         folder_rows::<EntryId>(hierarchy.as_ref(), dstore_ref, &here, sink, |s, t, r| {
             row_entry_id(s, t, r)
@@ -291,7 +303,7 @@ fn walk_folder<K: Kind>(
         subfolders.extend(entries);
     }
     for child in &subfolders {
-        walk_folder::<K>(store, child, here.clone(), sink, seen)?;
+        walk_folder::<K>(store, child, here.clone(), sink, seen, depth + 1)?;
     }
     // Messages of this folder, in table order, keeping each row's number even when an earlier
     // row could not be read.
@@ -311,6 +323,15 @@ fn walk_folder<K: Kind>(
             Vec::new()
         }
     };
+    // The library gives no table both when there is none and when it is damaged; the folder's own
+    // count tells the two apart.
+    let expected = folder.properties().content_count().unwrap_or(0).max(0) as usize;
+    if numbered.len() < expected {
+        sink.unreadable(format!(
+            "{here}: {} of {expected} messages are not in the folder's table",
+            expected - numbered.len()
+        ));
+    }
     for (number, entry) in &numbered {
         match entry {
             Some(entry) => offer_message::<K>(store, entry, &here, *number, sink),
@@ -465,16 +486,6 @@ fn rebuild_input_concrete<K: Kind>(message: &Rc<K::Message>) -> Option<RebuildIn
     build_input(props, recipients, attachments)
 }
 
-/// The rebuild input of a message known only as `dyn Message` (an embedded mail in an attachment).
-/// Its attachments cannot be opened without the concrete type, so they are named as not contained.
-fn rebuild_input_dyn(message: &dyn Message) -> Option<RebuildInput> {
-    let props = message.properties();
-    let cp = codepage_prop(props, PID_MESSAGE_CODEPAGE);
-    let recipients = recipient_lists(table_of(|| message.recipient_table()), cp);
-    let attachments = attachments_of_dyn(message, cp);
-    build_input(props, recipients, attachments)
-}
-
 fn table_of<'a, F>(get: F) -> Option<Rc<dyn TableContext>>
 where
     F: FnOnce() -> Option<&'a Rc<dyn TableContext>>,
@@ -514,8 +525,8 @@ fn build_input(
         to,
         cc,
         subject: string_prop(props, PID_SUBJECT, cp).map(|s| strip_subject_prefix(&s)),
-        date_epoch: time_prop(props, PID_MESSAGE_DELIVERY_TIME)
-            .or_else(|| time_prop(props, PID_CLIENT_SUBMIT_TIME)),
+        date_epoch: time_prop(props, PID_CLIENT_SUBMIT_TIME)
+            .or_else(|| time_prop(props, PID_MESSAGE_DELIVERY_TIME)),
         message_id: string_prop(props, PID_MESSAGE_ID, cp),
         plain: string_prop(props, PID_BODY, cp).filter(|s| !s.is_empty()),
         html: html_prop(props, cp).filter(|s| !s.is_empty()),
@@ -672,7 +683,14 @@ fn mailbox_value(name: Option<&str>, addr: Option<&str>) -> Option<String> {
     let name = name.map(str::trim).filter(|s| !s.is_empty());
     let addr = addr.map(str::trim).filter(|s| !s.is_empty());
     match (name, addr) {
-        (Some(name), Some(addr)) if name != addr => Some(format!("{name} <{addr}>")),
+        (Some(name), Some(addr)) if name != addr => {
+            // Quoted as soon as it could be taken for structure when the list is read again.
+            if name.contains([',', ';', '<', '>', '@', '"', '\\']) {
+                Some(format!("\"{}\" <{addr}>", escape_quoted(name)))
+            } else {
+                Some(format!("{name} <{addr}>"))
+            }
+        }
         (_, Some(addr)) => Some(addr.to_owned()),
         (Some(name), None) => Some(name.to_owned()),
         (None, None) => None,
@@ -680,13 +698,24 @@ fn mailbox_value(name: Option<&str>, addr: Option<&str>) -> Option<String> {
 }
 
 fn display_prop(props: &MessageProperties, pid: u16, cp: Option<i32>) -> Option<String> {
-    let text = string_prop(props, pid, cp)?;
-    let text = text.trim();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.to_owned())
-    }
+    display_names(&string_prop(props, pid, cp)?)
+}
+
+/// The display properties list names, separated by semicolons.
+fn display_names(text: &str) -> Option<String> {
+    let names: Vec<String> = text
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.contains('@') && !s.contains([' ', ',', '"', '<']) {
+                s.to_owned()
+            } else {
+                format!("\"{}\"", escape_quoted(s))
+            }
+        })
+        .collect();
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 /// The recipient table first: one mailbox per row (display name plus SMTP address). The last
@@ -745,6 +774,12 @@ fn recipient_label(
             None
         }
     });
+    if addr.is_none() {
+        // A name alone is quoted: joined with the next person it would become part of that name.
+        return display
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("\"{}\"", escape_quoted(&s)));
+    }
     mailbox_value(display.as_deref(), addr.as_deref())
 }
 
@@ -802,8 +837,16 @@ fn attachments_of_concrete<K: Kind>(
     let rows = match catch_unwind(AssertUnwindSafe(|| {
         table
             .rows_matrix()
-            .map(|r| u32::from(r.id()))
-            .collect::<Vec<u32>>()
+            .map(|r| {
+                (
+                    u32::from(r.id()),
+                    row_int(table.as_ref(), r, PID_ATTACH_METHOD),
+                    row_string(table.as_ref(), r, PID_ATTACH_LONG_FILENAME, cp)
+                        .or_else(|| row_string(table.as_ref(), r, PID_ATTACH_FILENAME, cp))
+                        .filter(|s| !s.is_empty()),
+                )
+            })
+            .collect::<Vec<_>>()
     })) {
         Ok(rows) => rows,
         Err(_) => {
@@ -814,8 +857,21 @@ fn attachments_of_concrete<K: Kind>(
         }
     };
     let mut out = Vec::new();
-    for (index, row_id) in rows.into_iter().enumerate() {
-        let fallback = format!("attachment-{}", index + 1);
+    for (index, (row_id, method, name)) in rows.into_iter().enumerate() {
+        let fallback = name.unwrap_or_else(|| format!("attachment-{}", index + 1));
+        // Asked before the attachment is opened: outlook-pst 1.2.0 locks the file twice when it
+        // opens a message inside a message, and never comes back.
+        match method {
+            Some(METHOD_EMBEDDED) => {
+                out.push(unreadable_part(&fallback, EMBEDDED));
+                continue;
+            }
+            None => {
+                out.push(unreadable_part(&fallback, "its kind is not recorded"));
+                continue;
+            }
+            Some(_) => {}
+        }
         let msg = message.clone();
         let part = catch_unwind(AssertUnwindSafe(|| {
             attachment_part_concrete::<K>(msg, NodeId::from(row_id), cp, &fallback)
@@ -834,7 +890,6 @@ fn unreadable_part(name: &str, reason: &str) -> AttachmentPart {
         mime: "text/plain".to_owned(),
         content_id: None,
         bytes: Vec::new(),
-        embedded: false,
         unreadable: Some(reason.to_owned()),
     }
 }
@@ -866,25 +921,20 @@ fn attachment_part_concrete<K: Kind>(
         _ => 0,
     };
     match att.data() {
+        Some(AttachmentData::Binary(value))
+            if value.buffer().is_empty()
+                && att.properties().attachment_size().unwrap_or(0) > 4096 =>
+        {
+            unreadable_part(&name, "it is empty although the file records a size for it")
+        }
         Some(AttachmentData::Binary(value)) => AttachmentPart {
             name,
             mime,
             content_id,
             bytes: value.buffer().to_vec(),
-            embedded: false,
             unreadable: None,
         },
-        Some(AttachmentData::Message(inner)) => match rebuild_input_dyn(inner.as_ref()) {
-            Some(inner_input) => AttachmentPart {
-                name,
-                mime: "message/rfc822".to_owned(),
-                content_id,
-                bytes: rebuild(&inner_input),
-                embedded: true,
-                unreadable: None,
-            },
-            None => unreadable_part(&name, "the embedded message could not be read"),
-        },
+        Some(AttachmentData::Message(_)) => unreadable_part(&name, EMBEDDED),
         None => unreadable_part(&name, &format!("no data for attachment method {method}")),
     }
 }
@@ -892,39 +942,6 @@ fn attachment_part_concrete<K: Kind>(
 fn attachment_string(props: &AttachmentProperties, pid: u16, cp: Option<i32>) -> Option<String> {
     let value = props.get(pid)?;
     string_value(value, cp).map(|s| s.trim_end_matches('\0').trim().to_owned())
-}
-
-/// The attachments of a message known only as `dyn Message`: their names, but not their contents.
-fn attachments_of_dyn(message: &dyn Message, cp: Option<i32>) -> Vec<AttachmentPart> {
-    let table = table_of(|| message.attachment_table());
-    let Some(table) = table else {
-        return Vec::new();
-    };
-    let parsed = catch_unwind(AssertUnwindSafe(|| {
-        let table_ref: &dyn TableContext = table.as_ref();
-        let mut out = Vec::new();
-        for row in table.rows_matrix() {
-            let name = row_string(table_ref, row, PID_ATTACH_LONG_FILENAME, cp)
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    row_string(table_ref, row, PID_ATTACH_FILENAME, cp)
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .unwrap_or_else(|| format!("attachment-{}", out.len() + 1));
-            out.push(unreadable_part(
-                &name,
-                "this attachment is inside an embedded message and is not contained in this copy; its name is kept",
-            ));
-        }
-        out
-    }));
-    match parsed {
-        Ok(out) => out,
-        Err(_) => vec![unreadable_part(
-            "attachment",
-            "the attachment table could not be read (the reader panicked)",
-        )],
-    }
 }
 
 fn content_id_value(value: &str) -> Option<String> {
@@ -1021,7 +1038,13 @@ fn decode_windows1252(bytes: &[u8]) -> String {
 /// of another encoding, the `charset=` in a meta is corrected to utf-8, because the part that
 /// carries it now says utf-8.
 fn decode_html(bytes: &[u8], cp: Option<i32>) -> String {
-    let (text, converted) = if cp == Some(65001) || std::str::from_utf8(bytes).is_ok() {
+    // UTF-16 and ISO-2022 text can be valid UTF-8 byte by byte, so there the code page decides.
+    let named = cp
+        .filter(|c| matches!(c, 1200 | 1201 | 50220..=50222))
+        .and_then(encoding_for_codepage);
+    let (text, converted) = if let Some(code) = named {
+        (code.decode(bytes).0.into_owned(), true)
+    } else if cp == Some(65001) || std::str::from_utf8(bytes).is_ok() {
         (String::from_utf8_lossy(bytes).into_owned(), false)
     } else if let Some(code) = cp.and_then(encoding_for_codepage) {
         (
@@ -1064,7 +1087,19 @@ fn encoding_for_codepage(cp: i32) -> Option<&'static encoding_rs::Encoding> {
         28592 => b"iso-8859-2",
         28593 => b"iso-8859-3",
         50220..=50222 => b"iso-2022-jp",
-        50223 => b"iso-2022-kr",
+        28594 => b"iso-8859-4",
+        28595 => b"iso-8859-5",
+        28596 => b"iso-8859-6",
+        28597 => b"iso-8859-7",
+        28598 => b"iso-8859-8",
+        28599 => b"iso-8859-9",
+        28605 => b"iso-8859-15",
+        20866 => b"koi8-r",
+        21866 => b"koi8-u",
+        51932 => b"euc-jp",
+        51949 => b"euc-kr",
+        54936 => b"gb18030",
+        10000 => b"macintosh",
         _ => return None,
     };
     encoding_rs::Encoding::for_label(label)
@@ -1077,7 +1112,7 @@ fn meta_charset_encoding(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding>
 }
 
 fn meta_charset_label(bytes: &[u8]) -> Option<String> {
-    let at = find_ascii_case_insensitive(bytes, b"charset")?;
+    let at = meta_charset_at(bytes)?;
     let mut i = at + b"charset".len();
     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
         i += 1;
@@ -1105,6 +1140,24 @@ fn meta_charset_label(bytes: &[u8]) -> Option<String> {
     }
 }
 
+/// Where the `charset` of a `<meta ...>` element starts: the same word in the text of a mail is
+/// content and is left alone.
+fn meta_charset_at(bytes: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    while let Some(at) = find_ascii_case_insensitive(&bytes[from..], b"<meta") {
+        let start = from + at + b"<meta".len();
+        let end = bytes[start..]
+            .iter()
+            .position(|b| *b == b'>')
+            .map_or(bytes.len(), |e| start + e);
+        if let Some(found) = find_ascii_case_insensitive(&bytes[start..end], b"charset") {
+            return Some(start + found);
+        }
+        from = end;
+    }
+    None
+}
+
 fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
@@ -1117,7 +1170,7 @@ fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> 
 /// Replaces the value of the first `charset=` in a meta with `utf-8`.
 fn fix_meta_charset(text: &str) -> String {
     let bytes = text.as_bytes();
-    let Some(at) = find_ascii_case_insensitive(bytes, b"charset") else {
+    let Some(at) = meta_charset_at(bytes) else {
         return text.to_owned();
     };
     let mut i = at + b"charset".len();
@@ -1186,6 +1239,9 @@ pub fn rebuild_with_notes(input: &RebuildInput) -> (Vec<u8>, Vec<String>) {
                 continue;
             };
             let name = line[..colon].trim();
+            if name.is_empty() || !name.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                continue;
+            }
             let lower = name.to_ascii_lowercase();
             if matches!(
                 lower.as_str(),
@@ -1287,7 +1343,6 @@ pub fn rebuild_with_notes(input: &RebuildInput) -> (Vec<u8>, Vec<String>) {
             mime: "application/octet-stream".to_owned(),
             content_id: None,
             bytes: input.rtf.clone().unwrap_or_default(),
-            embedded: false,
             unreadable: None,
         }]
     } else {
@@ -1307,12 +1362,9 @@ pub fn rebuild_with_notes(input: &RebuildInput) -> (Vec<u8>, Vec<String>) {
     if let Some(text) = html {
         payloads.push(text.as_bytes().to_vec());
     }
-    if let Some(bytes) = &input.rtf {
-        payloads.push(bytes.clone());
-    }
     for att in &attachments {
+        // Not the bytes: they are written as base64, which holds no `-`.
         payloads.push(att.name.as_bytes().to_vec());
-        payloads.push(att.bytes.clone());
         if let Some(reason) = &att.unreadable {
             payloads.push(reason.as_bytes().to_vec());
         }
@@ -1459,12 +1511,7 @@ fn attachment_part(out: &mut Vec<u8>, att: &AttachmentPart) {
         text_part(out, "text/plain", &note);
         return;
     }
-    let is_embedded = att.embedded || att.mime.trim().eq_ignore_ascii_case("message/rfc822");
-    let mime = if is_embedded {
-        "message/rfc822".to_owned()
-    } else {
-        valid_mime(&att.mime)
-    };
+    let mime = valid_mime(&att.mime);
     let cid = att.content_id.clone().and_then(|s| content_id_value(&s));
     let disposition = if cid.is_some() {
         "inline"
@@ -1475,12 +1522,7 @@ fn attachment_part(out: &mut Vec<u8>, att: &AttachmentPart) {
         out,
         &format!("Content-Type: {}\n", content_type_param(&mime, &name)),
     );
-    if is_embedded {
-        let cte = if att.bytes.is_ascii() { "7bit" } else { "8bit" };
-        push(out, &format!("Content-Transfer-Encoding: {cte}\n"));
-    } else {
-        push(out, "Content-Transfer-Encoding: base64\n");
-    }
+    push(out, "Content-Transfer-Encoding: base64\n");
     push(
         out,
         &format!(
@@ -1492,15 +1534,8 @@ fn attachment_part(out: &mut Vec<u8>, att: &AttachmentPart) {
         push(out, &format!("Content-ID: <{cid}>\n"));
     }
     push(out, "\n");
-    if is_embedded {
-        push(out, &String::from_utf8_lossy(&att.bytes));
-        if !att.bytes.ends_with(b"\n") {
-            push(out, "\n");
-        }
-    } else {
-        push(out, &base64_block(&att.bytes));
-        push(out, "\n");
-    }
+    push(out, &base64_block(&att.bytes));
+    push(out, "\n");
 }
 
 /// `type/subtype` in printable ASCII tokens only, else `application/octet-stream`. Nothing else
@@ -1514,7 +1549,11 @@ fn valid_mime(mime: &str) -> String {
     let (Some(top), Some(sub), None) = (parts.next(), parts.next(), parts.next()) else {
         return "application/octet-stream".to_owned();
     };
-    if is_token(top) && is_token(sub) {
+    // `multipart/*` and `message/*` describe a structure that base64 bytes do not have.
+    let structural = ["multipart", "message"]
+        .iter()
+        .any(|t| top.eq_ignore_ascii_case(t));
+    if is_token(top) && is_token(sub) && !structural {
         format!("{top}/{sub}")
     } else {
         "application/octet-stream".to_owned()
@@ -1746,19 +1785,20 @@ fn header_value(value: &str, address: bool) -> String {
 /// must not split the mailbox) and encoded when it is not ASCII. The address itself is untouched.
 fn format_addresses(value: &str) -> String {
     let segments = split_mailboxes(value);
+    let many = segments.len() > 1;
     let mut out: Vec<String> = Vec::new();
     for segment in segments {
         let segment = segment.trim();
         if segment.is_empty() {
             continue;
         }
-        out.push(format_segment(segment));
+        out.push(format_segment(segment, many));
     }
     out.join(", ")
 }
 
-fn format_segment(segment: &str) -> String {
-    if let Some(open) = segment.find('<')
+fn format_segment(segment: &str, in_list: bool) -> String {
+    if let Some(open) = segment.rfind('<')
         && let Some(close) = segment[open..].find('>')
     {
         let close = open + close;
@@ -1775,18 +1815,18 @@ fn format_segment(segment: &str) -> String {
         }
         return format!("{} {addr}", encoded_word(&display));
     }
-    if segment.contains('@') && segment.is_ascii() {
+    if segment.contains('@') && segment.is_ascii() && !segment.contains(['"', ' ']) {
         return segment.to_owned();
     }
-    // A name without an address.
-    if segment.is_ascii() {
-        if needs_quoting(segment) {
-            format!("\"{}\"", escape_quoted(segment))
-        } else {
-            segment.to_owned()
-        }
+    // A name without an address. Beside other people it is always quoted, so that a reader does
+    // not take it for the beginning of the next name.
+    let name = unquote(segment);
+    if !name.is_ascii() {
+        encoded_word(&name)
+    } else if in_list || needs_quoting(&name) {
+        format!("\"{}\"", escape_quoted(&name))
     } else {
-        encoded_word(segment)
+        name
     }
 }
 
@@ -1832,9 +1872,13 @@ fn split_mailboxes(value: &str) -> Vec<String> {
             }
             ',' if angle <= 0 => {
                 // A separator when this segment already holds a finished mailbox (`>` seen)
-                // or a bare address (`@` seen); a comma in a display name before its `<...>`
+                // or a bare address (`@` seen) or a quoted name that has just ended; a comma in a
+                // display name before its `<...>`
                 // belongs to that name.
-                if current.contains('>') || current.contains('@') {
+                if current.contains('>')
+                    || current.contains('@')
+                    || current.trim_end().ends_with('"')
+                {
                     out.push(std::mem::take(&mut current));
                 } else {
                     current.push(c);
@@ -2009,7 +2053,6 @@ mod tests {
                 mime: "text/plain".into(),
                 content_id: None,
                 bytes: bytes.clone(),
-                embedded: false,
                 unreadable: None,
             }],
             ..Default::default()
@@ -2113,33 +2156,73 @@ mod tests {
     }
 
     #[test]
-    fn an_embedded_message_is_attached_as_message_rfc822_never_base64() {
-        let inner = RebuildInput {
-            from: Some("inner@example.org".into()),
-            subject: Some("inside".into()),
-            plain: Some("inner words".into()),
-            ..Default::default()
-        };
-        let input = RebuildInput {
-            subject: Some("outer".into()),
-            plain: Some("outer words".into()),
-            attachments: vec![AttachmentPart {
-                name: "forwarded.eml".into(),
-                mime: "application/octet-stream".into(),
-                bytes: rebuild(&inner),
-                embedded: true,
+    fn a_structural_mime_type_of_an_attachment_becomes_octet_stream_and_keeps_its_bytes() {
+        for mime in ["message/rfc822", "Multipart/Mixed"] {
+            let bytes = b"\xff\x00From: x\n".to_vec();
+            let input = RebuildInput {
+                plain: Some("words".into()),
+                attachments: vec![AttachmentPart {
+                    name: "forwarded.eml".into(),
+                    mime: mime.into(),
+                    bytes: bytes.clone(),
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
+            };
+            let m = text(rebuild(&input));
+            assert!(
+                m.contains("Content-Type: application/octet-stream; name=\"forwarded.eml\""),
+                "{m}"
+            );
+            assert!(m.contains(base64_block(&bytes).trim()), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_display_name_cannot_replace_the_address() {
+        let value = mailbox_value(
+            Some("Alice <other@example.org>"),
+            Some("actual@example.net"),
+        );
+        assert_eq!(
+            header_value(&value.unwrap(), true),
+            "\"Alice <other@example.org>\" <actual@example.net>"
+        );
+    }
+
+    #[test]
+    fn a_malformed_field_name_is_left_out_and_the_rest_is_kept() {
+        let input = RebuildInput {
+            transport_headers: Some(
+                "From: a@example.org\nBad Name: value\n: empty\nSubject: retained".into(),
+            ),
+            plain: Some("words".into()),
             ..Default::default()
         };
         let m = text(rebuild(&input));
-        assert!(m.contains("Content-Type: message/rfc822;"), "{m}");
-        assert!(m.contains("Content-Transfer-Encoding: 7bit"), "{m}");
-        assert!(m.contains("inner words"), "{m}");
-        assert!(
-            !m.contains("Content-Disposition: attachment; filename=\"forwarded.eml\"\nContent-"),
-            "{m}"
+        assert!(!m.contains("Bad Name") && !m.contains("\n:"), "{m}");
+        assert!(m.contains("\nSubject: retained\n"), "{m}");
+    }
+
+    #[test]
+    fn utf16_html_follows_its_code_page_although_its_bytes_are_valid_utf8() {
+        let bytes: Vec<u8> = "<p>Hello</p>"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_html(&bytes, Some(1200)), "<p>Hello</p>");
+    }
+
+    #[test]
+    fn the_word_charset_in_the_text_of_a_mail_is_not_changed() {
+        let bytes =
+            b"<META content='text/html; charset=windows-1252'><p>charset=ISO-8859-1 caf\xe9</p>";
+        assert_eq!(
+            decode_html(bytes, None),
+            "<META content='text/html; charset=utf-8'><p>charset=ISO-8859-1 caf\u{e9}</p>"
         );
+        let plain = b"<p>charset=koi8-r caf\xe9</p>";
+        assert_eq!(decode_html(plain, None), "<p>charset=koi8-r caf\u{e9}</p>");
     }
 
     #[test]
@@ -2311,6 +2394,32 @@ mod tests {
         assert_eq!(decode_string8(&bytes, Some(1252)), "Grüße");
         assert_eq!(decode_string8(&bytes, None), "Grüße");
         assert_eq!(decode_string8("Grüße".as_bytes(), Some(65001)), "Grüße");
+    }
+
+    #[test]
+    fn a_person_without_an_address_is_not_merged_with_the_next_one() {
+        let list = [
+            "\"Muster, Anna\"".to_owned(),
+            mailbox_value(Some("Berta Beispiel"), Some("berta@example.org")).unwrap(),
+            "\"Chris\"".to_owned(),
+            mailbox_value(Some("Dora (d@example.net), x"), Some("dora@example.org")).unwrap(),
+            "\"Zoë, Émile\"".to_owned(),
+            mailbox_value(Some("e@example.org"), Some("e@example.org")).unwrap(),
+        ]
+        .join(", ");
+        assert_eq!(
+            header_value(&list, true),
+            format!(
+                "\"Muster, Anna\", Berta Beispiel <berta@example.org>, \"Chris\", \
+                 \"Dora (d@example.net), x\" <dora@example.org>, {}, e@example.org",
+                encoded_word("Zoë, Émile")
+            )
+        );
+        assert_eq!(
+            display_names("Muster, Anna; b@example.org ;").as_deref(),
+            Some("\"Muster, Anna\", b@example.org")
+        );
+        assert_eq!(display_names(" ; "), None);
     }
 
     #[test]
