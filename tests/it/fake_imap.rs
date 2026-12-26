@@ -74,6 +74,10 @@ pub struct State {
     /// Refuse the first n FETCH commands with a transient answer, then behave.
     pub transient_fetches: u32,
     pub fetches: u32,
+    /// Renumber this folder once, before the n-th `FETCH` (by sequence number: the survey's) or before the
+    /// n-th `UID FETCH`.
+    pub renumber_at_fetch: Option<(u32, String)>,
+    pub renumber_at_body: Option<(u32, String)>,
     /// Answer `UID FETCH` with this refusal (code, text) from the n-th one on.
     pub refuse_body_from: Option<(u32, String, String)>,
     pub uid_fetches: u32,
@@ -138,6 +142,16 @@ pub enum Hostile {
     RenumbersAll,
     /// The Trash folder is renumbered by a MOVE.
     RenumbersTrash,
+}
+
+/// What a server does that lost its numbers: the same messages under another `UIDVALIDITY`.
+pub fn renumber(state: &mut State, folder: &str) {
+    for f in state.folders.iter_mut().filter(|f| f.name == folder) {
+        f.uidvalidity += 1000;
+        for m in &mut f.messages {
+            m.uid += 100;
+        }
+    }
 }
 
 pub struct Fake {
@@ -528,6 +542,10 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
             "FETCH" => {
                 st.fetches += 1;
                 let n = st.fetches;
+                if st.renumber_at_fetch.as_ref().is_some_and(|(at, _)| n >= *at) {
+                    let (_, which) = st.renumber_at_fetch.take().unwrap();
+                    renumber(&mut st, &which);
+                }
                 if let Some((from, code, text)) = st.refuse_fetch_from.clone()
                     && n >= from
                 {
@@ -623,6 +641,10 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                     "FETCH" => {
                         st.uid_fetches += 1;
                         let n = st.uid_fetches;
+                        if st.renumber_at_body.as_ref().is_some_and(|(at, _)| n >= *at) {
+                            let (_, which) = st.renumber_at_body.take().unwrap();
+                            renumber(&mut st, &which);
+                        }
                         st.fetch_log.push(format!("UID FETCH {set} {args}"));
                         if let Some((from, code, text)) = st.refuse_body_from.clone()
                             && n >= from

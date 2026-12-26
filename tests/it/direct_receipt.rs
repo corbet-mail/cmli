@@ -632,3 +632,36 @@ fn old_or_lost_inventory_and_journal_lose_nothing() {
     let (_, said) = empty(&case);
     whole(&said);
 }
+
+/// The source renumbers the folder while it is surveyed, and later while its messages are being read: nothing
+/// is taken for another message, and nothing is brought twice.
+#[test]
+fn a_folder_renumbered_during_the_survey_or_the_run_brings_nothing_twice_or_wrong() {
+    let Some(tools) = stalwart::server_tools("receipt_renumbered") else {
+        return;
+    };
+    for during in ["the survey", "the run"] {
+        let mut state = gmail_account();
+        if during == "the survey" {
+            state.renumber_at_fetch = Some((2, ALL.into()));
+        } else {
+            state.renumber_at_body = Some((1, ALL.into()));
+        }
+        let case = Case::new(&tools, state, "");
+        let (status, said) = case.cmli("run");
+        println!("{during}: {status}: {said}");
+        {
+            let now = case.fake.state.lock().unwrap();
+            assert!(now.renumber_at_fetch.is_none() && now.renumber_at_body.is_none());
+        }
+        case.done("run");
+        assert_eq!(case.at_target(), 7, "{during}");
+        case.done("verify");
+        let listed = case.listed();
+        assert_eq!(listed.len(), 7, "{during}: {listed:?}");
+        assert!(
+            listed.iter().all(|m| m.1 == 2000 && m.2 > 100),
+            "{during}: {listed:?}"
+        );
+    }
+}
