@@ -1538,6 +1538,22 @@ fn destroy_all_others(port: u16, path: &str, q: &Value) {
     call("Email/set", json!({ "destroy": others }));
 }
 
+/// A wrong copy the owner filed or flagged is the owner's: it is kept and named.
+#[test]
+fn a_wrong_copy_the_owner_touched_is_kept_and_named() {
+    let Some(t) = given("a_wrong_copy_the_owner_touched_is_kept_and_named") else {
+        return;
+    };
+    let c = one_wrongly_dated(&t);
+    let who = c.server.new_account();
+    let there = c.server.read(&who);
+    let (name, _) = there.iter().find(|(_, m)| !m.is_empty()).unwrap();
+    c.server.flag_all(&who, name, "\\Flagged");
+    let (_, said) = c.cmli("run");
+    assert!(c.dates().iter().any(|d| d.contains("2030")), "{said}");
+    assert!(said.contains("somebody filed or marked it"), "{said}");
+}
+
 /// A kill between the record of a wrong copy and the forgetting of its arrival cannot leave the one without
 /// the other, and a row that an earlier version left so is brought again.
 #[test]

@@ -86,6 +86,15 @@ CREATE TABLE IF NOT EXISTS wrongs(
   sha256 TEXT NOT NULL,
   PRIMARY KEY(folder, uidvalidity, uid)
 );
+-- where such a copy was put and with which keywords: one that is elsewhere or marked otherwise is kept
+CREATE TABLE IF NOT EXISTS wrong_sent(
+  folder TEXT NOT NULL,
+  uidvalidity INTEGER NOT NULL,
+  uid INTEGER NOT NULL,
+  mailbox TEXT NOT NULL,
+  flags TEXT NOT NULL,
+  PRIMARY KEY(folder, uidvalidity, uid)
+);
 -- the contents an account held when the last run began: none of them is a message of an interrupted batch
 CREATE TABLE IF NOT EXISTS before(account TEXT NOT NULL, blob TEXT NOT NULL, PRIMARY KEY(account, blob));
 ";

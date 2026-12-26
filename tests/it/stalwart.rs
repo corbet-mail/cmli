@@ -517,6 +517,17 @@ impl Server {
         );
     }
 
+    /// Adds flags to every message of a folder.
+    pub fn flag_all(&self, who: &Account, folder: &str, flags: &str) {
+        self.imap_session(
+            who,
+            &[
+                format!("SELECT \"{folder}\"\r\n"),
+                format!("STORE 1:* +FLAGS ({flags})\r\n"),
+            ],
+        );
+    }
+
     /// Removes the first message of a folder for good.
     pub fn expunge_first(&self, who: &Account, folder: &str) {
         self.imap_session(

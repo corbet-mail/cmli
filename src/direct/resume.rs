@@ -328,6 +328,13 @@ fn set_aside(store: &mut Store, account: &str, row: &Arrival) -> Result<()> {
         .map_err(sql)?;
     if first > 0 || recorded == row.blob {
         tx.execute(
+            "INSERT OR REPLACE INTO wrong_sent(folder, uidvalidity, uid, mailbox, flags)
+             SELECT folder, uidvalidity, uid, mailbox, flags FROM arrived
+             WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+            at,
+        )
+        .map_err(sql)?;
+        tx.execute(
             "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
             at,
         )
@@ -385,10 +392,14 @@ struct Wrong {
     right_sha: String,
     right_account: String,
     received: i64,
+    /// Where it was put and with which keywords; empty when that is not on record.
+    mailbox: String,
+    flags: String,
 }
 
 /// Removes our own wrongly dated copies of messages that have since arrived rightly. A copy is destroyed only
-/// while the right one is seen at the target: the same content and date, outside trash and junk. The removal
+/// while the right one is seen at the target (the same content and date, outside trash and junk) and the wrong
+/// one is where and as it was sent: one the owner filed, flagged or answered is the owner's now. The removal
 /// holds to the state of the account that was looked at. Returns what is kept, and why.
 pub(super) fn tidy(store: &mut Store, t: &Target) -> Result<Vec<String>> {
     let mut kept = Vec::new();
@@ -397,8 +408,10 @@ pub(super) fn tidy(store: &mut Store, t: &Target) -> Result<Vec<String>> {
             let mut st = store
                 .db()
                 .prepare(
-                    "SELECT w.folder, w.uid, w.blob, w.sha256, r.blob, r.sha256, r.account, r.received
+                    "SELECT w.folder, w.uid, w.blob, w.sha256, r.blob, r.sha256, r.account, r.received,
+                            COALESCE(s.mailbox, ''), COALESCE(s.flags, '')
                      FROM wrongs w JOIN arrived r USING (folder, uidvalidity, uid)
+                     LEFT JOIN wrong_sent s USING (folder, uidvalidity, uid)
                      WHERE w.account = ?1 AND r.state = 'done' AND r.blob != w.blob
                        AND w.blob NOT IN (SELECT blob FROM arrived WHERE state = 'done' AND account = ?1)",
                 )
@@ -413,6 +426,8 @@ pub(super) fn tidy(store: &mut Store, t: &Target) -> Result<Vec<String>> {
                     right_sha: r.get(5)?,
                     right_account: r.get(6)?,
                     received: r.get(7)?,
+                    mailbox: r.get(8)?,
+                    flags: r.get(9)?,
                 })
             })
             .map_err(sql)?
@@ -452,12 +467,19 @@ pub(super) fn tidy(store: &mut Store, t: &Target) -> Result<Vec<String>> {
                         && !h.mailboxes.iter().any(|m| discard.contains(m))
                 });
             for h in ours {
-                if proven {
+                let why = if !proven {
+                    "the right copy is not proven to be at the target"
+                } else if h.mailboxes.len() != 1
+                    || !h.mailboxes.contains(&w.mailbox)
+                    || !has_exactly(t, a, &h.email, &w.flags)?
+                {
+                    "it is not where or as it was sent: somebody filed or marked it"
+                } else {
                     destroy.push(h.email.clone());
                     continue;
-                }
+                };
                 kept.push(format!(
-                    "the wrongly dated copy of {} uid {} in the account {name} stays: the right copy is not proven to be at the target",
+                    "the wrongly dated copy of {} uid {} in the account {name} stays: {why}",
                     crate::utf7::decode(&w.folder),
                     w.uid
                 ));
@@ -479,6 +501,27 @@ pub(super) fn tidy(store: &mut Store, t: &Target) -> Result<Vec<String>> {
             .map_err(target)?;
     }
     Ok(kept)
+}
+
+/// What a server writes on an email by itself, about its content.
+const SERVERS_OWN: [&str; 2] = ["$hasattachment", "$hasnoattachment"];
+
+/// Whether an email has these keywords and no others.
+fn has_exactly(t: &Target, a: &AccountId, email: &str, flags: &str) -> Result<bool> {
+    let got = t
+        .client
+        .get(a, "Email", &[email.to_owned()], &["id", "keywords"])
+        .map_err(target)?;
+    let sent: BTreeSet<&str> = flags.split_whitespace().collect();
+    Ok(got.list.first().is_some_and(|e| {
+        e["keywords"].as_object().is_some_and(|k| {
+            k.iter()
+                .filter(|(k, v)| !SERVERS_OWN.contains(&k.as_str()) && **v == Value::Bool(true))
+                .map(|(k, _)| k.as_str())
+                .collect::<BTreeSet<_>>()
+                == sent
+        })
+    }))
 }
 
 /// A proven message of the work whose content left its account: moved or copied within the job's accounts it
