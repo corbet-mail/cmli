@@ -617,3 +617,26 @@ fn without_labels_the_move_is_announced_first_and_a_damaged_journal_stops_the_pl
     let err = empty::plan(&c.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
     assert!(err.to_string().contains("damaged"), "{err}");
 }
+
+#[test]
+fn a_copy_in_the_trash_or_spam_folder_or_below_keeps_the_message_at_the_source() {
+    for mailbox in ["trash", "junk", "below"] {
+        let c = case(|s| s.offer_move = true, |_| {});
+        // moved after the receipt was written: only the question right before the move can see it
+        let id = c.held.state().emails[0].0.clone();
+        c.held.state().move_to(&id, mailbox);
+        let phrase = plan_phrase(&c, Mode::Trash);
+        let err = empty::run(
+            &c.job,
+            Mode::Trash,
+            None,
+            Some(&phrase),
+            quick(),
+            &mut Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("only in the trash or spam folder"), "{err}");
+        assert_eq!(uids(&c, "INBOX"), [1, 2, 3, 4], "{mailbox}");
+    }
+}

@@ -240,12 +240,7 @@ fn prove(
     proof: &mut Proof,
 ) -> Result<()> {
     let folders = mail::folders(&t.client, a).map_err(target)?;
-    let discard: HashSet<&str> = folders
-        .list
-        .iter()
-        .filter(|f| matches!(f.role.as_deref(), Some("trash" | "junk")))
-        .map(|f| f.id.as_str())
-        .collect();
+    let discard = crate::disposable::disposable(&folders.list);
     let mut found: Vec<(&Item, &Row, Option<usize>)> = Vec::new();
     let mut later: Vec<(&Item, &Row)> = Vec::new();
     // First each by the blob id it got; the digest confirms.

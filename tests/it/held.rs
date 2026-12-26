@@ -22,6 +22,8 @@ pub struct State {
     /// Destroy this one when the digests are asked for the n-th time.
     pub destroy_on_ask: Option<(u32, String)>,
     pub asked: u32,
+    /// Email id to the mailbox it was moved to; all others are in `in`.
+    pub moved: std::collections::HashMap<String, String>,
 }
 
 impl State {
@@ -32,6 +34,12 @@ impl State {
         self.emails = emails;
         let gone: Vec<(String, Vec<u8>)> = gone;
         self.gone.extend(gone);
+        self.changed.push(id.to_owned());
+    }
+
+    /// Moves one email: `in` (the inbox), `trash`, `junk` or `below` (a folder under the trash).
+    pub fn move_to(&mut self, id: &str, mailbox: &str) {
+        self.moved.insert(id.to_owned(), mailbox.to_owned());
         self.changed.push(id.to_owned());
     }
 
@@ -65,11 +73,27 @@ fn answer(st: &mut State, name: &str, args: &Value) -> Value {
             let (mut list, mut gone) = (Vec::new(), Vec::new());
             for id in wanted {
                 match st.emails.iter().find(|(i, _)| i == id) {
-                    Some((id, _)) => list.push(json!({"id": id, "blobId": id})),
+                    Some((id, _)) => {
+                        let mailbox = st.moved.get(id).map_or("in", String::as_str);
+                        list.push(json!({"id": id, "blobId": id, "mailboxIds": {mailbox: true}}));
+                    }
                     None => gone.push(id),
                 }
             }
             json!({"state": now, "list": list, "notFound": gone})
+        }
+        "Mailbox/get" => {
+            let folder = |id: &str, role: Option<&str>, parent: Option<&str>| {
+                json!({"id": id, "name": id, "role": role, "parentId": parent, "totalEmails": 0,
+                       "sortOrder": 0, "isSubscribed": true,
+                       "myRights": {"mayReadItems": true, "mayAddItems": true}})
+            };
+            json!({"state": now, "notFound": [], "list": [
+                folder("in", Some("inbox"), None),
+                folder("trash", Some("trash"), None),
+                folder("junk", Some("junk"), None),
+                folder("below", None, Some("trash")),
+            ]})
         }
         "Email/query" => {
             let ids: Vec<&String> = if args.get("anchor").is_some() {

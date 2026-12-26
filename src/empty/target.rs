@@ -3,6 +3,7 @@
 
 //! The last question before mail leaves the source: does the target still hold the copy that proves it?
 
+use crate::disposable::disposable;
 use crate::error::{Error, Result};
 use crate::job::Job;
 use crate::receipt::Arrived;
@@ -22,12 +23,15 @@ fn failed(e: cmll::Error) -> Error {
     }
 }
 
+/// Of one email: the blob id of its content and the mailboxes it is in.
+type Email = (String, Vec<String>);
+
 /// The emails of one account, followed from change to change.
 struct Account {
     id: AccountId,
     state: String,
-    /// Email id to the blob id of its content.
-    emails: HashMap<String, String>,
+    /// By email id.
+    emails: HashMap<String, Email>,
 }
 
 pub(super) struct Check {
@@ -39,10 +43,10 @@ fn read(
     client: &Client,
     a: &AccountId,
     ids: &[String],
-    into: &mut HashMap<String, String>,
+    into: &mut HashMap<String, Email>,
 ) -> Result<()> {
     let got = client
-        .get(a, "Email", ids, &["id", "blobId"])
+        .get(a, "Email", ids, &["id", "blobId", "mailboxIds"])
         .map_err(failed)?;
     for id in got.not_found {
         into.remove(&id);
@@ -51,7 +55,12 @@ fn read(
         let (Some(id), Some(blob)) = (e["id"].as_str(), e["blobId"].as_str()) else {
             return Err(Error::Target("an email came without its content".into()));
         };
-        into.insert(id.to_owned(), blob.to_owned());
+        // no mailbox named: nothing says that it stays
+        let mailboxes = e["mailboxIds"]
+            .as_object()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        into.insert(id.to_owned(), (blob.to_owned(), mailboxes));
     }
     Ok(())
 }
@@ -112,20 +121,35 @@ impl Check {
             })?;
             account.catch_up(&self.client)?;
             // the content of a removed email can still be asked for a while: the email itself must be there
-            let there: HashSet<&str> = account.emails.values().map(String::as_str).collect();
+            let folders = mail::folders(&self.client, &account.id).map_err(failed)?;
+            let discard = disposable(&folders.list);
+            let there: HashSet<&str> = account.emails.values().map(|e| e.0.as_str()).collect();
+            let stays: HashSet<&str> = account
+                .emails
+                .values()
+                .filter(|(_, m)| !m.is_empty() && m.iter().all(|m| !discard.contains(m)))
+                .map(|e| e.0.as_str())
+                .collect();
             let blobs: Vec<String> = copies.iter().map(|c| c.blob.clone()).collect();
             let digests = mail::digests(&self.client, &account.id, &blobs).map_err(failed)?;
             let missing = copies
                 .iter()
                 .filter(|c| {
-                    !there.contains(c.blob.as_str())
+                    !stays.contains(c.blob.as_str())
                         || digests.get(&c.blob).is_none_or(|d| hex(d) != c.sha256)
                 })
                 .count();
             if missing > 0 {
+                let binned = copies
+                    .iter()
+                    .filter(|c| {
+                        there.contains(c.blob.as_str()) && !stays.contains(c.blob.as_str())
+                    })
+                    .count();
                 return Err(Error::Mismatch(format!(
-                    "the target no longer holds {missing} of the messages that are next: nothing of them \
-                     was touched; run verify again"
+                    "the target no longer holds {missing} of the messages that are next ({binned} of them \
+                     only in the trash or spam folder, which empties itself): nothing of them was touched; \
+                     run verify again"
                 )));
             }
         }
