@@ -280,30 +280,7 @@ fn look_again(store: &mut Store, t: &Target) -> Result<()> {
                 }
                 Some(_) if found.get(&row.blob) != Some(&row.sha) => false,
                 Some(h) if h.received != utc(row.received) => {
-                    let first = store
-                        .db()
-                        .execute(
-                            "INSERT OR IGNORE INTO wrongs(folder, uidvalidity, uid, account, blob, sha256)
-                             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                            params![
-                                row.key.0,
-                                row.key.1 as i64,
-                                row.key.2 as i64,
-                                name,
-                                row.blob,
-                                row.sha
-                            ],
-                        )
-                        .map_err(sql)?;
-                    if first > 0 {
-                        store
-                            .db()
-                            .execute(
-                                "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
-                                at,
-                            )
-                            .map_err(sql)?;
-                    }
+                    set_aside(store, name, &row)?;
                     continue;
                 }
                 Some(h) => give_keywords(t, a, &h.email, &row.flags)?,
@@ -320,6 +297,43 @@ fn look_again(store: &mut Store, t: &Target) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Records our wrongly dated copy and what it was sent with, and forgets the arrival so that the message is
+/// brought once more: all in one, since a record without the forgetting would leave the row unproven for good.
+fn set_aside(store: &mut Store, account: &str, row: &Arrival) -> Result<()> {
+    let at = params![row.key.0, row.key.1 as i64, row.key.2 as i64];
+    let tx = store.db_mut().transaction().map_err(sql)?;
+    let first = tx
+        .execute(
+            "INSERT OR IGNORE INTO wrongs(folder, uidvalidity, uid, account, blob, sha256)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                row.key.0,
+                row.key.1 as i64,
+                row.key.2 as i64,
+                account,
+                row.blob,
+                row.sha
+            ],
+        )
+        .map_err(sql)?;
+    // the copy on record and not yet forgotten: an interrupted run of an earlier version left it so
+    let recorded: String = tx
+        .query_row(
+            "SELECT blob FROM wrongs WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+            at,
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if first > 0 || recorded == row.blob {
+        tx.execute(
+            "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+            at,
+        )
+        .map_err(sql)?;
+    }
+    tx.commit().map_err(sql)
 }
 
 /// Sets the keywords an email lacks of those it was sent with; whether it has them all, asked anew.

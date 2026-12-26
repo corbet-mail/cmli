@@ -1426,6 +1426,51 @@ fn a_wrong_date_or_missing_keywords_are_not_forgotten() {
     }
 }
 
+/// Three messages, the second arrives wrongly dated: after this the next run brings it again.
+fn one_wrongly_dated(t: &Tools) -> Case {
+    let c = Case::new(t, state(vec![folder("INBOX", &[], some(3, "m"))]), "");
+    c.on(|_, body| {
+        if !has(body, "\"Email/import\"") {
+            return Do::Pass;
+        }
+        let mut q: Value = serde_json::from_slice(body).unwrap();
+        let emails = q["methodCalls"][0][1]["emails"].as_object_mut().unwrap();
+        emails.values_mut().nth(1).unwrap()["receivedAt"] = json!("2030-01-01T00:00:00Z");
+        Do::Send(q)
+    });
+    c.must("one wrongly dated", "run", 3, 3, 0, None);
+    c.off();
+    c
+}
+
+/// A kill between the record of a wrong copy and the forgetting of its arrival cannot leave the one without
+/// the other, and a row that an earlier version left so is brought again.
+#[test]
+fn the_record_of_a_wrong_copy_and_the_forgetting_are_one() {
+    let Some(t) = given("the_record_of_a_wrong_copy_and_the_forgetting_are_one") else {
+        return;
+    };
+    let c = one_wrongly_dated(&t);
+    let inventory = c.dir.path().join("inventory.sqlite");
+    let sql = |text: &str| {
+        rusqlite::Connection::open(&inventory)
+            .unwrap()
+            .execute_batch(text)
+            .unwrap();
+    };
+    sql("CREATE TRIGGER cut BEFORE DELETE ON arrived BEGIN SELECT RAISE(ABORT, 'cut'); END;");
+    let (code, said) = c.cmli("run");
+    assert_ne!(code, 0, "{said}");
+    let records: i64 = rusqlite::Connection::open(&inventory)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM wrongs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(records, 0, "{said}");
+    sql("DROP TRIGGER cut;
+         INSERT INTO wrongs SELECT folder, uidvalidity, uid, account, blob, sha256 FROM arrived WHERE state = 'bad';");
+    c.must("the stuck row is brought again", "run", 0, 3, 0, None);
+}
+
 /// A server that keeps saying another date: brought once more, then named and left at the source.
 #[test]
 fn a_date_that_stays_wrong_is_a_named_exception() {
