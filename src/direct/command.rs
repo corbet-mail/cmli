@@ -285,6 +285,7 @@ fn as_report(p: &Proof, work: &Work) -> Report {
         lost: p.lost,
         too_large: p.too_large,
         short: p.short,
+        binned: p.binned,
         left: work.left,
         review: work.review,
         set_aside: work.set_aside,

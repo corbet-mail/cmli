@@ -75,6 +75,9 @@ pub struct Report {
     /// A sorted run: at the target as the source delivered them, which is less than the size it lists; not in
     /// the receipt, so that `empty` leaves the source's copy.
     pub short: u64,
+    /// A sorted run: in the trash or spam folder as the table says; not in the receipt, so that `empty` leaves
+    /// the source's copy.
+    pub binned: u64,
     /// The largest message the target accepts, when one is known.
     pub target_limit: Option<u64>,
     pub archive_emails: u64,
@@ -605,6 +608,10 @@ pub fn render(r: &Report) -> String {
         (
             r.misplaced,
             "at the target, but not in the folder the table names",
+        ),
+        (
+            r.binned,
+            "in the trash or spam folder, which empties itself: they stay at the source",
         ),
         (
             r.short,

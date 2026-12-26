@@ -930,15 +930,15 @@ when = {{ folder = "Receipts" }}
     let source = server.read(&old);
     assert_eq!(
         count_of(&source, "INBOX"),
-        1,
-        "only the message in review stays: {source:?}"
+        3,
+        "the message in review stays, and the two whose copy is in the trash or spam folder: {source:?}"
     );
     assert_eq!(
         count_of(&source, "Receipts"),
         1,
         "what the table left alone stays"
     );
-    assert_eq!(count_of(&source, "Deleted Items"), 11);
+    assert_eq!(count_of(&source, "Deleted Items"), 9);
     assert_eq!(
         count_of(&server.read(&new), "shop"),
         2,

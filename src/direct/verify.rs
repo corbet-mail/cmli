@@ -26,6 +26,9 @@ pub struct Proof {
     pub misplaced: u64,
     /// Only in the trash or spam folder without the sorting saying so.
     pub discarded: u64,
+    /// Where the table wants them, in the trash or spam folder: not in the receipt, since that copy goes by
+    /// itself.
+    pub binned: u64,
     pub missing: u64,
     pub bad: u64,
     /// Of the missing: the source lists them but did not deliver them.
@@ -339,6 +342,11 @@ fn prove(
             proof.misplaced += 1;
         }
         proof.verified += 1;
+        // the table asked for the trash or spam folder: it arrived, but that copy goes by itself
+        if h.mailboxes.is_empty() || h.mailboxes.iter().any(|m| discard.contains(m.as_str())) {
+            proof.binned += 1;
+            continue;
+        }
         if row.size < item.size {
             proof.short += 1;
             continue;
