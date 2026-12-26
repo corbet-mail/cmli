@@ -374,6 +374,12 @@ pub struct Msg {
 }
 
 impl Msg {
+    /// Whether the server describes the message itself here, and does not only tell new flags of it, which it
+    /// may do unasked in any answer.
+    pub fn described(&self) -> bool {
+        self.size > 0 || self.internal_date.is_some()
+    }
+
     pub fn seen(&self) -> bool {
         self.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"))
     }
@@ -707,7 +713,10 @@ impl Connection {
                     && d[1].is_atom("FETCH")
                     && let Some(items) = d[2].list()
                 {
-                    each(parse_fetch(items));
+                    let msg = parse_fetch(items);
+                    if msg.described() {
+                        each(msg);
+                    }
                 }
             }
             from = to + 1;
@@ -769,7 +778,7 @@ impl Connection {
                 .filter(|d| d.len() == 3 && d[1].is_atom("FETCH"))
                 .filter_map(|d| d[2].list())
                 .map(parse_fetch)
-                .filter(|m| m.uid > after_uid)
+                .filter(|m| m.uid > after_uid && m.described())
                 .collect();
             chunk.sort_by_key(|m| m.uid);
             each(chunk)?;

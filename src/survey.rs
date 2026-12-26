@@ -15,7 +15,7 @@ use crate::{account, dates, headers, maildir, mbox, utf7};
 use regex::Regex;
 use rusqlite::params;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
@@ -449,7 +449,13 @@ fn label_of(f: &Folder) -> String {
 
 pub fn plan_imap(conn: &mut Connection, source: &Source) -> Result<Plan> {
     let filters = Filters::new(source)?;
-    let listed: Vec<Folder> = conn.list()?;
+    let mut listed: Vec<Folder> = conn.list()?;
+    if conn.is_gmail() {
+        // Gmail names the roles of its own folders; a label that is called like one is a label
+        for f in listed.iter_mut().filter(|f| !f.role_declared) {
+            f.role = None;
+        }
+    }
     let all_mail = conn.is_gmail()
         && listed
             .iter()
@@ -521,6 +527,8 @@ fn complete_listing(conn: &mut Connection, name: &str, uidvalidity: u64) -> Resu
 
 /// How often a message the folder lists and did not deliver is asked for by its uid.
 const ASKS: usize = 2;
+/// How many rounds of asking there are at most, where new mail keeps coming in between.
+const ROUNDS: usize = 10;
 
 /// Holds `held` against the uids the open folder lists and asks by uid for those it lacks; `add` gets what
 /// comes. Returns the folder's own list and the uids it lists and never delivered.
@@ -532,16 +540,24 @@ pub(crate) fn whole_folder(
     add: &mut dyn FnMut(Vec<imap::client::Msg>) -> Result<()>,
 ) -> Result<(HashSet<u64>, Vec<u64>)> {
     let mut listed = complete_listing(conn, name, uidvalidity)?;
-    for ask in 0.. {
+    let mut asked: HashMap<u64, usize> = HashMap::new();
+    for _ in 0..=ROUNDS {
         let mut missing: Vec<u64> = listed.difference(&held).copied().collect();
         missing.sort_unstable();
-        if missing.is_empty() || ask == ASKS {
+        // one that came in since the last round has not been asked for yet
+        if missing
+            .iter()
+            .all(|uid| asked.get(uid).is_some_and(|n| *n >= ASKS))
+        {
             return Ok((listed, missing));
+        }
+        for uid in &missing {
+            *asked.entry(*uid).or_default() += 1;
         }
         for part in missing.chunks(500) {
             let mut got = conn.inventory_of(&imap::client::uid_set(part))?;
             // an answer nobody asked for (new flags of another message) is not the message
-            got.retain(|m| m.internal_date.is_some() && part.binary_search(&m.uid).is_ok());
+            got.retain(|m| m.described() && part.binary_search(&m.uid).is_ok());
             got.sort_by_key(|m| m.uid);
             held.extend(got.iter().map(|m| m.uid));
             add(got)?;
@@ -549,7 +565,9 @@ pub(crate) fn whole_folder(
         // one removed meanwhile is not missing
         listed = complete_listing(conn, name, uidvalidity)?;
     }
-    unreachable!("the loop returns")
+    Err(Error::Source(
+        "new mail keeps arriving in a folder while it is listed; run again".into(),
+    ))
 }
 
 fn records(chunk: Vec<imap::client::Msg>, sent_folder: bool) -> Vec<Rec> {

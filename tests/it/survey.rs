@@ -495,6 +495,70 @@ fn a_message_left_out_of_an_answer_is_asked_for_by_uid() {
 }
 
 #[test]
+fn new_flags_nobody_asked_for_are_not_the_message() {
+    let dir = TempDir::new("flags");
+    let (_fake, path, job) = four(&dir, |s| {
+        s.fetch_omits = Some(2);
+        s.fetch_flags_instead = true;
+    });
+    survey::run_with(&job, quick()).unwrap();
+    assert_eq!(held(&path), [1, 2, 3, 4]);
+    let bare: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE size = 0 OR received IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(bare, 0);
+}
+
+#[test]
+fn mail_that_arrives_while_a_folder_is_listed_is_read_and_not_called_undelivered() {
+    let dir = TempDir::new("arrives");
+    let (fake, path, job) = four(&dir, |_| {});
+    fake.state.lock().unwrap().mail_on_open = 5;
+    survey::run_with(&job, quick()).unwrap();
+    assert_eq!(held(&path), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+}
+
+#[test]
+fn a_gmail_label_called_like_a_folder_of_gmail_is_a_label() {
+    let dir = TempDir::new("called");
+    let mut state = gmail_state();
+    let mine = state
+        .folders
+        .iter()
+        .find(|f| f.name == "Receipts")
+        .unwrap()
+        .clone();
+    state
+        .folders
+        .retain(|f| !f.attrs.iter().any(|a| a == "\\Junk" || a == "\\Trash"));
+    for name in ["Spam", "Work/Trash"] {
+        let mut label = mine.clone();
+        label.name = name.into();
+        state.folders.push(label);
+    }
+    let fake = Fake::start(state);
+    let path = dir.path().join("inv.sqlite");
+    let job = imap_job(
+        &dir,
+        &fake.url(),
+        "",
+        &format!("[inventory]\npath = {path:?}"),
+    );
+    let s = survey::run_with(&job, quick()).unwrap();
+    // only what All Mail holds, once, and the line that Gmail's own two are not shown
+    assert_eq!(held(&path), [1, 2, 3, 4]);
+    for name in ["Spam", "Trash"] {
+        let line = format!("does not show {name} to IMAP");
+        assert!(s.notes.iter().any(|n| n.contains(&line)), "{:?}", s.notes);
+    }
+}
+
+#[test]
 fn a_message_never_delivered_leaves_the_folder_unfinished_and_is_named() {
     let dir = TempDir::new("never");
     let (fake, path, job) = four(&dir, |s| s.fetch_never = Some(2));

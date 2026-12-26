@@ -98,6 +98,10 @@ pub struct State {
     pub refuse_search: bool,
     /// Leave this uid out of every answer to `FETCH` and `UID FETCH`.
     pub fetch_omits: Option<u64>,
+    /// In its place tell new flags of it, which nobody asked for.
+    pub fetch_flags_instead: bool,
+    /// So many times a new message has just arrived when a folder is opened.
+    pub mail_on_open: u32,
     /// Never answer for this uid where headers are asked for, by number or by uid.
     pub fetch_never: Option<u64>,
     /// Offer no UIDPLUS.
@@ -571,6 +575,13 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                         }
                     }
                 }
+                if st.mail_on_open > 0 {
+                    st.mail_on_open -= 1;
+                    let f = folder_at(&mut st, &name).unwrap();
+                    let mut new = f.messages.last().unwrap().clone();
+                    new.uid += 1;
+                    f.messages.push(new);
+                }
                 match st.folders.iter().find(|f| f.name == name) {
                     Some(f) => {
                         say!(
@@ -630,6 +641,9 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                     for (i, m) in f.messages.iter().enumerate() {
                         let seq = i + 1;
                         if seq < a || seq > b || (a < b && st.fetch_omits == Some(m.uid)) {
+                            if (a..=b).contains(&seq) && st.fetch_flags_instead {
+                                say!(out, "* {seq} FETCH (UID {} FLAGS (\\Seen))\r\n", m.uid);
+                            }
                             continue;
                         }
                         if st.fetch_never == Some(m.uid) && rest.contains("BODY") {
