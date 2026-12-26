@@ -49,6 +49,460 @@ fn names(dir: &Path) -> Vec<String> {
 }
 
 #[test]
+fn apple_mail_partial_messages_are_kept_and_what_is_missing_is_named() {
+    let t = TempDir::new("apple-partial");
+    let taken_out = |n: usize| {
+        let mut m = String::from(
+            "From: a@example.org\nSubject: s\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\nwords\n",
+        );
+        for i in 0..n {
+            m.push_str(&format!(
+                "--b\nContent-Type: application/pdf; name=p{i}.pdf\nX-Apple-Content-Length: 9\n\n\n"
+            ));
+        }
+        m + "--b--\n"
+    };
+    let data = "acct/Inbox.mbox/uuid/Data/1";
+    // whole: both parts are beside it
+    t.write(
+        &format!("{data}/Messages/7.partial.emlx"),
+        emlx(&taken_out(2)),
+    );
+    t.write(&format!("{data}/Attachments/7/2/p0.pdf"), "first");
+    t.write(&format!("{data}/Attachments/7/3/p0.pdf"), "second");
+    let (acct, out) = (t.path().join("acct"), t.path().join("out"));
+    let r = cmli(&[
+        "extract",
+        "apple-mail",
+        s(&acct),
+        "--out",
+        s(&out),
+        "--json",
+    ]);
+    assert_eq!(r.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!((&v["kept"], &v["partial"]), (&1.into(), &1.into()));
+    assert_eq!(
+        read(out.join("eml/Inbox.mbox__7.partial.eml")),
+        taken_out(2)
+    );
+    assert_eq!(
+        read(out.join("attachments/Inbox.mbox__7__2__p0.pdf")),
+        "first"
+    );
+    assert_eq!(
+        read(out.join("attachments/Inbox.mbox__7__3__p0.pdf")),
+        "second"
+    );
+
+    // one of three was never downloaded; a message the filter drops takes no files along
+    t.write(
+        &format!("{data}/Messages/8.partial.emlx"),
+        emlx(&taken_out(3)),
+    );
+    t.write(&format!("{data}/Attachments/8/2/p0.pdf"), "one");
+    t.write(&format!("{data}/Attachments/8/3/p1.pdf"), "two");
+    // a second file of one part does not stand in for another part
+    t.write(&format!("{data}/Attachments/8/3/more.pdf"), "three");
+    // the header's name in a text is no missing part, but it is noted; the next one is whole
+    let quoted = "From: a@example.org\nSubject: s\n\nX-Apple-Content-Length: 9\n";
+    t.write(&format!("{data}/Messages/9.partial.emlx"), emlx(quoted));
+    let plain = "From: a@example.org\nSubject: s\n\nwords\n";
+    t.write(&format!("{data}/Messages/10.partial.emlx"), emlx(plain));
+    let out = t.path().join("out2");
+    let r = cmli(&[
+        "extract",
+        "apple-mail",
+        s(&acct),
+        "--out",
+        s(&out),
+        "--json",
+    ]);
+    assert_eq!(r.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(
+        v["attachments_unreadable"],
+        serde_json::json!(["Inbox.mbox/8: part 4 (application/pdf) is not on the disk"])
+    );
+    assert_eq!(
+        (&v["partial"], &v["partial_looks_whole"]),
+        (&4.into(), &1.into())
+    );
+    assert_eq!(
+        v["partial_notes"],
+        serde_json::json!([
+            "Inbox.mbox/9: 1 lines mark a part as taken out, but only 0 belong to a known part"
+        ])
+    );
+    // nothing is marked, but the message has no end
+    let cut = "From: a@example.org\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\nwords\n";
+    t.write("cut/Inbox.mbox/Messages/1.partial.emlx", emlx(cut));
+    // a file of the Finder is not the missing part; a multipart that was taken out
+    let more = [
+        (
+            "a",
+            "Content-Type: application/pdf\nX-Apple-Content-Length: 9\n\n\n",
+            "part 1 (application/pdf) is not on the disk",
+        ),
+        (
+            "b",
+            "Content-Type: multipart/mixed; boundary=c\nX-Apple-Content-Length: 9\n\n--c\n\nwords\n--c--\n",
+            "part 1 (multipart/mixed) is not on the disk",
+        ),
+    ];
+    for (name, part, want) in more {
+        let m = format!(
+            "From: a@example.org\nContent-Type: multipart/mixed; boundary=b\n\n--b\n{part}--b--\n"
+        );
+        t.write(
+            &format!("{name}/Inbox.mbox/1/Messages/1.partial.emlx"),
+            emlx(&m),
+        );
+        let file = ".DS_Store";
+        t.write(&format!("{name}/Inbox.mbox/1/Attachments/1/1/{file}"), "x");
+        let (acct, out) = (t.path().join(name), t.path().join(format!("out-{name}")));
+        let r = cmli(&[
+            "extract",
+            "apple-mail",
+            s(&acct),
+            "--out",
+            s(&out),
+            "--json",
+        ]);
+        assert_eq!(r.status.code(), Some(1), "{name}");
+        let v: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+        assert_eq!(
+            v["attachments_unreadable"],
+            serde_json::json!([format!("Inbox.mbox/1: {want}")])
+        );
+        assert!(v.get("partial_looks_whole").is_none(), "{name}");
+    }
+    // a mail attached to a mail is an attachment, not a message of the mailbox
+    let m = "From: a@example.org\nContent-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: application/octet-stream\nX-Apple-Content-Length: 9\n\n\n--b--\n";
+    t.write("f/Inbox.mbox/1/Messages/7.partial.emlx", emlx(m));
+    t.write("f/Inbox.mbox/1/Attachments/7/1/42.partial.emlx", emlx(m));
+    let (acct, out) = (t.path().join("f"), t.path().join("out-f"));
+    let r = cmli(&[
+        "extract",
+        "apple-mail",
+        s(&acct),
+        "--out",
+        s(&out),
+        "--json",
+    ]);
+    assert_eq!(r.status.code(), Some(0));
+    assert_eq!(names(&out.join("eml")), ["Inbox.mbox__7.partial.eml"]);
+    assert_eq!(
+        names(&out.join("attachments")),
+        ["Inbox.mbox__7__1__42.partial.emlx"]
+    );
+    // a message without a number takes no other message's files; a `._` file is an attachment unless it is AppleDouble
+    let marked =
+        "From: a@example.org\nContent-Type: application/pdf\nX-Apple-Content-Length: 9\n\n\n";
+    let words = "From: a@example.org\n\nwords\n";
+    t.write("g/Inbox.mbox/1/Messages/.partial.emlx", emlx(words));
+    t.write(
+        "g/Inbox.mbox/1/Attachments/7/1/other.pdf",
+        "of another message",
+    );
+    t.write("h/Inbox.mbox/1/Messages/1.partial.emlx", emlx(marked));
+    t.write("h/Inbox.mbox/1/Attachments/1/1/._report.pdf", "%PDF-1.7 x");
+    t.write("i/Inbox.mbox/1/Messages/1.partial.emlx", emlx(marked));
+    t.write(
+        "i/Inbox.mbox/1/Attachments/1/1/._report.pdf",
+        b"\x00\x05\x16\x07\x00\x02",
+    );
+    for (name, code, copied) in [("g", 1, true), ("h", 0, true), ("i", 1, true)] {
+        let (acct, out) = (t.path().join(name), t.path().join(format!("out-{name}")));
+        let r = cmli(&[
+            "extract",
+            "apple-mail",
+            s(&acct),
+            "--out",
+            s(&out),
+            "--json",
+        ]);
+        assert_eq!(r.status.code(), Some(code), "{name}");
+        assert_eq!(out.join("attachments").exists(), copied, "{name}");
+    }
+    // a sidecar of AppleDouble beside a message is no message, and the plain report names what is missing
+    t.write("j/Inbox.mbox/1/Messages/7.partial.emlx", emlx(marked));
+    t.write(
+        "j/Inbox.mbox/1/Messages/._7.partial.emlx",
+        b"\x00\x05\x16\x07\x00\x02",
+    );
+    let (acct, out) = (t.path().join("j"), t.path().join("out-j"));
+    let r = cmli(&["extract", "apple-mail", s(&acct), "--out", s(&out)]);
+    let text = String::from_utf8_lossy(&r.stdout).into_owned();
+    assert_eq!(r.status.code(), Some(1));
+    assert!(text.contains("unreadable: 0"), "{text}");
+    assert!(
+        text.contains("Inbox.mbox/7: part 1 (application/pdf) is not on the disk"),
+        "{text}"
+    );
+    // the files of a damaged message are saved; a filter cannot judge them, so with one they are only named
+    t.write("k/Inbox.mbox/1/Messages/7.partial.emlx", "999\nFrom: cut");
+    t.write("k/Inbox.mbox/1/Attachments/7/2/invoice.pdf", "x");
+    t.write("k/Inbox.mbox/1/Attachments/8/2/42.emlx", emlx(words));
+    let (acct, out) = (t.path().join("k"), t.path().join("out-k"));
+    let r = cmli(&["extract", "apple-mail", s(&acct), "--out", s(&out)]);
+    let text = String::from_utf8_lossy(&r.stdout).into_owned();
+    assert_eq!(r.status.code(), Some(1));
+    assert!(
+        text.contains("kept:       0") && text.contains("unreadable: 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "1 files belong to no readable message (1 copied): Inbox.mbox/1/Attachments/8/2/42.emlx"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        names(&out.join("attachments")),
+        ["Inbox.mbox__7__2__invoice.pdf", "Inbox.mbox__8__2__42.emlx"]
+    );
+    let out = t.path().join("out-k2");
+    let r = cmli(&[
+        "extract",
+        "apple-mail",
+        s(&acct),
+        "--out",
+        s(&out),
+        "--domain",
+        "example.org",
+    ]);
+    let text = String::from_utf8_lossy(&r.stdout).into_owned();
+    assert!(
+        text.contains("judge them): Inbox.mbox/1/Attachments/7/2/invoice.pdf"),
+        "{text}"
+    );
+    assert!(!out.join("attachments").exists());
+    // files beside a whole message are copied too
+    t.write("l/Inbox.mbox/1/Messages/7.emlx", emlx(words));
+    t.write("l/Inbox.mbox/1/Attachments/7/2/a.pdf", "x");
+    let (acct, out) = (t.path().join("l"), t.path().join("out-l"));
+    let r = cmli(&["extract", "apple-mail", s(&acct), "--out", s(&out)]);
+    assert_eq!(r.status.code(), Some(0));
+    assert_eq!(names(&out.join("attachments")), ["Inbox.mbox__7__2__a.pdf"]);
+    // whole messages come first in the mbox, so removing duplicates keeps the whole one; a mailbox may be called
+    // Attachments; a length that cannot be read is noted
+    let no_length = marked.replace("Length: 9", "Length: many");
+    t.write("m/Archive.mbox/1/Messages/7.partial.emlx", emlx(&no_length));
+    t.write("m/Archive.mbox/1/Attachments/7/1/a.pdf", "x");
+    t.write("m/Sent.mbox/Messages/42.emlx", emlx(words));
+    t.write(
+        "m/Attachments/2024/Receipts.mbox/Messages/7.emlx",
+        emlx(words),
+    );
+    t.write("m/Attachments/2024/Receipts.mbox/Info.plist", "x");
+    // a mailbox mailed as an attachment stays one
+    t.write(
+        "m/Archive.mbox/1/Attachments/7/1/Old.mbox/Messages/8.emlx",
+        emlx(words),
+    );
+    let (acct, out) = (t.path().join("m"), t.path().join("out-m"));
+    let r = cmli(&[
+        "extract",
+        "apple-mail",
+        s(&acct),
+        "--out",
+        s(&out),
+        "--json",
+    ]);
+    assert_eq!(r.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["kept"], 3);
+    assert_eq!(
+        v["partial_notes"],
+        serde_json::json!([
+            "Archive.mbox/7: part 1 (application/pdf) has no readable length, its size is not checked"
+        ])
+    );
+    let mbox = read(out.join("extracted.mbox"));
+    assert!(
+        mbox.find("application/pdf").unwrap() > mbox.rfind("words").unwrap(),
+        "{mbox}"
+    );
+    // a whole message beside a damaged partial one: the files are copied once
+    t.write("n/Inbox.mbox/1/Messages/7.emlx", emlx(words));
+    t.write("n/Inbox.mbox/1/Messages/7.partial.emlx", "999\nFrom: cut");
+    t.write("n/Inbox.mbox/1/Attachments/7/2/invoice.pdf", "x");
+    // attachments of a mailbox inside a mailbox called Attachments
+    t.write(
+        "o/Attachments/2024/R.mbox/Messages/7.partial.emlx",
+        emlx(marked),
+    );
+    t.write("o/Attachments/2024/R.mbox/Attachments/7/1/invoice.pdf", "x");
+    // nothing but a sidecar is left: saved, but no error
+    t.write("p/Inbox.mbox/1/Messages/1.emlx", emlx(words));
+    t.write(
+        "p/Inbox.mbox/1/Attachments/7/._2",
+        b"\x00\x05\x16\x07\x00\x02",
+    );
+    for (name, code, files) in [
+        ("n", 1, "Inbox.mbox__7__2__invoice.pdf"),
+        ("o", 0, "Attachments__2024__R.mbox__7__1__invoice.pdf"),
+        ("p", 0, "Inbox.mbox__._2"),
+    ] {
+        let (acct, out) = (t.path().join(name), t.path().join(format!("out-{name}")));
+        let r = cmli(&["extract", "apple-mail", s(&acct), "--out", s(&out)]);
+        assert_eq!(r.status.code(), Some(code), "{name}");
+        assert_eq!(names(&out.join("attachments")), [files], "{name}");
+    }
+    // of two partial messages the one in which nothing looks missing comes first
+    t.write("q/A.mbox/Messages/7.partial.emlx", emlx(marked));
+    t.write("q/B.mbox/Messages/9.partial.emlx", emlx(words));
+    let (acct, out) = (t.path().join("q"), t.path().join("out-q"));
+    cmli(&["extract", "apple-mail", s(&acct), "--out", s(&out)]);
+    let mbox = read(out.join("extracted.mbox"));
+    assert!(
+        mbox.find("application/pdf").unwrap() > mbox.find("words").unwrap(),
+        "{mbox}"
+    );
+    // of two incomplete ones the one with less missing comes first
+    let two = |html: &str| {
+        format!(
+            "From: a@example.org\nContent-Type: multipart/alternative; boundary=b\n\n--b\n\n\n--b\nContent-Type: text/html\n{html}\n--b--\n"
+        )
+    };
+    t.write(
+        "r/A.mbox/Messages/7.partial.emlx",
+        emlx(&two("X-Apple-Content-Length: 9\n\n")),
+    );
+    t.write(
+        "r/B.mbox/Messages/9.partial.emlx",
+        emlx(&two("\n<p>here</p>")),
+    );
+    let (acct, out) = (t.path().join("r"), t.path().join("out-r"));
+    cmli(&["extract", "apple-mail", s(&acct), "--out", s(&out)]);
+    let mbox = read(out.join("extracted.mbox"));
+    assert!(
+        mbox.find("<p>here").unwrap() < mbox.find("X-Apple").unwrap(),
+        "{mbox}"
+    );
+    // parts beside the message as `.emlxpart`, marked or not; without their message they are saved and named
+    let m = "From: a@example.org\nContent-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: application/pdf\nContent-Transfer-Encoding: base64\nX-Apple-Content-Length: 5\n\n\n--b\nContent-Type: image/png\nContent-Transfer-Encoding: base64\n\n\n--b--\n";
+    t.write("s/I.mbox/Messages/5.partial.emlx", emlx(m));
+    t.write("s/I.mbox/Messages/5.1.emlxpart", "eA==\n");
+    t.write("s/I.mbox/Messages/5.2.emlxpart", "eA==\n");
+    let (acct, out) = (t.path().join("s"), t.path().join("out-s"));
+    let r = cmli(&[
+        "extract",
+        "apple-mail",
+        s(&acct),
+        "--out",
+        s(&out),
+        "--json",
+    ]);
+    assert_eq!(r.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert!(v.get("partial_notes").is_none(), "{v}");
+    assert_eq!(
+        names(&out.join("attachments")),
+        ["I.mbox__5__1.emlxpart", "I.mbox__5__2.emlxpart"]
+    );
+    t.write("s/I.mbox/Messages/9.2.emlxpart", "eA==\n");
+    t.write("s/I.mbox/Messages/odd.emlxpart", "eA==\n");
+    let out = t.path().join("out-s2");
+    let r = cmli(&["extract", "apple-mail", s(&acct), "--out", s(&out)]);
+    let text = String::from_utf8_lossy(&r.stdout).into_owned();
+    assert_eq!(r.status.code(), Some(1));
+    assert!(
+        text.contains("no readable message (1 copied): I.mbox/Messages/9.2.emlxpart"),
+        "{text}"
+    );
+    assert!(text.contains("I.mbox/Messages/odd.emlxpart"), "{text}");
+    assert!(out.join("attachments/I.mbox__9__2.emlxpart").exists());
+    // an unmarked empty part with a file name is a missing attachment
+    let m = "From: a@example.org\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\nwords\n--b\nContent-Type: application/pdf; name=\"x.pdf\"\n\n\n--b--\n";
+    t.write("u/I.mbox/Messages/5.partial.emlx", emlx(m));
+    let (acct, out) = (t.path().join("u"), t.path().join("out-u"));
+    let r = cmli(&["extract", "apple-mail", s(&acct), "--out", s(&out)]);
+    let text = String::from_utf8_lossy(&r.stdout).into_owned();
+    assert_eq!(r.status.code(), Some(1));
+    assert!(
+        text.contains("part 2 (application/pdf) is an attachment without content"),
+        "{text}"
+    );
+    // nothing is ever written into the source
+    let inside = acct.join("new/out");
+    let r = cmli(&["extract", "apple-mail", s(&acct), "--out", s(&inside)]);
+    assert!(!r.status.success() && !acct.join("new").exists());
+    // an empty file is copied, but it is not the part
+    let m = "From: a@example.org\nContent-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: application/pdf\nX-Apple-Content-Length: 9000\n\n\n--b--\n";
+    t.write("e/Inbox.mbox/1/Messages/1.partial.emlx", emlx(m));
+    t.write("e/Inbox.mbox/1/Attachments/1/1/report.pdf", "");
+    t.write("e/Inbox.mbox/1/Attachments/1/1/other.pdf", "x".repeat(9000));
+    let (acct, out) = (t.path().join("e"), t.path().join("out-e"));
+    let r = cmli(&[
+        "extract",
+        "apple-mail",
+        s(&acct),
+        "--out",
+        s(&out),
+        "--json",
+    ]);
+    assert_eq!(r.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(
+        v["attachments_unreadable"],
+        serde_json::json!(["Inbox.mbox/1: part 1 (application/pdf) is an empty file on the disk"])
+    );
+    assert!(
+        out.join("attachments/Inbox.mbox__1__1__report.pdf")
+            .exists()
+    );
+    // an empty part that is not marked is a note
+    let m = "From: a@example.org\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\n\n--b\nContent-Type: text/calendar\nX-Apple-Content-Length: 9\n\n\n--b--\n";
+    t.write("d/Inbox.mbox/1/Messages/1.partial.emlx", emlx(m));
+    t.write("d/Inbox.mbox/1/Attachments/1/2/invite.ics", "x");
+    let (acct, out) = (t.path().join("d"), t.path().join("out-d"));
+    let r = cmli(&[
+        "extract",
+        "apple-mail",
+        s(&acct),
+        "--out",
+        s(&out),
+        "--json",
+    ]);
+    assert_eq!(r.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(
+        v["partial_notes"],
+        serde_json::json!(["Inbox.mbox/1: part 1 (text/plain) is empty"])
+    );
+    let (acct2, out) = (t.path().join("cut"), t.path().join("out4"));
+    let r = cmli(&[
+        "extract",
+        "apple-mail",
+        s(&acct2),
+        "--out",
+        s(&out),
+        "--json",
+    ]);
+    assert_eq!(r.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(
+        v["attachments_unreadable"],
+        serde_json::json!(["Inbox.mbox/1: the message has no proper end, more may be missing"])
+    );
+    let out = t.path().join("out3");
+    let r = cmli(&[
+        "extract",
+        "apple-mail",
+        s(&acct),
+        "--out",
+        s(&out),
+        "--domain",
+        "other.example",
+        "--json",
+    ]);
+    assert_eq!(r.status.code(), Some(0));
+    assert!(!out.join("attachments").exists());
+}
+
+#[test]
 fn apple_mail_is_extracted_filtered_and_listed() {
     let t = TempDir::new("apple");
     let inside = msg(
@@ -71,7 +525,6 @@ fn apple_mail_is_extracted_filtered_and_listed() {
         "acct/Sent.mbox/Messages/1.emlx",
         emlx(&inside.replace("m1@x", "m3@x")),
     );
-    t.write("acct/Inbox.mbox/Messages/3.partial.emlx", emlx(&inside));
     t.write("acct/Inbox.mbox/Messages/4.emlx", b"not an emlx file");
     t.write("acct/Inbox.mbox/Messages/notes.txt", "ignored");
     let out = t.path().join("out");

@@ -94,6 +94,15 @@ pub struct Report {
     /// their message as a text part saying so. Counted separately, like unreadable messages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments_unreadable: Vec<String>,
+    /// Kept messages that the mail program had downloaded only in part (Apple Mail).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub partial: u64,
+    /// Those of them in which nothing is marked as missing and nothing looks missing.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub partial_looks_whole: u64,
+    /// What is odd in partial messages without being a proven gap, such as a part that is empty but not marked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial_notes: Vec<String>,
 }
 
 impl Report {
@@ -119,11 +128,23 @@ impl Report {
         if !self.attachments.is_empty() {
             out.push_str(&format!("attachments: {}\n", self.attachments.len()));
         }
+        if self.partial > 0 {
+            out.push_str(&format!(
+                "partly downloaded: {} (of these {} appear whole)\n",
+                self.partial, self.partial_looks_whole
+            ));
+            for note in &self.partial_notes {
+                out.push_str(&format!("  note: {note}\n"));
+            }
+        }
         if !self.attachments_unreadable.is_empty() {
             out.push_str(&format!(
-                "attachments unreadable: {}\n",
+                "attachment or structure errors: {}\n",
                 self.attachments_unreadable.len()
             ));
+            for what in &self.attachments_unreadable {
+                out.push_str(&format!("  {what}\n"));
+            }
         }
         if !self.by_folder.is_empty() {
             out.push_str("\nmessages per folder:\n");
@@ -160,6 +181,15 @@ pub struct Sink {
     manifest: Vec<(String, String)>,
     used: HashSet<String>,
     report: Report,
+}
+
+/// What became of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offered {
+    Kept,
+    FilteredOut,
+    /// It does not look like one; it is counted as unreadable.
+    NoMessage,
 }
 
 impl Sink {
@@ -230,6 +260,9 @@ impl Sink {
                 bodies: Vec::new(),
                 attachments: Vec::new(),
                 attachments_unreadable: Vec::new(),
+                partial: 0,
+                partial_looks_whole: 0,
+                partial_notes: Vec::new(),
             },
         })
     }
@@ -241,6 +274,18 @@ impl Sink {
         if self.report.unreadable_names.len() < MAX_NAMED_ERRORS {
             self.report.unreadable_names.push(what.into());
         }
+    }
+
+    /// Counts a kept message that was only partly downloaded; `looks_whole` when nothing in it is marked as taken
+    /// out, every part has content and every multipart is closed.
+    pub fn note_partial(&mut self, looks_whole: bool) {
+        self.report.partial += 1;
+        self.report.partial_looks_whole += u64::from(looks_whole);
+    }
+
+    /// Notes something odd in a partial message that is not a proven gap.
+    pub fn note_on_partial(&mut self, what: String) {
+        self.report.partial_notes.push(what);
     }
 
     /// Notes an attachment of a rebuilt message that could not be read. Like an unreadable
@@ -256,15 +301,15 @@ impl Sink {
     }
 
     /// Takes one message: filters it, then writes its `.eml` file, its place in the mbox and its manifest line.
-    pub fn offer(&mut self, item: Item) -> Result<()> {
+    pub fn offer(&mut self, item: Item) -> Result<Offered> {
         if !looks_like_message(&item.raw) {
             self.unreadable(format!("{}/{}", item.folder, item.name));
-            return Ok(());
+            return Ok(Offered::NoMessage);
         }
         self.report.scanned += 1;
         if !self.domains.is_empty() && !mentions_domain(&item.raw, &self.domains) {
             self.report.filtered_out += 1;
-            return Ok(());
+            return Ok(Offered::FilteredOut);
         }
         let file = self.unique_name(&item.folder, &item.name);
         let path = self.eml_dir.join(&file);
@@ -279,7 +324,7 @@ impl Sink {
             .push((stage::sha256(&item.raw), format!("eml/{file}")));
         self.report.kept += 1;
         *self.report.by_folder.entry(item.folder).or_insert(0) += 1;
-        Ok(())
+        Ok(Offered::Kept)
     }
 
     /// The domain filter, in the form this sink keeps it (lowercase, without a leading `@`).
@@ -326,7 +371,7 @@ impl Sink {
         source_path: &Path,
         source: &str,
         wanted: &str,
-    ) -> Result<String> {
+    ) -> Result<u64> {
         let name = self.unique_extra(wanted);
         let dir = self.out_dir().join("attachments");
         fs::create_dir_all(&dir)?;
@@ -337,12 +382,12 @@ impl Sink {
         let stored_as = format!("attachments/{name}");
         self.report.attachments.push(ExtraFile {
             source: source.to_owned(),
-            stored_as: stored_as.clone(),
+            stored_as,
             sha256: hash,
             size,
             suffix: suffix_of(&name),
         });
-        Ok(stored_as)
+        Ok(size)
     }
 
     /// Writes the manifest and closes the files.
@@ -436,6 +481,10 @@ const RESERVED: [&str; 5] = [
     "bodies",
     "attachments",
 ];
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 
 fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
@@ -555,8 +604,32 @@ pub fn mentions_domain(raw: &[u8], domains: &[String]) -> bool {
     })
 }
 
+/// Refuses an output directory inside the input: the source must stay as it is, and the output would be read as input.
+/// Both paths are resolved first; of an output that does not exist yet, the part that exists.
+pub fn refuse_output_inside(input: &Path, out: &Path) -> Result<()> {
+    let Ok(input) = input.canonicalize() else {
+        return Ok(()); // the extraction itself says what is wrong with it
+    };
+    let out = std::path::absolute(out)?;
+    let existing = out
+        .ancestors()
+        .find_map(|a| Some((a, a.canonicalize().ok()?)));
+    // Where `..` leads from a directory that does not exist yet cannot be told.
+    let unclear = existing.as_ref().is_some_and(|(a, _)| {
+        out.strip_prefix(a)
+            .is_ok_and(|rest| rest.components().any(|c| c.as_os_str() == ".."))
+    });
+    if unclear || existing.is_some_and(|(_, e)| e.starts_with(&input)) {
+        return Err(Error::Config(format!(
+            "the output {} is, or may be, inside the input; the source is never written to",
+            out.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Every regular file under `root`, in name order; a symbolic link is never followed. Directories that cannot be
-/// read are returned by name.
+/// read to the end, and entries whose kind is unknown, are returned as the second list.
 pub fn walk(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut files = Vec::new();
     let mut bad = Vec::new();
@@ -566,15 +639,22 @@ pub fn walk(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
             bad.push(dir);
             continue;
         };
-        for entry in read.filter_map(std::result::Result::ok) {
+        for entry in read {
+            let Ok(entry) = entry else {
+                bad.push(dir.clone());
+                continue;
+            };
             match entry.file_type() {
                 Ok(t) if t.is_dir() => stack.push(entry.path()),
                 Ok(t) if t.is_file() => files.push(entry.path()),
-                _ => {}
+                Ok(_) => {}
+                Err(_) => bad.push(entry.path()),
             }
         }
     }
     files.sort();
+    bad.sort();
+    bad.dedup();
     (files, bad)
 }
 

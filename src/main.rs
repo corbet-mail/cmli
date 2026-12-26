@@ -229,6 +229,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 | ExtractKind::OutlookMac { input, args, .. }
                 | ExtractKind::Pst { input, args } => (input, args),
             };
+            extract::refuse_output_inside(input, &args.out)?;
             let mut sink = extract::Sink::create(
                 &args.out,
                 &extract::Options {
@@ -257,7 +258,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             }
             if report.unreadable > 0 || !report.attachments_unreadable.is_empty() {
                 return Err(cmli::error::Error::Io(format!(
-                    "{} inputs could not be read as messages and {} attachments could not be read (everything else was written)",
+                    "{} inputs could not be read as messages and there are {} attachment or structure errors (everything else was written)",
                     report.unreadable,
                     report.attachments_unreadable.len()
                 )));
