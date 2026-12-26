@@ -59,9 +59,14 @@ The other reasons it can name: not at the target; not delivered by the source, t
 the target (with the target's word); arrived otherwise than they were sent; delivered with less than the size
 the source lists; keywords changed at the source since they were brought over (run again); waiting in review;
 in a folder the job leaves out, deleted, or no longer at the source. None of these is in the receipt, so `empty`
-never touches them, and it prints the same list. One message the source never delivers therefore holds nothing
-else up. What does stop `verify`: a message that was brought, has left the source and is no longer at the
-target, or a journal of `empty` that is missing.
+never touches them, and it prints the same list. With such exceptions the first line of the output says
+`PARTIAL receipt` and how many of how many messages are proven, also after `run --limit N`.
+
+What does stop `verify`: a folder that lists messages the source does not deliver even when asked for by uid
+(folder and uids are named; `run` still brings everything else and ends with an error), a message that was
+brought, has left the source and is no longer at the target, or a journal of `empty` that is missing. Every
+survey holds each folder against the source's own list (`UID SEARCH`), so also what an earlier run missed is
+found.
 
 To sort mail that is at the target already, `cmli place --job account.toml` shows a plan and a phrase,
 `--confirm "..."` carries it out, and `--undo <journal>` shows the way back.
@@ -71,8 +76,13 @@ What is never done:
 * a message leaves the source only by `empty`, only with a typed phrase, and only when the target was asked for
   its copy, with that content, right before;
 * at Gmail nothing is removed for good: only moved to the Trash;
-* mail at the target that somebody else put there is never removed or changed. The one thing `run` removes is a
-  copy it made itself with a wrong date, after the right copy is proven;
+* mail at the target that somebody else put there is never removed. It is changed in two cases: `place` moves
+  whatever the table sorts, also mail `cmli` did not bring (where the table names the trash or spam folder, the
+  server later empties that by itself); and when the answer to an import was lost, `run` can take an identical
+  message with the same date that is there already for the one it sent, and add the keywords that one lacks;
+* the one thing `run` removes is a copy it made itself with a wrong date, only while the right copy is seen at
+  the target outside trash and junk, and only while the wrong one is where and as it was sent. Otherwise it is
+  kept and named;
 * what the table leaves or holds for review is not downloaded;
 * no message is dated with the day of the import: without an arrival date it stays where it is.
 
