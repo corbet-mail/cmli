@@ -403,3 +403,48 @@ fn credentials_are_not_sent_in_the_clear_unless_the_job_allows_it() {
         "no login may be sent"
     );
 }
+
+#[test]
+fn a_partial_answer_while_subjects_are_read_again_loses_no_row() {
+    let dir = TempDir::new("backfill");
+    let state = State {
+        user: "user".into(),
+        password: "pw".into(),
+        folders: vec![folder(
+            "INBOX",
+            &[],
+            (1..=4)
+                .map(|n| msg(n, &[], message(&format!("m{n}@x"), "s", "1")))
+                .collect(),
+        )],
+        ..State::default()
+    };
+    let fake = Fake::start(state);
+    let path = dir.path().join("inv.sqlite");
+    let job = imap_job(
+        &dir,
+        &fake.url(),
+        "",
+        &format!("[inventory]\npath = {path:?}"),
+    );
+    survey::run_with(&job, quick()).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("UPDATE messages SET subject = NULL; DELETE FROM meta WHERE key = 'subjects';")
+        .unwrap();
+    let count = |what: &str| -> i64 {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(&format!("SELECT COUNT(*) FROM messages {what}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    fake.state.lock().unwrap().fetch_omits = Some(2);
+    survey::run_with(&job, quick()).unwrap();
+    assert_eq!((count(""), count("WHERE subject IS NULL")), (4, 1));
+    // delivered again, it gets its subject
+    fake.state.lock().unwrap().fetch_omits = None;
+    survey::run_with(&job, quick()).unwrap();
+    assert_eq!((count(""), count("WHERE subject IS NULL")), (4, 0));
+}

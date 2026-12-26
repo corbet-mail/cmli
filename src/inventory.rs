@@ -848,15 +848,12 @@ impl Store {
     }
 
     pub fn finish_folder(&self, folder: i64) -> Result<()> {
-        // A folder that was read over for the subjects holds no subject-less message but those the source no
-        // longer has. They go, except where a sorted run already fetched them.
+        // A folder read over for the subjects can still hold a row without one: the answer was partial. No row
+        // is dropped for that (what left the source is dropped by the listing, `keep_uids`), and the next
+        // survey asks again from the first of them. One a sorted run has fetched is left as it is.
         for statement in [
             "UPDATE messages SET subject = '' WHERE folder = ?1 AND subject IS NULL AND id IN (SELECT message FROM fetched WHERE state = 'kept')",
-            "DELETE FROM recipients WHERE message IN (SELECT id FROM messages WHERE folder = ?1 AND subject IS NULL)",
-            "DELETE FROM labels WHERE message IN (SELECT id FROM messages WHERE folder = ?1 AND subject IS NULL)",
-            "DELETE FROM outcomes WHERE message IN (SELECT id FROM messages WHERE folder = ?1 AND subject IS NULL)",
-            "DELETE FROM fetched WHERE message IN (SELECT id FROM messages WHERE folder = ?1 AND subject IS NULL)",
-            "DELETE FROM messages WHERE folder = ?1 AND subject IS NULL",
+            "UPDATE folders SET last_uid = COALESCE((SELECT MIN(uid) - 1 FROM messages WHERE folder = ?1 AND subject IS NULL), last_uid) WHERE id = ?1",
         ] {
             self.db.execute(statement, [folder]).map_err(sql)?;
         }
