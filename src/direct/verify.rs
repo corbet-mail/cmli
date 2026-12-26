@@ -7,7 +7,9 @@
 use super::plan::largest_taken;
 use super::target::{Held, Target, digests, every_email, held, mailbox_of, target, target_key};
 use super::{Key, SCHEMA, carried, key, sql};
-use crate::error::Result;
+use crate::disposable::disposable;
+use crate::journal::{self, Record};
+use crate::error::{Error, Result};
 use crate::inventory::Store;
 use crate::job::Job;
 use crate::receipt::Arrived;
@@ -133,9 +135,56 @@ impl Listed {
     }
 }
 
+/// Every message the journal names must still be at the target, in a folder that lasts, and as many copies of a
+/// content as the journal names messages with it.
+/// Returns how many are not.
+fn still_held(t: &Target, emptied: &[Record], listed: &mut Vec<(String, Listed)>) -> Result<u64> {
+    let mut wanted: HashMap<&str, u64> = HashMap::new();
+    for r in emptied {
+        *wanted.entry(&r.sha256).or_default() += 1;
+    }
+    for r in emptied {
+        if !listed.iter().any(|(name, _)| *name == r.account) {
+            let a = t.client.account(&r.account).map_err(target)?;
+            listed.push((r.account.clone(), Listed::of(t, &a)?));
+        }
+    }
+    // In any account of the job: `place` may have moved one.
+    let mut there: HashMap<&str, u64> = HashMap::new();
+    for (name, account) in listed.iter() {
+        let a = t.client.account(name).map_err(target)?;
+        let folders = mail::folders(&t.client, &a).map_err(target)?;
+        let discard = disposable(&folders.list);
+        for h in &account.there {
+            let lasts =
+                !h.mailboxes.is_empty() && h.mailboxes.iter().all(|m| !discard.contains(m));
+            if let Some(sha) = account.sha.get(&h.blob).filter(|_| lasts) {
+                *there.entry(sha).or_default() += 1;
+            }
+        }
+    }
+    Ok(wanted
+        .iter()
+        .map(|(sha, n)| n.saturating_sub(there.get(sha).copied().unwrap_or(0)))
+        .sum())
+}
+
 /// Asks every target account anew.
 pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
     store.db().execute_batch(SCHEMA).map_err(sql)?;
+    // What `empty` took from the source is on record beside the receipt, whatever the inventory still knows.
+    // a job with no place for a receipt has none for a journal either, so `empty` never ran for it
+    let emptied = match job.receipt_path() {
+        Ok(_) => journal::records(job)?,
+        Err(_) => Vec::new(),
+    };
+    if emptied.is_empty() && journal::marked(store.db())? {
+        return Err(Error::Refused(
+            "the inventory says that empty has moved mail, but its journal is missing or empty: what has left \
+             the source cannot be accounted for, so there is no receipt; put the journal back"
+                .into(),
+        ));
+    }
     let names: Vec<String> = work.accounts.iter().map(|a| a.name.clone()).collect();
     let t = Target::connect(job, &names)?;
     let rows = rows(store)?;
@@ -227,6 +276,7 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
         });
         proof.lost += u64::from(found.is_none());
     }
+    proof.lost = proof.lost.max(still_held(&t, &emptied, &mut listed)?);
     Ok(proof)
 }
 

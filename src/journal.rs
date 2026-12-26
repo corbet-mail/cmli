@@ -75,6 +75,22 @@ pub struct Known {
 pub struct Journal {
     path: PathBuf,
     source: Place,
+    /// The inventory of a sorted job: it is told that this journal exists, so that its loss is noticed.
+    inventory: Option<PathBuf>,
+}
+
+/// Kept in the inventory from the first move on.
+const MARK: &str = "CREATE TABLE IF NOT EXISTS journalled(at INTEGER PRIMARY KEY)";
+
+/// Whether the inventory says that `empty` has taken mail from this source.
+pub(crate) fn marked(db: &rusqlite::Connection) -> Result<bool> {
+    db.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'journalled'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .map_err(|e| Error::Io(format!("the inventory: {e}")))
 }
 
 /// Every message `empty` ever announced or took from this job's source, once each. `verify` asks the target
@@ -94,6 +110,11 @@ impl Journal {
         Ok(Journal {
             path: path.into(),
             source: Place::source(&job.source),
+            inventory: job
+                .sorting
+                .as_ref()
+                .and_then(|_| job.inventory_path().ok())
+                .map(Into::into),
         })
     }
 
@@ -152,6 +173,12 @@ impl Journal {
 
     /// Records one step for these messages and returns only when it is on disk.
     pub fn record(&self, state: State, records: &[Record]) -> Result<()> {
+        // Before the first line: an inventory that knows of a journal that is not there stops `verify`.
+        if let Some(path) = self.inventory.as_ref().filter(|p| p.is_file()) {
+            rusqlite::Connection::open(path)
+                .and_then(|db| db.execute_batch(MARK))
+                .map_err(|e| Error::Io(format!("the inventory {}: {e}", path.display())))?;
+        }
         let mut text = Vec::new();
         for record in records {
             let line = Line {

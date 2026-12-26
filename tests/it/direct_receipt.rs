@@ -433,7 +433,23 @@ fn empty_takes_the_receipt_and_verify_still_asks_for_what_it_took() {
 
     // what lies in the source's trash now was brought by this job and is still asked for
     case.done("verify");
+
+    // without its journal nothing says what left the source: no receipt
+    let journal = case.dir.path().join("inventory.sqlite.receipt.json.journal");
+    let kept = std::fs::read(&journal).unwrap();
+    std::fs::remove_file(&journal).unwrap();
+    let (status, said) = case.cmli("verify");
+    assert_ne!(status, 0, "{said}");
+    assert!(said.contains("its journal is missing"), "{said}");
+    assert!(case.receipt().is_none(), "{said}");
+    std::fs::write(&journal, kept).unwrap();
+    case.done("verify");
+
     case.lose("bank");
+    case.refused("brought earlier are no longer at the target");
+
+    // an inventory that is lost knows nothing of it, the journal does
+    std::fs::remove_file(case.dir.path().join("inventory.sqlite")).unwrap();
     case.refused("brought earlier are no longer at the target");
 }
 
