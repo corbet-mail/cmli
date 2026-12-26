@@ -1595,3 +1595,9 @@ fn an_email_that_leaves_between_two_pages_does_not_hide_another_one() {
         assert_eq!(listed.contains(&destroyed), which != 2, "{listed:?}");
     }
 }
+
+/// What `stalwart::a_test_that_does_not_run_says_so` runs without the programs.
+#[test]
+fn skip_probe() {
+    let _ = crate::stalwart::tools("skip_probe");
+}

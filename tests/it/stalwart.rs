@@ -34,6 +34,28 @@ pub struct Tools {
     pub cli: PathBuf,
 }
 
+/// Says that a test did not run. Written past the test harness, which keeps what `eprintln!` says of a test
+/// that passes.
+fn skipped(test: &str, set: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "{test}: skipped, NOT run (set {set} to run it)"
+    );
+}
+
+#[test]
+fn a_test_that_does_not_run_says_so() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "real::skip_probe"])
+        .env_remove("CMLI_TEST_VANDELAY")
+        .env_remove("CMLI_TEST_STALWART")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("skipped, NOT run"), "{said}");
+}
+
 /// The mail server and its command line tool, for the tests that do not need the importer.
 pub fn server_tools(test: &str) -> Option<Tools> {
     let get = |name: &str| {
@@ -43,7 +65,7 @@ pub fn server_tools(test: &str) -> Option<Tools> {
     };
     let (Some(stalwart), Some(cli)) = (get("CMLI_TEST_STALWART"), get("CMLI_TEST_STALWART_CLI"))
     else {
-        eprintln!("{test}: skipped (set CMLI_TEST_STALWART and CMLI_TEST_STALWART_CLI to run it)");
+        skipped(test, "CMLI_TEST_STALWART and CMLI_TEST_STALWART_CLI");
         return None;
     };
     Some(Tools {
@@ -72,8 +94,9 @@ pub fn tools(test: &str) -> Option<Tools> {
             cli,
         }),
         _ => {
-            eprintln!(
-                "{test}: skipped (set CMLI_TEST_VANDELAY, CMLI_TEST_STALWART and CMLI_TEST_STALWART_CLI to run it)"
+            skipped(
+                test,
+                "CMLI_TEST_VANDELAY, CMLI_TEST_STALWART and CMLI_TEST_STALWART_CLI",
             );
             None
         }
