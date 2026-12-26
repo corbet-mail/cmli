@@ -338,6 +338,10 @@ pub struct FolderState {
     pub modseq: u64,
 }
 
+/// A commit is on the disk when it returns, also through a power failure: the inventory records what was
+/// sent to the target and moved there, and a row lost would file a message twice.
+const DURABLE: &str = "PRAGMA synchronous = FULL; PRAGMA foreign_keys = OFF;";
+
 pub struct Store {
     db: Connection,
     in_memory: bool,
@@ -371,8 +375,7 @@ impl Store {
                 .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
                 .map_err(sql)?;
         }
-        db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF;")
-            .map_err(sql)?;
+        db.execute_batch(DURABLE).map_err(sql)?;
         let version: i64 = db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(sql)?;
@@ -442,6 +445,7 @@ impl Store {
                 path.display()
             )));
         }
+        db.execute_batch(DURABLE).map_err(sql)?;
         // An older file gains the tables and columns added since (all additive).
         db.execute_batch(SCHEMA).map_err(sql)?;
         add_missing_columns(&db)?;
@@ -993,6 +997,23 @@ fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_written_survives_a_power_failure() {
+        let path = std::env::temp_dir().join(format!("cmli-durable-{}", std::process::id()));
+        let full = |s: &Store| {
+            s.db()
+                .query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(full(&Store::open(Some(&path), "x").unwrap()), 2);
+        assert_eq!(full(&Store::open_existing_rw(&path).unwrap()), 2);
+        for end in ["", "-wal", "-shm"] {
+            let mut p = path.clone().into_os_string();
+            p.push(end);
+            let _ = std::fs::remove_file(p);
+        }
+    }
 
     #[test]
     fn what_is_remembered_for_good_stays_when_a_message_is_dropped() {
