@@ -134,6 +134,7 @@ fn a_gmail_survey_reads_through_all_mail_and_only_reads() {
                 "AUTHENTICATE",
                 "LIST",
                 "EXAMINE",
+                "UID SEARCH",
                 "FETCH",
                 "LOGOUT"
             ]
@@ -430,7 +431,9 @@ fn a_partial_answer_while_subjects_are_read_again_loses_no_row() {
     survey::run_with(&job, quick()).unwrap();
     rusqlite::Connection::open(&path)
         .unwrap()
-        .execute_batch("UPDATE messages SET subject = NULL; DELETE FROM meta WHERE key = 'subjects';")
+        .execute_batch(
+            "UPDATE messages SET subject = NULL; DELETE FROM meta WHERE key = 'subjects';",
+        )
         .unwrap();
     let count = |what: &str| -> i64 {
         rusqlite::Connection::open(&path)
@@ -447,4 +450,92 @@ fn a_partial_answer_while_subjects_are_read_again_loses_no_row() {
     fake.state.lock().unwrap().fetch_omits = None;
     survey::run_with(&job, quick()).unwrap();
     assert_eq!((count(""), count("WHERE subject IS NULL")), (4, 0));
+}
+
+fn four(dir: &TempDir, state: impl FnOnce(&mut State)) -> (Fake, std::path::PathBuf, Job) {
+    let mut s = State {
+        user: "user".into(),
+        password: "pw".into(),
+        folders: vec![folder(
+            "INBOX",
+            &[],
+            (1..=4)
+                .map(|n| msg(n, &[], message(&format!("m{n}@x"), "s", "1")))
+                .collect(),
+        )],
+        ..State::default()
+    };
+    state(&mut s);
+    let fake = Fake::start(s);
+    let path = dir.path().join("inv.sqlite");
+    let job = imap_job(
+        dir,
+        &fake.url(),
+        "",
+        &format!("[inventory]\npath = {path:?}"),
+    );
+    (fake, path, job)
+}
+
+fn held(path: &std::path::Path) -> Vec<i64> {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut st = db.prepare("SELECT uid FROM messages ORDER BY uid").unwrap();
+    st.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn a_message_left_out_of_an_answer_is_asked_for_by_uid() {
+    let dir = TempDir::new("omit");
+    let (_fake, path, job) = four(&dir, |s| s.fetch_omits = Some(2));
+    survey::run_with(&job, quick()).unwrap();
+    assert_eq!(held(&path), [1, 2, 3, 4]);
+}
+
+#[test]
+fn a_message_never_delivered_leaves_the_folder_unfinished_and_is_named() {
+    let dir = TempDir::new("never");
+    let (fake, path, job) = four(&dir, |s| s.fetch_never = Some(2));
+    let err = survey::run_with(&job, quick()).unwrap_err().to_string();
+    assert!(err.contains("INBOX (uid 2)"), "{err}");
+    assert_eq!(held(&path), [1, 3, 4]);
+    let done: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT done FROM folders", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(done, 0);
+    fake.state.lock().unwrap().fetch_never = None;
+    survey::run_with(&job, quick()).unwrap();
+    assert_eq!(held(&path), [1, 2, 3, 4]);
+}
+
+#[test]
+fn a_hole_in_an_older_inventory_is_found_also_when_the_counts_agree() {
+    let dir = TempDir::new("hole");
+    let (fake, path, job) = four(&dir, |_| {});
+    survey::run_with(&job, quick()).unwrap();
+    // one row is missing and another message has left the source: three rows, three messages
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("DELETE FROM messages WHERE uid = 2", [])
+        .unwrap();
+    fake.state.lock().unwrap().folders[0].messages.remove(3);
+    survey::run_with(&job, quick()).unwrap();
+    assert_eq!(held(&path), [1, 2, 3]);
+}
+
+#[test]
+fn a_large_folder_is_listed_in_uid_ranges() {
+    let dir = TempDir::new("pieces");
+    let (fake, path, job) = four(&dir, |_| {});
+    let opts = Options {
+        search_piece: 2,
+        ..quick()
+    };
+    survey::run_with(&job, opts.clone()).unwrap();
+    fake.state.lock().unwrap().folders[0].messages.remove(1);
+    survey::run_with(&job, opts).unwrap();
+    assert_eq!(held(&path), [1, 3, 4]);
 }

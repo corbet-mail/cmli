@@ -99,6 +99,8 @@ pub struct Options {
     pub retry_base: Duration,
     /// How many times a transient refusal is waited out before the run stops for later.
     pub retry_attempts: u32,
+    /// How many messages one `UID SEARCH` answers for: the answer is one line, and a line has a limit.
+    pub search_piece: u64,
 }
 
 impl Default for Options {
@@ -108,6 +110,7 @@ impl Default for Options {
             io_timeout: Duration::from_secs(300),
             retry_base: Duration::from_secs(2),
             retry_attempts: 6,
+            search_piece: 50_000,
         }
     }
 }
@@ -755,18 +758,11 @@ impl Connection {
         each: &mut dyn FnMut(Vec<Msg>) -> Result<()>,
     ) -> Result<()> {
         const CHUNK: u64 = 500;
-        const FIELDS: &str = "MESSAGE-ID IN-REPLY-TO DATE FROM TO CC BCC DELIVERED-TO X-ORIGINAL-TO ENVELOPE-TO LIST-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED SUBJECT";
-        let gm = if self.is_gmail() {
-            " X-GM-MSGID X-GM-THRID X-GM-LABELS"
-        } else {
-            ""
-        };
+        let items = self.inventory_items();
         let mut from = self.first_seq_after(exists, after_uid)?;
         while from <= exists {
             let to = (from + CHUNK - 1).min(exists);
-            let reply = self.run_ok(&format!(
-                "FETCH {from}:{to} (UID FLAGS INTERNALDATE RFC822.SIZE{gm} BODY.PEEK[HEADER.FIELDS ({FIELDS})])"
-            ))?;
+            let reply = self.run_ok(&format!("FETCH {from}:{to} ({items})"))?;
             let mut chunk: Vec<Msg> = reply
                 .data
                 .iter()
@@ -782,17 +778,63 @@ impl Connection {
         Ok(())
     }
 
-    /// Every uid the open folder holds now (`UID SEARCH ALL`): by uid, so that a removal meanwhile shifts
-    /// nothing. The caller compares the count with what the folder says it holds.
-    pub fn search_all(&mut self) -> Result<HashSet<u64>> {
-        let reply = self.run_ok("UID SEARCH ALL")?;
+    fn inventory_items(&self) -> String {
+        let gm = if self.is_gmail() {
+            " X-GM-MSGID X-GM-THRID X-GM-LABELS"
+        } else {
+            ""
+        };
+        format!(
+            "UID FLAGS INTERNALDATE RFC822.SIZE{gm} BODY.PEEK[HEADER.FIELDS (MESSAGE-ID IN-REPLY-TO DATE FROM TO CC BCC DELIVERED-TO X-ORIGINAL-TO ENVELOPE-TO LIST-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED SUBJECT)]"
+        )
+    }
+
+    /// What [`Connection::inventory`] reads, of the messages a uid set names. A server may leave one out.
+    pub fn inventory_of(&mut self, uids: &str) -> Result<Vec<Msg>> {
+        let items = self.inventory_items();
+        let reply = self.run_ok(&format!("UID FETCH {uids} ({items})"))?;
         Ok(reply
             .data
             .iter()
-            .filter(|d| d.first().is_some_and(|v| v.is_atom("SEARCH")))
-            .flat_map(|d| d.iter().skip(1))
-            .filter_map(|v| v.number())
+            .filter(|d| d.len() == 3 && d[1].is_atom("FETCH"))
+            .filter_map(|d| d[2].list())
+            .map(parse_fetch)
             .collect())
+    }
+
+    /// Every uid the open folder of `exists` messages holds now (`UID SEARCH`): by uid, so that a removal
+    /// meanwhile shifts nothing. A large folder is asked for in uid ranges. The caller compares the count
+    /// with what the folder says it holds.
+    pub fn search_all(&mut self, exists: u64) -> Result<HashSet<u64>> {
+        let piece = self.opts.search_piece.max(1);
+        let mut uids = HashSet::new();
+        let (mut after, mut seq) = (0, piece);
+        while seq < exists {
+            let last = self.uid_at(seq)?;
+            self.search(&format!("UID {}:{last}", after + 1), &mut uids)?;
+            after = last;
+            seq += piece;
+        }
+        let rest = if after == 0 {
+            "ALL".into()
+        } else {
+            format!("UID {}:*", after + 1)
+        };
+        self.search(&rest, &mut uids)?;
+        Ok(uids)
+    }
+
+    fn search(&mut self, what: &str, into: &mut HashSet<u64>) -> Result<()> {
+        let reply = self.run_ok(&format!("UID SEARCH {what}"))?;
+        into.extend(
+            reply
+                .data
+                .iter()
+                .filter(|d| d.first().is_some_and(|v| v.is_atom("SEARCH")))
+                .flat_map(|d| d.iter().skip(1))
+                .filter_map(|v| v.number()),
+        );
+        Ok(())
     }
 
     /// Reads flags and, where the server has them, labels of the messages up to `last_uid`: what changes about

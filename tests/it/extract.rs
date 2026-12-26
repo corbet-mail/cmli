@@ -1030,7 +1030,10 @@ fn the_crates_empty_pst_opens_without_any_message() {
                 .find(|p| p.is_file())
         });
     let Some(pst) = found else {
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"skipped, NOT run: the crate's Empty.pst is not reachable here\n");
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"skipped, NOT run: the crate's Empty.pst is not reachable here\n",
+        );
         return;
     };
     let t = TempDir::new("pst-empty");

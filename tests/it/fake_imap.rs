@@ -98,6 +98,8 @@ pub struct State {
     pub refuse_search: bool,
     /// Leave this uid out of every answer to `FETCH` and `UID FETCH`.
     pub fetch_omits: Option<u64>,
+    /// Never answer for this uid where headers are asked for, by number or by uid.
+    pub fetch_never: Option<u64>,
     /// Offer no UIDPLUS.
     pub no_uidplus: bool,
     /// Refuse `UID COPY` for good (not a transient answer).
@@ -304,6 +306,53 @@ macro_rules! say {
             return;
         }
     };
+}
+
+/// One `FETCH` answer with the asked header fields.
+fn header_answer(
+    out: &mut impl Write,
+    seq: usize,
+    m: &FakeMsg,
+    asked: &str,
+    gm: bool,
+) -> std::io::Result<()> {
+    let list = asked
+        .split_once("HEADER.FIELDS (")
+        .and_then(|(_, tail)| tail.split_once(')'))
+        .map_or("MESSAGE-ID", |(list, _)| list);
+    let fields: Vec<String> = list.split(' ').map(|f| f.to_ascii_lowercase()).collect();
+    let hdr = wanted_headers(&m.raw, &fields);
+    let gm_part = if gm && m.gm_msgid != 0 {
+        let labels = m
+            .labels
+            .iter()
+            .map(|l| {
+                if l.starts_with('\\') {
+                    l.clone()
+                } else {
+                    format!("\"{l}\"")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            " X-GM-MSGID {} X-GM-THRID {} X-GM-LABELS ({labels})",
+            m.gm_msgid, m.thread
+        )
+    } else {
+        String::new()
+    };
+    write!(
+        out,
+        "* {seq} FETCH (UID {} FLAGS ({}) INTERNALDATE \"{}\" RFC822.SIZE {}{gm_part} BODY[HEADER.FIELDS ({list})] {{{}}}\r\n",
+        m.uid,
+        m.flags.join(" "),
+        m.internal_date,
+        m.size_listed.unwrap_or(m.raw.len() as u64),
+        hdr.len()
+    )?;
+    out.write_all(&hdr)?;
+    write!(out, ")\r\n")
 }
 
 fn folder_at<'a>(st: &'a mut State, name: &str) -> Option<&'a mut FakeFolder> {
@@ -551,7 +600,11 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
             "FETCH" => {
                 st.fetches += 1;
                 let n = st.fetches;
-                if st.renumber_at_fetch.as_ref().is_some_and(|(at, _)| n >= *at) {
+                if st
+                    .renumber_at_fetch
+                    .as_ref()
+                    .is_some_and(|(at, _)| n >= *at)
+                {
                     let (_, which) = st.renumber_at_fetch.take().unwrap();
                     renumber(&mut st, &which);
                 }
@@ -568,16 +621,6 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                 }
                 let gm = st.gmail;
                 st.fetch_log.push(rest.clone());
-                let fields: Vec<String> = rest
-                    .split_once("HEADER.FIELDS (")
-                    .and_then(|(_, tail)| tail.split_once(')'))
-                    .map(|(list, _)| list.split(' ').map(|f| f.to_ascii_lowercase()).collect())
-                    .unwrap_or_else(|| vec!["message-id".into()]);
-                let list_text = rest
-                    .split_once("HEADER.FIELDS (")
-                    .and_then(|(_, tail)| tail.split_once(')'))
-                    .map(|(list, _)| list.to_owned())
-                    .unwrap_or_else(|| "MESSAGE-ID".into());
                 let range = rest.split(' ').next().unwrap_or("1:1");
                 let (a, b) = range.split_once(':').unwrap_or((range, range));
                 let (a, b): (usize, usize) = (a.parse().unwrap_or(1), b.parse().unwrap_or(1));
@@ -589,40 +632,12 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                         if seq < a || seq > b || (a < b && st.fetch_omits == Some(m.uid)) {
                             continue;
                         }
-                        let hdr = wanted_headers(&m.raw, &fields);
-                        let gm_part = if gm && m.gm_msgid != 0 {
-                            let labels = m
-                                .labels
-                                .iter()
-                                .map(|l| {
-                                    if l.starts_with('\\') {
-                                        l.clone()
-                                    } else {
-                                        format!("\"{l}\"")
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            format!(
-                                " X-GM-MSGID {} X-GM-THRID {} X-GM-LABELS ({labels})",
-                                m.gm_msgid, m.thread
-                            )
-                        } else {
-                            String::new()
-                        };
-                        say!(
-                            out,
-                            "* {seq} FETCH (UID {} FLAGS ({}) INTERNALDATE \"{}\" RFC822.SIZE {}{gm_part} BODY[HEADER.FIELDS ({list_text})] {{{}}}\r\n",
-                            m.uid,
-                            m.flags.join(" "),
-                            m.internal_date,
-                            m.size_listed.unwrap_or(m.raw.len() as u64),
-                            hdr.len()
-                        );
-                        if out.write_all(&hdr).is_err() {
+                        if st.fetch_never == Some(m.uid) && rest.contains("BODY") {
+                            continue;
+                        }
+                        if header_answer(&mut out, seq, m, &rest, gm).is_err() {
                             return;
                         }
-                        say!(out, ")\r\n");
                     }
                 }
                 say!(out, "{tag} OK done\r\n");
@@ -642,6 +657,17 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                         if let Some(f) = st.folders.iter().find(|f| f.name == name) {
                             let uids: Vec<String> =
                                 f.messages.iter().map(|m| m.uid.to_string()).collect();
+                            let uids = match args.split_once(':') {
+                                Some((from, to)) if set.eq_ignore_ascii_case("UID") => {
+                                    let present: Vec<u64> =
+                                        f.messages.iter().map(|m| m.uid).collect();
+                                    uid_set(&format!("{from}:{to}"), &present)
+                                        .iter()
+                                        .map(u64::to_string)
+                                        .collect()
+                                }
+                                _ => uids,
+                            };
                             let n = uids.len().saturating_sub(st.search_short);
                             say!(out, "* SEARCH {}\r\n", uids[..n].join(" "));
                         }
@@ -661,7 +687,9 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                             say!(out, "{tag} NO [{code}] {text}\r\n");
                             continue;
                         }
-                        if st.daily_budget.is_some_and(|b| st.served_today >= b) && args.contains("BODY") {
+                        if st.daily_budget.is_some_and(|b| st.served_today >= b)
+                            && args.contains("BODY")
+                        {
                             say!(
                                 out,
                                 "{tag} NO [OVERQUOTA] Account exceeded command or bandwidth limits. (Failure)\r\n"
@@ -678,6 +706,22 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                         }
                         let folder = st.folders.iter().find(|f| f.name == name).cloned();
                         let gm = st.gmail;
+                        if let Some(ref f) = folder
+                            && args.contains("HEADER.FIELDS")
+                        {
+                            let present: Vec<u64> = f.messages.iter().map(|m| m.uid).collect();
+                            let wanted = uid_set(&set, &present);
+                            for (i, m) in f.messages.iter().enumerate() {
+                                if wanted.contains(&m.uid)
+                                    && st.fetch_never != Some(m.uid)
+                                    && header_answer(&mut out, i + 1, m, &args, gm).is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            say!(out, "{tag} OK done\r\n");
+                            continue;
+                        }
                         if let Some(ref f) = folder
                             && !args.contains("BODY")
                         {

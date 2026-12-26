@@ -1004,7 +1004,11 @@ fn what_an_interruption_and_a_later_change_leave_is_put_right() {
     }
     let proof = world.proof("flags", &now);
     assert!(proof.flags_differ > 0, "{proof:?}");
-    assert_eq!(proof.proven.len() as u64 + proof.flags_differ, 14, "{proof:?}");
+    assert_eq!(
+        proof.proven.len() as u64 + proof.flags_differ,
+        14,
+        "{proof:?}"
+    );
     let (summary, done) = world.run(&through, "flags", &now);
     done.unwrap();
     assert_eq!(summary.flags_carried, proof.flags_differ, "{summary:?}");

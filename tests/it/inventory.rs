@@ -351,6 +351,7 @@ fn a_gmail_inventory_keeps_who_wrote_to_which_address_and_only_reads() {
                 "AUTHENTICATE",
                 "LIST",
                 "EXAMINE",
+                "UID SEARCH",
                 "FETCH",
                 "LOGOUT"
             ]

@@ -127,7 +127,10 @@ impl Trial {
         target.lock().unwrap().tick = Some(Arc::new(move || k.tick()));
         let dir = TempDir::new("kills");
         let (o, n) = (dir.write("o", "pw"), dir.write("n", "pw"));
-        let table = dir.write("t.toml", "version = 1\nunmatched = \"me+rest@example.org\"\n");
+        let table = dir.write(
+            "t.toml",
+            "version = 1\nunmatched = \"me+rest@example.org\"\n",
+        );
         let job = dir.write("job.toml", format!("[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"user\"\npassword = \"file:{}\"\nallow_cleartext = true\nskip_roles = [\"trash\"]\n\n[target]\nurl = \"{url}\"\nuser = \"me\"\npassword = \"file:{}\"\naccount = \"me\"\n\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\naddresses = [\"me@example.org\"]\n",
             fake.url(), o.display(), n.display(), dir.path().join("i.sqlite").display(), table.display()));
         Trial {
@@ -163,7 +166,14 @@ impl Trial {
         *self.killer.child.lock().unwrap() = Some(child);
         let begun = Instant::now();
         let status = loop {
-            let done = self.killer.child.lock().unwrap().as_mut().unwrap().try_wait();
+            let done = self
+                .killer
+                .child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .try_wait();
             if let Some(status) = done.unwrap() {
                 break status;
             }
@@ -178,7 +188,10 @@ impl Trial {
                 DIED[kind].fetch_add(1, Ordering::SeqCst);
             }
         } else if std::env::var_os("CMLI_KILL_SEED").is_some() {
-            println!("{args:?}: {} requests", self.killer.seen.load(Ordering::SeqCst));
+            println!(
+                "{args:?}: {} requests",
+                self.killer.seen.load(Ordering::SeqCst)
+            );
         }
         (
             status.success(),
@@ -235,7 +248,14 @@ impl Trial {
     }
 
     fn at_target(&self) -> BTreeMap<String, usize> {
-        count(self.target.lock().unwrap().emails.iter().map(|e| e.3.as_str()))
+        count(
+            self.target
+                .lock()
+                .unwrap()
+                .emails
+                .iter()
+                .map(|e| e.3.as_str()),
+        )
     }
 
     /// What left the source is at the target, as often as it left.

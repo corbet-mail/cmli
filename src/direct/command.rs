@@ -19,7 +19,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 
 /// Surveys and sorts. `record` keeps the outcomes in the inventory, for `report`.
-fn sorted(job: &Job, opts: Options, record: bool) -> Result<(Store, Table, Work, Vec<String>)> {
+fn sorted(
+    job: &Job,
+    opts: Options,
+    record: bool,
+) -> Result<(Store, Table, Work, Vec<String>, survey::Survey)> {
     if job.source.kind != SourceKind::Imap {
         return Err(Error::Config(
             "a sorted run reads an IMAP source; a Takeout or Maildir tree is not supported by it yet"
@@ -27,10 +31,18 @@ fn sorted(job: &Job, opts: Options, record: bool) -> Result<(Store, Table, Work,
         ));
     }
     let path = job.inventory_path()?;
-    survey::run_with(job, opts)?;
+    let surveyed = survey::run_kept(job, opts)?;
     let table = Table::for_job(job.sorting()?)?;
     let limits = job.sort_limits();
     let mut store = Store::open_existing_rw(path)?;
+    // `run` brings what was read of an unfinished folder and ends with what was not; nothing else does
+    if record {
+        for folder in &surveyed.undelivered {
+            store.finish_folder(folder.id)?;
+        }
+    } else {
+        surveyed.whole()?;
+    }
     record_found(job, &mut store, &table)?;
     let warnings = if record {
         sorting::record(&mut store, &table, &limits)?.warnings
@@ -38,7 +50,7 @@ fn sorted(job: &Job, opts: Options, record: bool) -> Result<(Store, Table, Work,
         Vec::new()
     };
     let work = sorting::work(&store, &table, &limits)?;
-    Ok((store, table, work, warnings))
+    Ok((store, table, work, warnings, surveyed))
 }
 
 /// Writes into the inventory which services have a folder in the accounts the table files into, so that the
@@ -69,7 +81,7 @@ pub fn run(
     opts: Options,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let (mut store, table, work, warnings) = sorted(job, opts.clone(), true)?;
+    let (mut store, table, work, warnings, surveyed) = sorted(job, opts.clone(), true)?;
     let bytes: u64 = work.messages.iter().map(|m| m.size).sum();
     let _ = writeln!(
         out,
@@ -92,7 +104,7 @@ pub fn run(
     if dry_run {
         let planned = plan(job, &store, &work, limit)?;
         let _ = write!(out, "{}", render(&planned));
-        return Ok(());
+        return surveyed.whole();
     }
     let mut summary = Summary::default();
     let done = super::run(job, &mut store, &work, opts, limit, out, &mut summary);
@@ -101,6 +113,7 @@ pub fn run(
     let _ = write!(out, "{}", report(&summary));
     done?;
     recorded?;
+    surveyed.whole()?;
     let open = summary.refused + summary.bad + summary.vanished + summary.left_to_do;
     if open > 0 {
         return Err(Error::Mismatch(format!(
@@ -272,7 +285,7 @@ pub fn verify(job: &Job, opts: Options) -> Result<Report> {
     let path = job.receipt_path()?;
     // An older receipt does not outlive a check that does not succeed.
     Receipt::discard(&path)?;
-    let (store, _, work, _) = sorted(job, opts, false)?;
+    let (store, _, work, _, _) = sorted(job, opts, false)?;
     let proof = super::verify(job, &store, &work)?;
     let mut out = as_report(&proof, &work);
     if !out.ok() {
@@ -324,7 +337,10 @@ fn as_report(p: &Proof, work: &Work) -> Report {
     if p.lost > 0 {
         note(
             &mut r,
-            format!("{} messages brought earlier are no longer at the target", p.lost),
+            format!(
+                "{} messages brought earlier are no longer at the target",
+                p.lost
+            ),
         );
     }
     r

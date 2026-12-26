@@ -318,17 +318,42 @@ pub fn list_imap(job: &Job, opts: imap::Options) -> Result<Vec<SourceMsg>> {
         let mut out = Vec::new();
         for p in plan.folders.into_iter().filter(|p| p.why_not.is_none()) {
             let sel = conn.examine(&p.folder.name)?;
+            let message = |m: &imap::client::Msg, message_id: Option<String>| SourceMsg {
+                folder: p.folder.name.clone(),
+                uidvalidity: sel.uidvalidity,
+                uid: m.uid,
+                size: m.size,
+                message_id,
+                deleted: m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")),
+                gm_msgid: m.gm_msgid.as_deref().and_then(|v| v.parse().ok()),
+            };
+            let mut held = HashSet::new();
             conn.listing(sel.exists, &mut |m| {
-                out.push(SourceMsg {
-                    folder: p.folder.name.clone(),
-                    uidvalidity: sel.uidvalidity,
-                    uid: m.uid,
-                    size: m.size,
-                    message_id: m.message_id.clone(),
-                    deleted: m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")),
-                    gm_msgid: m.gm_msgid.as_deref().and_then(|v| v.parse().ok()),
-                });
+                held.insert(m.uid);
+                out.push(message(&m, m.message_id.clone()));
             })?;
+            let (_, missing) = survey::whole_folder(
+                &mut conn,
+                &p.folder.name,
+                sel.uidvalidity,
+                held,
+                &mut |chunk| {
+                    for m in chunk {
+                        let id = crate::headers::values(&m.header, "message-id")
+                            .into_iter()
+                            .next();
+                        out.push(message(&m, id));
+                    }
+                    Ok(())
+                },
+            )?;
+            if !missing.is_empty() {
+                return Err(Error::Source(format!(
+                    "the source lists messages of the folder {} that it does not deliver (uid {}): no receipt",
+                    crate::utf7::decode(&p.folder.name),
+                    imap::client::uid_set(&missing)
+                )));
+            }
         }
         Ok(out)
     })();

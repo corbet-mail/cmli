@@ -13,8 +13,8 @@ use crate::error::{Error, Result};
 use crate::inventory::Store;
 use crate::sorting::{Item, Work};
 use cmll::{AccountId, Set, Value};
-use serde_json::Map;
 use rusqlite::{OptionalExtension as _, params};
+use serde_json::Map;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -607,8 +607,8 @@ pub(super) fn taken_over(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sorting::Item;
     use crate::direct::SCHEMA;
+    use crate::sorting::Item;
 
     fn message(uidvalidity: u64, uid: u64) -> Message {
         Message {

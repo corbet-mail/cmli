@@ -408,7 +408,10 @@ fn half_a_message() {
     let c = Case::new(&t, state(vec![folder("INBOX", &[], m)]), "");
     c.must("uid 4 is listed with twice its size", "run", 0, 6, 0, None);
     // said by `run` itself, not only by `verify`
-    c.says("run", &["1: delivered by the source with less than the size it lists"]);
+    c.says(
+        "run",
+        &["1: delivered by the source with less than the size it lists"],
+    );
     c.must(
         "uid 4 is listed with twice its size",
         "verify",
@@ -437,10 +440,7 @@ fn one_message_the_target_refuses() {
     c.must("the upload of one is refused (413)", "run", 3, 249, 0, None);
     c.must("again", "run", 3, 249, 0, None);
     c.must("without it", "verify", 0, 249, 0, Some(249));
-    c.says(
-        "verify",
-        &["1: refused by the target: upload answered 413"],
-    );
+    c.says("verify", &["1: refused by the target: upload answered 413"]);
     let c = Case::new(&t, state(vec![folder("INBOX", &[], some(250, "m"))]), "");
     let once = Arc::new(AtomicBool::new(false));
     c.on(move |_, body| {
@@ -1223,7 +1223,10 @@ fn measured(job: &std::path::Path, command: &str) -> (i32, u64, Duration, String
         if let Some(s) = child.try_wait().unwrap() {
             let mut e = String::new();
             child.stderr.take().unwrap().read_to_string(&mut e).unwrap();
-            println!(" {command}: {} MiB written (files and sockets)", written >> 20);
+            println!(
+                " {command}: {} MiB written (files and sockets)",
+                written >> 20
+            );
             return (s.code().unwrap_or(-1), most, begun.elapsed(), e);
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1275,7 +1278,9 @@ fn very_many_messages() {
         fake.state.lock().unwrap().served_today = 0;
         let (code, mib, took, e) = measured(&job, "run");
         let there = held.lock().unwrap().emails.len();
-        println!(" day {day}: run exit {code}, {mib} MiB at most, {took:.1?}, {there} at the target {e}");
+        println!(
+            " day {day}: run exit {code}, {mib} MiB at most, {took:.1?}, {there} at the target {e}"
+        );
         if code != 75 {
             assert_eq!(code, 0, "{e}");
             break;
@@ -1289,7 +1294,9 @@ fn very_many_messages() {
         println!(" {what}: {mib} MiB at most, {took:.1?}");
     }
     assert_eq!(held.lock().unwrap().emails.len() as u64, n);
-    let inventory = std::fs::metadata(dir.path().join("i.sqlite")).unwrap().len();
+    let inventory = std::fs::metadata(dir.path().join("i.sqlite"))
+        .unwrap()
+        .len();
     println!(
         " {n} messages, {bytes} bytes of mail, inventory {} MiB",
         inventory >> 20
@@ -1492,7 +1499,9 @@ fn a_limited_run_takes_the_same_messages_and_the_next_one_goes_on() {
     let mut m = some(6, "m");
     for (day, x) in m.iter_mut().enumerate() {
         // the last uid is the oldest
-        *x = x.clone().dated(&format!("{:02}-Mar-2024 12:00:00 +0000", 20 - day));
+        *x = x
+            .clone()
+            .dated(&format!("{:02}-Mar-2024 12:00:00 +0000", 20 - day));
     }
     let c = Case::new(&t, state(vec![folder("INBOX", &[], m)]), "");
     let run = |more: &[&str]| {

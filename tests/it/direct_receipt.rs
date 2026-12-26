@@ -202,7 +202,11 @@ fn a_message_is_listed_only_when_the_target_holds_it_now_copy_for_copy() {
     // one of the two copies goes: the other cannot stand for both, whatever was recorded at the import
     case.lose("bank");
     case.excepts("1: not at the target");
-    assert_eq!(case.listed().len(), 7, "the receipt leaves out the one without a copy");
+    assert_eq!(
+        case.listed().len(),
+        7,
+        "the receipt leaves out the one without a copy"
+    );
 
     let said = case.done("run");
     assert!(said.contains("1: deleted at the target"), "{said}");
@@ -466,7 +470,10 @@ fn empty_takes_the_receipt_and_verify_still_asks_for_what_it_took() {
     case.done("verify");
 
     // without its journal nothing says what left the source: no receipt
-    let journal = case.dir.path().join("inventory.sqlite.receipt.json.journal");
+    let journal = case
+        .dir
+        .path()
+        .join("inventory.sqlite.receipt.json.journal");
     let kept = std::fs::read(&journal).unwrap();
     std::fs::remove_file(&journal).unwrap();
     let (status, said) = case.cmli("verify");
@@ -664,4 +671,39 @@ fn a_folder_renumbered_during_the_survey_or_the_run_brings_nothing_twice_or_wron
             "{during}: {listed:?}"
         );
     }
+}
+
+#[test]
+fn a_message_the_source_lists_and_never_delivers_gives_no_receipt_and_is_named() {
+    let Some(tools) = stalwart::server_tools("receipt_never") else {
+        return;
+    };
+    let case = Case::new(&tools, gmail_account(), "");
+    let uid = all_mail(&mut case.fake.state.lock().unwrap())[0].uid;
+    case.done("run");
+    case.done("verify");
+    let at_target = case.at_target();
+    // a new one that only the listing shows
+    case.source(|s| {
+        let mut late = msg(
+            900,
+            &[],
+            mail(
+                &[("Message-ID", "<late@example.org>"), ("Subject", "late")],
+                "late",
+            ),
+        );
+        late.gm_msgid = 9000;
+        all_mail(s).push(late);
+        s.fetch_never = Some(900);
+    });
+    assert_ne!(uid, 900);
+    let (status, said) = case.cmli("run");
+    assert_ne!(status, 0, "{said}");
+    assert!(said.contains("(uid 900)"), "{said}");
+    assert_eq!(case.at_target(), at_target);
+    let (status, said) = case.cmli("verify");
+    assert_ne!(status, 0, "{said}");
+    assert!(said.contains("(uid 900)"), "{said}");
+    assert!(case.receipt().is_none(), "{said}");
 }

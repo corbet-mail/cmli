@@ -581,6 +581,18 @@ impl Store {
         Ok(n.max(0) as u64)
     }
 
+    /// The uids of the folder's messages that are in the inventory.
+    pub fn uids(&self, folder: i64) -> Result<HashSet<u64>> {
+        let mut st = self
+            .db
+            .prepare("SELECT uid FROM messages WHERE folder = ?1")
+            .map_err(sql)?;
+        st.query_map([folder], |r| r.get::<_, i64>(0).map(|u| u as u64))
+            .map_err(sql)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(sql)
+    }
+
     /// Forgets the folder's messages that the source no longer holds. One that a sorted run has fetched stays:
     /// its copy is still to be proven.
     pub fn keep_uids(&mut self, folder: i64, present: &HashSet<u64>) -> Result<()> {

@@ -8,10 +8,10 @@ use super::plan::largest_taken;
 use super::target::{Held, Target, digests, every_email, held, mailbox_of, target, target_key};
 use super::{Key, SCHEMA, carried, key, sql, utc};
 use crate::disposable::disposable;
-use crate::journal::{self, Record};
 use crate::error::{Error, Result};
 use crate::inventory::Store;
 use crate::job::Job;
+use crate::journal::{self, Record};
 use crate::receipt::Arrived;
 use crate::sorting::{Item, Work};
 use cmll::{AccountId, mail};
@@ -177,8 +177,7 @@ fn still_held(t: &Target, emptied: &[Record], listed: &mut Vec<(String, Listed)>
         let folders = mail::folders(&t.client, &a).map_err(target)?;
         let discard = disposable(&folders.list);
         for h in &account.there {
-            let lasts =
-                !h.mailboxes.is_empty() && h.mailboxes.iter().all(|m| !discard.contains(m));
+            let lasts = !h.mailboxes.is_empty() && h.mailboxes.iter().all(|m| !discard.contains(m));
             if let Some(sha) = account.sha.get(&h.blob).filter(|_| lasts) {
                 *there.entry(sha).or_default() += 1;
             }

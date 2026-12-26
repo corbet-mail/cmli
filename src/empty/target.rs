@@ -142,9 +142,7 @@ impl Check {
             if missing > 0 {
                 let binned = copies
                     .iter()
-                    .filter(|c| {
-                        there.contains(c.blob.as_str()) && !stays.contains(c.blob.as_str())
-                    })
+                    .filter(|c| there.contains(c.blob.as_str()) && !stays.contains(c.blob.as_str()))
                     .count();
                 return Err(Error::Mismatch(format!(
                     "the target no longer holds {missing} of the messages that are next ({binned} of them \

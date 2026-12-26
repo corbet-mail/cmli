@@ -497,7 +497,10 @@ pub(super) fn transfer(
     let brought = summary.imported + (summary.adopted - adopted_before);
     summary.arrived += brought;
     summary.left_to_do = (todo.len() as u64).saturating_sub(
-        brought + summary.vanished + (summary.refused - too_large) + (summary.bad - bad_before)
+        brought
+            + summary.vanished
+            + (summary.refused - too_large)
+            + (summary.bad - bad_before)
             + (summary.early - early_before),
     );
     result

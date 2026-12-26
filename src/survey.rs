@@ -37,6 +37,33 @@ pub struct FolderStat {
     pub uidvalidity: Option<u64>,
 }
 
+/// A folder of which the source lists messages that it did not deliver.
+#[derive(Debug, Default, Serialize, Clone, PartialEq, Eq)]
+pub struct Undelivered {
+    pub folder: String,
+    #[serde(skip)]
+    pub(crate) id: i64,
+    pub uids: Vec<u64>,
+}
+
+impl Survey {
+    /// An error naming every folder and uid the source lists and did not deliver.
+    pub fn whole(&self) -> Result<()> {
+        if self.undelivered.is_empty() {
+            return Ok(());
+        }
+        let folders: Vec<String> = self
+            .undelivered
+            .iter()
+            .map(|u| format!("{} (uid {})", u.folder, imap::client::uid_set(&u.uids)))
+            .collect();
+        Err(Error::Source(format!(
+            "the source lists messages that it does not deliver, so these folders are unfinished and nothing is proven of them: {}; run again, or leave the folder out in the job",
+            folders.join(", ")
+        )))
+    }
+}
+
 #[derive(Debug, Default, Serialize, Clone, PartialEq, Eq)]
 pub struct Totals {
     pub messages: u64,
@@ -70,6 +97,8 @@ pub struct Survey {
     pub transfer: Option<Transfer>,
     /// The inventory file the facts were kept in; none when the job names no path and they were not kept.
     pub inventory: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undelivered: Vec<Undelivered>,
     pub notes: Vec<String>,
 }
 
@@ -111,6 +140,14 @@ pub(crate) fn identity(s: &Source) -> String {
 
 /// The same with the connection's patience set by the caller (a test waits milliseconds, not seconds).
 pub fn run_with(job: &Job, opts: imap::Options) -> Result<Survey> {
+    let survey = run_kept(job, opts)?;
+    survey.whole()?;
+    Ok(survey)
+}
+
+/// The same, but a folder the source did not deliver whole is no error here: the survey says it in
+/// `undelivered`, and the caller must end with [`Survey::whole`].
+pub(crate) fn run_kept(job: &Job, opts: imap::Options) -> Result<Survey> {
     let mut store = Store::open(job.inventory.path.as_deref(), &identity(&job.source))?;
     let (mut survey, visited) = match job.source.kind {
         SourceKind::Imap => survey_imap(&job.source, &mut store, opts)?,
@@ -343,7 +380,7 @@ fn survey_imap(
     let result = imap_folders(&mut conn, source, store);
     let traffic = conn.traffic();
     conn.logout();
-    let (visited, all_mail) = result?;
+    let (visited, all_mail, undelivered) = result?;
     // a folder that is gone at the source holds what a folder read to the end holds
     for id in store.folders_except(&visited)? {
         store.finish_folder(id)?;
@@ -358,6 +395,7 @@ fn survey_imap(
         transfer: Some(transfer(traffic, started)),
         inventory: None,
         notes: Vec::new(),
+        undelivered,
     };
     if all_mail {
         survey.notes.push(
@@ -440,7 +478,7 @@ fn complete_listing(conn: &mut Connection, name: &str, uidvalidity: u64) -> Resu
         if now.uidvalidity != uidvalidity {
             break;
         }
-        let uids = conn.search_all()?;
+        let uids = conn.search_all(now.exists)?;
         if uids.len() as u64 == now.exists {
             return Ok(uids);
         }
@@ -450,16 +488,75 @@ fn complete_listing(conn: &mut Connection, name: &str, uidvalidity: u64) -> Resu
     ))
 }
 
+/// How often a message the folder lists and did not deliver is asked for by its uid.
+const ASKS: usize = 2;
+
+/// Holds `held` against the uids the open folder lists and asks by uid for those it lacks; `add` gets what
+/// comes. Returns the folder's own list and the uids it lists and never delivered.
+pub(crate) fn whole_folder(
+    conn: &mut Connection,
+    name: &str,
+    uidvalidity: u64,
+    mut held: HashSet<u64>,
+    add: &mut dyn FnMut(Vec<imap::client::Msg>) -> Result<()>,
+) -> Result<(HashSet<u64>, Vec<u64>)> {
+    let mut listed = complete_listing(conn, name, uidvalidity)?;
+    for ask in 0.. {
+        let mut missing: Vec<u64> = listed.difference(&held).copied().collect();
+        missing.sort_unstable();
+        if missing.is_empty() || ask == ASKS {
+            return Ok((listed, missing));
+        }
+        for part in missing.chunks(500) {
+            let mut got = conn.inventory_of(&imap::client::uid_set(part))?;
+            // an answer nobody asked for (new flags of another message) is not the message
+            got.retain(|m| m.internal_date.is_some() && part.binary_search(&m.uid).is_ok());
+            got.sort_by_key(|m| m.uid);
+            held.extend(got.iter().map(|m| m.uid));
+            add(got)?;
+        }
+        // one removed meanwhile is not missing
+        listed = complete_listing(conn, name, uidvalidity)?;
+    }
+    unreachable!("the loop returns")
+}
+
+fn records(chunk: Vec<imap::client::Msg>, sent_folder: bool) -> Vec<Rec> {
+    chunk
+        .into_iter()
+        .map(|m| {
+            let labels: Vec<String> = m.labels.iter().map(|l| utf7::decode(l)).collect();
+            Rec {
+                uid: m.uid,
+                size: m.size,
+                received: m
+                    .internal_date
+                    .as_deref()
+                    .and_then(dates::parse_internaldate),
+                seen: m.seen(),
+                flags: m.flags.join(" "),
+                gm_msgid: m.gm_msgid,
+                thread: m.thread,
+                sent: written_by_owner(sent_folder, &labels),
+                labels,
+                header: m.header,
+                jmap: None,
+            }
+        })
+        .collect()
+}
+
 /// Reads every folder of the plan into the inventory, continuing where an earlier run stopped.
 /// Returns the folder ids this pass visited and whether Gmail's All Mail enumeration was used.
 fn imap_folders(
     conn: &mut Connection,
     source: &Source,
     store: &mut Store,
-) -> Result<(Vec<i64>, bool)> {
+) -> Result<(Vec<i64>, bool, Vec<Undelivered>)> {
     let plan = plan_imap(conn, source)?;
     let all_mail = plan.all_mail;
     let mut visited = Vec::new();
+    let mut undelivered = Vec::new();
     for Planned {
         folder: f,
         why_not,
@@ -506,39 +603,30 @@ fn imap_folders(
             store.refresh(state.id, &all)
         })?;
         conn.inventory(selected.exists, state.last_uid, &mut |chunk| {
-            let recs: Vec<Rec> = chunk
-                .into_iter()
-                .map(|m| {
-                    let labels: Vec<String> = m.labels.iter().map(|l| utf7::decode(l)).collect();
-                    Rec {
-                        uid: m.uid,
-                        size: m.size,
-                        received: m
-                            .internal_date
-                            .as_deref()
-                            .and_then(dates::parse_internaldate),
-                        seen: m.seen(),
-                        flags: m.flags.join(" "),
-                        gm_msgid: m.gm_msgid,
-                        thread: m.thread,
-                        sent: written_by_owner(info.sent, &labels),
-                        labels,
-                        header: m.header,
-                        jmap: None,
-                    }
-                })
-                .collect();
-            store.add_chunk(state.id, &recs)
+            store.add_chunk(state.id, &records(chunk, info.sent))
         })?;
-        // more rows than the folder holds: some were removed at the source
-        if store.count(state.id)? > selected.exists {
-            let present = complete_listing(conn, &f.name, selected.uidvalidity)?;
-            store.keep_uids(state.id, &present)?;
+        // the source's own list against what is held: counts alone can agree while one message was left out
+        // of an answer, also by an earlier run, and another has been removed since
+        let (listed, missing) = whole_folder(
+            conn,
+            &f.name,
+            selected.uidvalidity,
+            store.uids(state.id)?,
+            &mut |chunk| store.add_chunk(state.id, &records(chunk, info.sent)),
+        )?;
+        store.keep_uids(state.id, &listed)?;
+        if !missing.is_empty() {
+            undelivered.push(Undelivered {
+                folder: utf7::decode(&f.name),
+                id: state.id,
+                uids: missing,
+            });
+            continue;
         }
         store.set_modseq(state.id, selected.modseq)?;
         store.finish_folder(state.id)?;
     }
-    Ok((visited, all_mail))
+    Ok((visited, all_mail, undelivered))
 }
 
 pub fn walk_tree(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
@@ -631,6 +719,7 @@ fn survey_takeout(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64
             transfer: None,
             inventory: None,
             notes,
+            undelivered: Vec::new(),
         },
         visited,
     ))
@@ -664,6 +753,7 @@ fn survey_jmap(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64>)>
             transfer: None,
             inventory: None,
             notes,
+            undelivered: Vec::new(),
         },
         visited,
     ))
@@ -723,6 +813,7 @@ fn survey_maildir(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64
             transfer: None,
             inventory: None,
             notes,
+            undelivered: Vec::new(),
         },
         visited,
     ))
