@@ -99,6 +99,8 @@ pub struct Survey {
     pub inventory: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undelivered: Vec<Undelivered>,
+    #[serde(skip)]
+    pub(crate) hidden: Vec<String>,
     pub notes: Vec<String>,
 }
 
@@ -380,7 +382,7 @@ fn survey_imap(
     let result = imap_folders(&mut conn, source, store);
     let traffic = conn.traffic();
     conn.logout();
-    let (visited, all_mail, undelivered) = result?;
+    let (visited, all_mail, undelivered, hidden) = result?;
     // a folder that is gone at the source holds what a folder read to the end holds
     for id in store.folders_except(&visited)? {
         store.finish_folder(id)?;
@@ -396,7 +398,9 @@ fn survey_imap(
         inventory: None,
         notes: Vec::new(),
         undelivered,
+        hidden,
     };
+    survey.notes.extend(survey.hidden.iter().cloned());
     if all_mail {
         survey.notes.push(
             "Gmail: one message under several labels is read once, through All Mail, and filed under every label it has; label folders show membership only"
@@ -420,6 +424,8 @@ pub struct Plan {
     pub folders: Vec<Planned>,
     /// Gmail: every message is read once, through All Mail, and its labels are kept.
     pub all_mail: bool,
+    /// Gmail: a line for each of Spam and Trash that IMAP is not shown.
+    pub hidden: Vec<String>,
 }
 
 pub struct Planned {
@@ -448,6 +454,27 @@ pub fn plan_imap(conn: &mut Connection, source: &Source) -> Result<Plan> {
         && listed
             .iter()
             .any(|f| f.selectable() && f.role == Some(Role::All));
+    // without All Mail every label would be read as a folder, and labelled mail would arrive once per label
+    if conn.is_gmail() && !all_mail {
+        return Err(Error::Refused(
+            "Gmail does not show All Mail to IMAP: in the Gmail settings, under Labels, set \"Show in IMAP\" for All Mail, and run again"
+                .into(),
+        ));
+    }
+    let hidden = [(Role::Junk, "Spam"), (Role::Trash, "Trash")]
+        .into_iter()
+        .filter(|(role, _)| {
+            conn.is_gmail()
+                && !listed
+                    .iter()
+                    .any(|f| f.selectable() && f.role == Some(*role))
+        })
+        .map(|(_, name)| {
+            format!(
+                "Gmail does not show {name} to IMAP: what is in it is not read (Settings, Labels, \"Show in IMAP\")"
+            )
+        })
+        .collect();
     let mut folders = Vec::new();
     for f in listed.into_iter().filter(|f| f.selectable()) {
         let mut why_not = filters.verdict(&f.name, f.role);
@@ -464,7 +491,11 @@ pub fn plan_imap(conn: &mut Connection, source: &Source) -> Result<Plan> {
             label,
         });
     }
-    Ok(Plan { folders, all_mail })
+    Ok(Plan {
+        folders,
+        all_mail,
+        hidden,
+    })
 }
 
 /// How often a folder that changes while it is listed is listed again.
@@ -552,7 +583,7 @@ fn imap_folders(
     conn: &mut Connection,
     source: &Source,
     store: &mut Store,
-) -> Result<(Vec<i64>, bool, Vec<Undelivered>)> {
+) -> Result<(Vec<i64>, bool, Vec<Undelivered>, Vec<String>)> {
     let plan = plan_imap(conn, source)?;
     let all_mail = plan.all_mail;
     let mut visited = Vec::new();
@@ -626,7 +657,7 @@ fn imap_folders(
         store.set_modseq(state.id, selected.modseq)?;
         store.finish_folder(state.id)?;
     }
-    Ok((visited, all_mail, undelivered))
+    Ok((visited, all_mail, undelivered, plan.hidden))
 }
 
 pub fn walk_tree(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
@@ -720,6 +751,7 @@ fn survey_takeout(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64
             inventory: None,
             notes,
             undelivered: Vec::new(),
+            hidden: Vec::new(),
         },
         visited,
     ))
@@ -754,6 +786,7 @@ fn survey_jmap(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64>)>
             inventory: None,
             notes,
             undelivered: Vec::new(),
+            hidden: Vec::new(),
         },
         visited,
     ))
@@ -814,6 +847,7 @@ fn survey_maildir(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64
             inventory: None,
             notes,
             undelivered: Vec::new(),
+            hidden: Vec::new(),
         },
         visited,
     ))

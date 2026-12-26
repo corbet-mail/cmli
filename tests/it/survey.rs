@@ -539,3 +539,39 @@ fn a_large_folder_is_listed_in_uid_ranges() {
     survey::run_with(&job, opts).unwrap();
     assert_eq!(held(&path), [1, 3, 4]);
 }
+
+#[test]
+fn gmail_without_all_mail_is_refused_and_hidden_spam_and_trash_are_named() {
+    let dir = TempDir::new("hidden");
+    let mut state = gmail_state();
+    let all = state.folders.clone();
+    state
+        .folders
+        .retain(|f| !f.attrs.iter().any(|a| a == "\\All"));
+    let fake = Fake::start(state);
+    let job = imap_job(&dir, &fake.url(), "", "");
+    let err = survey::run_with(&job, quick()).unwrap_err().to_string();
+    assert!(
+        err.contains("Show in IMAP") && err.contains("All Mail"),
+        "{err}"
+    );
+    assert!(!fake.verbs().iter().any(|v| v == "FETCH"), "{err}");
+
+    fake.state.lock().unwrap().folders = all;
+    let s = survey::run_with(&job, quick()).unwrap();
+    assert!(
+        !s.notes.iter().any(|n| n.contains("not read")),
+        "{:?}",
+        s.notes
+    );
+    fake.state
+        .lock()
+        .unwrap()
+        .folders
+        .retain(|f| !f.attrs.iter().any(|a| a == "\\Junk" || a == "\\Trash"));
+    let s = survey::run_with(&job, quick()).unwrap();
+    for name in ["Spam", "Trash"] {
+        let line = format!("does not show {name} to IMAP");
+        assert!(s.notes.iter().any(|n| n.contains(&line)), "{:?}", s.notes);
+    }
+}

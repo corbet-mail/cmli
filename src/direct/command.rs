@@ -98,7 +98,7 @@ pub fn run(
             work.set_aside
         );
     }
-    for warning in warnings {
+    for warning in warnings.iter().chain(&surveyed.hidden) {
         let _ = writeln!(out, "note: {warning}");
     }
     if dry_run {

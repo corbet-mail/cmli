@@ -80,7 +80,7 @@ What is never done:
 
 | Kind | Reads | Notes |
 |---|---|---|
-| `imap` | Any IMAP server | Gmail is recognised by its `X-GM-EXT-1` extension: every message is read once through All Mail and its labels are kept, not one copy per label. |
+| `imap` | Any IMAP server | Gmail is recognised by its `X-GM-EXT-1` extension: every message is read once through All Mail and its labels are kept, not one copy per label. All Mail must be shown to IMAP (Settings, Labels, "Show in IMAP"), else nothing is read; Spam or Trash that are not shown are named as not read. |
 | `takeout` | A Google Takeout tree, or any tree of `.mbox` files | Labels come from `X-Gmail-Labels`. |
 | `maildir` | A local Maildir++ tree | |
 | `jmap` | An account of a JMAP server: mail that is at the target already | Read to be sorted in place (`sort`, then `place`). |
