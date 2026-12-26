@@ -333,8 +333,6 @@ fn run_verify_and_empty_killed_at_random_points_lose_nothing_and_double_nothing(
     let number = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
     let seeds: Vec<u64> = match number("CMLI_KILL_SEED") {
         Some(seed) => vec![seed],
-        // the fake servers' listeners live as long as the test program: more than about 500 points go in
-        // several calls, from `CMLI_KILL_FROM` on
         None => {
             let from = number("CMLI_KILL_FROM").unwrap_or(1);
             (from..from + number("CMLI_KILLS").unwrap_or(300)).collect()

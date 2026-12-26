@@ -1062,7 +1062,6 @@ fn odd_message_ids() {
 }
 
 /// A target that only keeps ids, digests and sizes, for runs with very many or very large messages.
-#[derive(Default)]
 pub(crate) struct Light {
     /// blob -> (digest, size)
     uploads: BTreeMap<String, (String, u64)>,
@@ -1070,15 +1069,30 @@ pub(crate) struct Light {
     pub(crate) emails: Vec<(String, String, String, String, u64, Value)>,
     /// Called before a request is carried out; `false` loses the request.
     pub(crate) tick: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    port: u16,
+}
+
+/// Nobody holds it any more: its listener wakes up and ends.
+impl Drop for Light {
+    fn drop(&mut self) {
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+    }
 }
 
 pub(crate) fn light() -> (String, Arc<Mutex<Light>>) {
     use base64::Engine as _;
     use sha2::{Digest, Sha256};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let held: Arc<Mutex<Light>> = Arc::default();
-    let shared = held.clone();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("http://127.0.0.1:{port}");
+    let held = Arc::new(Mutex::new(Light {
+        uploads: BTreeMap::new(),
+        emails: Vec::new(),
+        tick: None,
+        port,
+    }));
+    // whoever asked for the target holds it, its threads do not
+    let shared = Arc::downgrade(&held);
     let base = url.clone();
     let answer = move |first: &str, body: &[u8]| -> Value {
         if first.starts_with("GET") {
@@ -1086,7 +1100,10 @@ pub(crate) fn light() -> (String, Arc<Mutex<Light>>) {
                 "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 1000, "maxObjectsInSet": 500, "maxCallsInRequest": 16, "maxSizeRequest": 10000000, "maxSizeUpload": 60000000, "maxConcurrentUpload": 4}, "urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:blob": {}},
                 "accounts": {"a": {"name": "me", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {"urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:blob": {}}}}});
         }
-        let mut l = shared.lock().unwrap();
+        let Some(held) = shared.upgrade() else {
+            return Value::Null;
+        };
+        let mut l = held.lock().unwrap();
         if first.contains("/upload/") {
             let d = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(body));
             let id = format!("up{}", l.uploads.len());
@@ -1160,9 +1177,12 @@ pub(crate) fn light() -> (String, Arc<Mutex<Light>>) {
         json!({"methodResponses": [[method, result, q["methodCalls"][0][2]]], "sessionState": "s"})
     };
     let answer = Arc::new(answer);
-    let ticked = held.clone();
+    let ticked = Arc::downgrade(&held);
     std::thread::spawn(move || {
         for client in listener.incoming().flatten() {
+            if ticked.strong_count() == 0 {
+                return;
+            }
             let answer = answer.clone();
             let ticked = ticked.clone();
             std::thread::spawn(move || {
@@ -1191,7 +1211,10 @@ pub(crate) fn light() -> (String, Arc<Mutex<Light>>) {
                     if r.read_exact(&mut body).is_err() {
                         return;
                     }
-                    let tick = ticked.lock().unwrap().tick.clone();
+                    let Some(tick) = ticked.upgrade().map(|l| l.lock().unwrap().tick.clone())
+                    else {
+                        return;
+                    };
                     if first.starts_with("POST") && tick.is_some_and(|t| !t()) {
                         return;
                     }

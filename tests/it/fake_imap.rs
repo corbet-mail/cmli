@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -169,6 +170,15 @@ pub fn renumber(state: &mut State, folder: &str) {
 pub struct Fake {
     pub addr: SocketAddr,
     pub state: Arc<Mutex<State>>,
+    gone: Arc<AtomicBool>,
+}
+
+/// The listener goes with its server: a test program with hundreds of them runs out of open files otherwise.
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+    }
 }
 
 impl Fake {
@@ -177,13 +187,18 @@ impl Fake {
         let addr = listener.local_addr().expect("local address");
         let state = Arc::new(Mutex::new(state));
         let shared = Arc::clone(&state);
+        let gone = Arc::new(AtomicBool::new(false));
+        let ended = gone.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                if ended.load(Ordering::SeqCst) {
+                    return;
+                }
                 let shared = Arc::clone(&shared);
                 std::thread::spawn(move || serve(stream, shared));
             }
         });
-        Fake { addr, state }
+        Fake { addr, state, gone }
     }
 
     pub fn url(&self) -> String {
