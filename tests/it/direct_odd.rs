@@ -1150,6 +1150,8 @@ pub(crate) fn light() -> (String, Arc<Mutex<Light>>) {
             let answer = answer.clone();
             let ticked = ticked.clone();
             std::thread::spawn(move || {
+                // without this each answer waits for the client's delayed acknowledgement
+                let _ = client.set_nodelay(true);
                 let mut r = BufReader::new(client.try_clone().unwrap());
                 let mut out = client;
                 loop {
@@ -1203,8 +1205,13 @@ fn measured(job: &std::path::Path, command: &str) -> (i32, u64, Duration, String
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut most = 0;
+    let (mut most, mut written) = (0, 0);
     loop {
+        if let Ok(io) = std::fs::read_to_string(format!("/proc/{}/io", child.id()))
+            && let Some(n) = io.lines().find_map(|l| l.strip_prefix("wchar: "))
+        {
+            written = n.parse::<u64>().unwrap_or(written);
+        }
         if let Ok(s) = std::fs::read_to_string(format!("/proc/{}/status", child.id()))
             && let Some(kb) = s
                 .lines()
@@ -1216,6 +1223,7 @@ fn measured(job: &std::path::Path, command: &str) -> (i32, u64, Duration, String
         if let Some(s) = child.try_wait().unwrap() {
             let mut e = String::new();
             child.stderr.take().unwrap().read_to_string(&mut e).unwrap();
+            println!(" {command}: {} MiB written (files and sockets)", written >> 20);
             return (s.code().unwrap_or(-1), most, begun.elapsed(), e);
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1232,29 +1240,60 @@ fn light_job(dir: &TempDir, fake: &Fake, url: &str) -> PathBuf {
         fake.url(), o.display(), n.display(), dir.path().join("i.sqlite").display(), table.display()))
 }
 
-/// Memory and time with very many small messages (CMLI_PROBE_MANY, default 20000).
+/// Time, memory and bytes written with very many small messages (CMLI_PROBE_MANY, default 20000), from a source
+/// with a daily allowance (CMLI_PROBE_DAYS of them bring everything, default 3): the run stops at it and goes
+/// on the next day.
 #[test]
 #[ignore = "a measurement"]
 fn very_many_messages() {
-    let n: u64 = std::env::var("CMLI_PROBE_MANY")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(20_000);
-    let fake = Fake::start(state(vec![folder("INBOX", &[], some(n, "m"))]));
+    let number = |name: &str, or: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(or)
+    };
+    let n = number("CMLI_PROBE_MANY", 20_000);
+    let days = number("CMLI_PROBE_DAYS", 3);
+    let mut all = some(n, "m");
+    let bytes: u64 = all.iter().map(|m| m.raw.len() as u64).sum();
+    // folders of a thousand: the fake source looks a folder through for every batch
+    let mut folders = Vec::new();
+    for i in 0..n.div_ceil(1000) {
+        let rest = all.split_off(all.len().min(1000));
+        folders.push(folder(&format!("f{i:04}"), &[], all));
+        all = rest;
+    }
+    let fake = Fake::start(state(folders));
+    let allowance = bytes / days + 1;
+    fake.state.lock().unwrap().daily_budget = Some(allowance);
     let (url, held) = light();
     let dir = TempDir::new("many");
     let job = light_job(&dir, &fake, &url);
-    for (what, c) in [
-        ("first run", "run"),
-        ("a run with nothing new", "run"),
-        ("verify", "verify"),
-    ] {
-        let (code, mib, took, e) = measured(&job, c);
-        println!(
-            " {n} messages, {what}: exit {code}, {mib} MiB at most, {took:.1?}, {} at the target {e}",
-            held.lock().unwrap().emails.len()
-        );
+    let mut day = 0;
+    loop {
+        day += 1;
+        fake.state.lock().unwrap().served_today = 0;
+        let (code, mib, took, e) = measured(&job, "run");
+        let there = held.lock().unwrap().emails.len();
+        println!(" day {day}: run exit {code}, {mib} MiB at most, {took:.1?}, {there} at the target {e}");
+        if code != 75 {
+            assert_eq!(code, 0, "{e}");
+            break;
+        }
+        assert!(day <= days + 1, "it does not get on");
     }
+    assert_eq!(held.lock().unwrap().emails.len() as u64, n);
+    for (what, c) in [("a run with nothing new", "run"), ("verify", "verify")] {
+        let (code, mib, took, e) = measured(&job, c);
+        assert_eq!(code, 0, "{e}");
+        println!(" {what}: {mib} MiB at most, {took:.1?}");
+    }
+    assert_eq!(held.lock().unwrap().emails.len() as u64, n);
+    let inventory = std::fs::metadata(dir.path().join("i.sqlite")).unwrap().len();
+    println!(
+        " {n} messages, {bytes} bytes of mail, inventory {} MiB",
+        inventory >> 20
+    );
 }
 
 /// Memory with large messages: 60 of 25 MiB, then 6 of 49 MiB.

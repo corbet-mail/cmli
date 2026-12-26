@@ -80,6 +80,10 @@ pub struct State {
     pub renumber_at_body: Option<(u32, String)>,
     /// Answer `UID FETCH` with this refusal (code, text) from the n-th one on.
     pub refuse_body_from: Option<(u32, String, String)>,
+    /// A provider's daily allowance of message bytes: once it is used up, bodies are refused until a test
+    /// sets `served_today` back to 0 (the next day).
+    pub daily_budget: Option<u64>,
+    pub served_today: u64,
     pub uid_fetches: u32,
     /// The text of every FETCH command, to prove what a run asked for.
     pub fetch_log: Vec<String>,
@@ -657,6 +661,13 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                             say!(out, "{tag} NO [{code}] {text}\r\n");
                             continue;
                         }
+                        if st.daily_budget.is_some_and(|b| st.served_today >= b) && args.contains("BODY") {
+                            say!(
+                                out,
+                                "{tag} NO [OVERQUOTA] Account exceeded command or bandwidth limits. (Failure)\r\n"
+                            );
+                            continue;
+                        }
                         if st.mail_on_listing
                             && set.ends_with(":*")
                             && name == with_attr(&st, "\\All")
@@ -724,6 +735,7 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                                     m.internal_date,
                                     m.raw.len()
                                 );
+                                st.served_today += m.raw.len() as u64;
                                 if out.write_all(&m.raw).is_err() {
                                     return;
                                 }
