@@ -519,3 +519,116 @@ fn empty_takes_nothing_without_a_receipt_of_a_check_that_passed() {
     assert!(said.contains("total to remove: 6"), "{said}");
     assert_eq!(held(&case, ALL), all - 6, "{said}");
 }
+
+/// Two messages with the same bytes and two Google ids, and one of their two copies gone at the target: only
+/// one of them may leave the source, and the other never by the copy that now stands for the first.
+#[test]
+fn two_identical_messages_and_one_copy_never_both_leave_the_source() {
+    let Some(tools) = stalwart::server_tools("receipt_twins") else {
+        return;
+    };
+    let mut state = gmail_account();
+    let mut twin = all_mail(&mut state)[4].clone();
+    (twin.uid, twin.gm_msgid) = (40, 9_000_040);
+    all_mail(&mut state).push(twin);
+    let case = Case::new(&tools, state, "");
+    case.done("run");
+    case.done("verify");
+    assert_eq!((case.at_target(), case.listed().len()), (8, 8));
+
+    case.lose("bank");
+    case.excepts("1: not at the target");
+    assert_eq!(case.listed().len(), 7);
+    let before = held(&case, ALL);
+    let (status, said) = empty(&case);
+    assert_eq!(status, 0, "{said}");
+    let twins = |case: &Case| {
+        case.fake
+            .folder(ALL)
+            .messages
+            .iter()
+            .filter(|m| m.gm_msgid == 9_000_040 || m.uid == 5)
+            .count()
+    };
+    assert_eq!(held(&case, ALL), before - 7, "{said}");
+    assert_eq!(twins(&case), 1, "one of the two stays");
+
+    // the one copy stands for the message that left: the one that stayed cannot use it
+    case.refused("1 messages brought earlier are no longer at the target");
+    let (status, said) = empty(&case);
+    assert_ne!(status, 0, "{said}");
+    assert_eq!(twins(&case), 1, "{said}");
+
+    // brought again, both have their copy
+    case.done("run");
+    assert_eq!(case.at_target(), 8);
+    case.done("verify");
+    assert_eq!(case.listed().len(), 1);
+}
+
+/// The inventory and the journal together lost, or put back from before mail left: `empty` asks the target for
+/// every portion anyway, and no new check can hand one copy to two messages of the source.
+#[test]
+fn old_or_lost_inventory_and_journal_lose_nothing() {
+    let Some(tools) = stalwart::server_tools("receipt_both_old") else {
+        return;
+    };
+    let mut state = gmail_account();
+    let mut twin = all_mail(&mut state)[4].clone();
+    (twin.uid, twin.gm_msgid) = (40, 9_000_040);
+    all_mail(&mut state).push(twin);
+    let case = Case::new(&tools, state, "");
+    case.done("run");
+    case.done("verify");
+    let file = |name: &str| case.dir.path().join(name);
+    let kept = ["inventory.sqlite", "inventory.sqlite.receipt.json"]
+        .map(|name| (name, std::fs::read(file(name)).unwrap()));
+    let put_back = || {
+        for (name, bytes) in &kept {
+            std::fs::write(file(name), bytes).unwrap();
+        }
+        let _ = std::fs::remove_file(file("inventory.sqlite.receipt.json.journal"));
+    };
+    // one of the two copies of the bank's message goes, so only one of the two may ever leave
+    case.lose("bank");
+    let whole = |when: &str| {
+        let left = case
+            .fake
+            .folder(ALL)
+            .messages
+            .iter()
+            .filter(|m| m.gm_msgid == 9_000_040 || m.uid == 5)
+            .count();
+        assert!(left >= 1, "{when}: both left the source with one copy here");
+    };
+
+    // the receipt from before the loss
+    let (_, said) = empty(&case);
+    whole(&said);
+
+    // both lost: nothing is known to have arrived, so nothing is listed
+    for name in [
+        "inventory.sqlite",
+        "inventory.sqlite.receipt.json",
+        "inventory.sqlite.receipt.json.journal",
+    ] {
+        let _ = std::fs::remove_file(file(name));
+    }
+    let (_, said) = case.cmli("verify");
+    assert!(
+        case.receipt().is_none_or(|r| r.total() == 0),
+        "nothing is on record: {said}"
+    );
+    let (_, said) = empty(&case);
+    whole(&said);
+
+    // both as they were before anything left
+    put_back();
+    let (_, said) = empty(&case);
+    whole(&said);
+    put_back();
+    let (_, said) = case.cmli("verify");
+    whole(&said);
+    let (_, said) = empty(&case);
+    whole(&said);
+}
