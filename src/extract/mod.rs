@@ -599,6 +599,7 @@ pub fn note_bad_dirs(sink: &mut Sink, root: &Path, bad: &[PathBuf]) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn the_output_never_leaves_its_directory_and_its_own_names_are_reserved() {
         let base = std::env::temp_dir().join(format!("cmli-sink-{}", std::process::id()));

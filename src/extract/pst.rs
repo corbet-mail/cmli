@@ -16,10 +16,10 @@
 //! `AnsiAttachment::read`), which need the concrete message type, so messages are opened with
 //! `UnicodeMessage::read` / `AnsiMessage::read` through a small private trait ([`Kind`]) and the
 //! folder walk is written once. An attachment that cannot be read is never written as an empty
-//! file: a `text/plain` part says so instead, and the caller names it in the report. An embedded
-//! message attachment is rebuilt with this same rebuild and attached as `message/rfc822`; its own
-//! attachments cannot be reached from `Rc<dyn Message>` (no downcast), so they are named in it as
-//! not contained.
+//! file: a `text/plain` part says so instead, and the caller names it in the report. A message
+//! inside a message is not opened, because outlook-pst 1.2.0 locks the file twice there and waits
+//! for ever; it is named instead. (A file damaged so that only the attachment itself, not the
+//! attachment table, says it is a message would still make the run hang; nothing is lost by that.)
 //!
 //! Nothing from a property value can inject a header: every header value loses all control
 //! characters, non-ASCII text becomes an encoded word (RFC 2047), and a display name with special
@@ -1815,7 +1815,7 @@ fn format_segment(segment: &str, in_list: bool) -> String {
         }
         return format!("{} {addr}", encoded_word(&display));
     }
-    if segment.contains('@') && segment.is_ascii() && !segment.contains(['"', ' ']) {
+    if segment.is_ascii() && is_bare_address(segment) {
         return segment.to_owned();
     }
     // A name without an address. Beside other people it is always quoted, so that a reader does
@@ -1891,6 +1891,22 @@ fn split_mailboxes(value: &str) -> Vec<String> {
         out.push(current);
     }
     out
+}
+
+/// An `@` outside quotes and no space outside them: `a@example.org`, `"first last"@example.org`.
+fn is_bare_address(text: &str) -> bool {
+    let (mut quoted, mut escaped, mut at) = (false, false, false);
+    for c in text.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ' ' if !quoted => return false,
+            '@' if !quoted => at = true,
+            _ => {}
+        }
+    }
+    at
 }
 
 fn needs_quoting(display: &str) -> bool {
@@ -2175,6 +2191,16 @@ mod tests {
                 "{m}"
             );
             assert!(m.contains(base64_block(&bytes).trim()), "{m}");
+        }
+    }
+
+    #[test]
+    fn an_address_with_a_quoted_local_part_stays_as_it_is() {
+        for list in [
+            "\"first last\"@example.org",
+            "\"first last\"@example.org, \"Anna a@example.net\"",
+        ] {
+            assert_eq!(header_value(list, true), list);
         }
     }
 
