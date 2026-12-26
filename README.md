@@ -23,6 +23,59 @@ around it that makes a mailbox move safe to run once and safe to repeat:
 | `place` | Carries the outcomes of `sort` out on a JMAP account: creates the folders, moves the messages, keeps a journal, can undo. Changes nothing without the confirmation phrase it prints. | available |
 | `empty` | Removes from an IMAP source (Gmail included) exactly the messages the receipt proves are in the target. Never part of any default flow; changes nothing unless given the confirmation phrase it prints. | available |
 
+## Moving one mailbox, step by step
+
+The names are made up: an old mailbox `person@example.org`, a new account `person` on your own server, a job
+file `job.toml` with a `[sorting]` table (both described below).
+
+```
+cmli survey --job job.toml            # read headers and sizes; nothing changes anywhere
+cmli report --job job.toml            # who writes, to which addresses, how much
+cmli sort   --job job.toml            # where the table would put each message
+cmli run    --job job.toml --dry-run  # what would arrive in which account and folder, and the limits
+cmli run    --job job.toml --limit 50 # a first try: the 50 oldest, the same 50 every time
+cmli run    --job job.toml            # all of it; run it again whenever it stops or new mail has come
+cmli verify --job job.toml            # ask the target for everything, write the receipt
+cmli empty  --job job.toml --mode trash --limit 1   # shows the plan and a phrase, changes nothing
+cmli empty  --job job.toml --mode trash --limit 1 --confirm "..."   # the phrase it printed
+cmli empty  --job job.toml --mode trash --confirm "..."
+```
+
+A run that the old provider stops for the day (Gmail allows about 2,500 MB of download a day) ends with status
+75; the same command the next day goes on.
+
+`verify` tells every message the source lists apart, and the numbers add up:
+
+```
+the source lists 1204: 1197 proven, 7 stay at the source
+  1: arrived before 1970 at the source, a date the target does not keep
+  1: larger than the target takes
+  2: left at the source by the table
+  1: no arrival date at the source
+  2: only in the trash or spam folder, which empties itself
+```
+
+The other reasons it can name: not at the target; not delivered by the source, though it lists them; refused by
+the target (with the target's word); arrived otherwise than they were sent; delivered with less than the size
+the source lists; keywords changed at the source since they were brought over (run again); waiting in review;
+in a folder the job leaves out, deleted, or no longer at the source. None of these is in the receipt, so `empty`
+never touches them, and it prints the same list. One message the source never delivers therefore holds nothing
+else up. What does stop `verify`: a message that was brought, has left the source and is no longer at the
+target, or a journal of `empty` that is missing.
+
+To sort mail that is at the target already, `cmli place --job account.toml` shows a plan and a phrase,
+`--confirm "..."` carries it out, and `--undo <journal>` shows the way back.
+
+What is never done:
+
+* a message leaves the source only by `empty`, only with a typed phrase, and only when the target was asked for
+  its copy, with that content, right before;
+* at Gmail nothing is removed for good: only moved to the Trash;
+* mail at the target that somebody else put there is never removed or changed. The one thing `run` removes is a
+  copy it made itself with a wrong date, after the right copy is proven;
+* what the table leaves or holds for review is not downloaded;
+* no message is dated with the day of the import: without an arrival date it stays where it is.
+
 ## Sources
 
 | Kind | Reads | Notes |
@@ -410,8 +463,15 @@ and then imports each kept message straight into the account and folder the tabl
 `Email/import`, through the `cmll` library). Nothing is written at the source, which is read with `BODY.PEEK`
 from folders opened read-only.
 
-* A message is proven when the server's SHA-256 of what arrived equals that of the bytes read. It is recorded
-  by its blob id, which stays when it is moved or joins a conversation.
+* A message is proven when the server's SHA-256 of what arrived equals that of the bytes read, and it has the
+  source's arrival date and the keywords sent. It is recorded by its blob id, which stays when it is moved or
+  joins a conversation. Missing keywords are set; a wrongly dated copy is brought once more.
+* A message without an arrival date stays at the source. One from before 1970 that the target dates
+  otherwise stays too. A delivery shorter than the listed size arrives as delivered and stays at the source.
+  `run` counts each of these.
+* Two messages with the same bytes are two messages and need two copies. A new one never takes over the proof
+  of one that left: only Gmail's message id, or a renumbered folder, carries a proof on. So mail moved or
+  renamed between runs at a source other than Gmail arrives a second time.
 * The same command goes on where it was stopped, at any step. An upload or import whose answer was lost is
   looked up by content among what the account names as changed, so nothing arrives twice. A provider's limit
   at the source ends the run with status 75.
@@ -421,8 +481,11 @@ from folders opened read-only.
 * A message the table now sends elsewhere is not moved by `run`; it says how many, and `place` moves them.
 * A message larger than the target takes stays at the source and is counted.
 
+`run --limit N` brings at most the N oldest messages (by arrival date), the same ones every time; a run without
+the limit goes on after them.
+
 `run --dry-run` surveys and sorts, then shows per account what is still to bring: messages, bytes, the largest
-one, folders there and to be made against the account's limit. It writes nothing to the target. A sorted run
+one, how many go into which folder, folders there and to be made against the account's limit. It writes nothing to the target. A sorted run
 reads an IMAP source; Takeout and Maildir sources are not supported by it yet.
 
 ## What `run` does and does not do
@@ -479,14 +542,15 @@ verification needs a target with an ordinary certificate.
 
 `verify` on a job with a `[sorting]` table surveys and sorts again, then asks every target account anew; what
 the import remembers is not enough. A message is listed in the receipt only when the target holds its content
-now, one copy for each source message, in the folder the table names (another folder is reported and does not
-block; only in trash or spam blocks).
+now, one copy for each source message, with the source's arrival date, in the folder the table names or
+another one that lasts (reported, not blocking). A copy only in trash or spam does not count. What is not
+proven is an exception: named with its number, left out of the receipt, never emptied. Keywords the owner
+changes at the target are theirs and no fault.
 
 * Every message any run of this job ever brought is asked for, also one the source no longer lists (because
   `empty` moved it to the trash, for instance). One that the target no longer holds blocks, and is named by
   number.
-* Keywords that differ from what was carried over block: run again.
-* What is left at the source, in review, gone before it was read, or too large is counted and not listed.
+* A message whose keywords at the source differ from what was carried over is an exception: run again.
 * The receipt is rebuilt whole by every check, or removed. It lists each source folder once, under one
   UIDVALIDITY, with the size the source states, and for Gmail the `X-GM-MSGID` of every message.
 * A sorted job whose source is to be emptied into its Trash names that role in `source.skip_roles`, as any job does.
@@ -518,7 +582,9 @@ is refused.
 * where mail is removed and not moved, that is `UID STORE` plus `UID EXPUNGE` on exact UIDs. A plain `EXPUNGE`
   is never sent. A server without UIDPLUS is refused;
 * afterwards the folder is read again and must no longer hold those UIDs;
-* a run that was stopped is finished by running the command again;
+* a run that was stopped is finished by running the command again. Where mail is marked deleted and then
+  expunged (a server without `MOVE`, or `delete`), a run stopped between the two leaves those messages marked;
+  they are proven at the target, later runs set them aside, and the owner's mail program expunges them;
 * a Takeout or Maildir tree is never touched.
 
 Forwarding of new mail from the old address is a setting of the old provider, not of this tool.
@@ -565,8 +631,8 @@ rather than assumed. Try a new account with `--limit` first and look at it in th
   line number and message only.
 * An `imap://` source is upgraded with STARTTLS; with `allow_cleartext` it stays in the clear, exactly as the
   engine does, so a survey and a run reach the source the same way.
-* cmli keeps every message. It deletes nothing at the source unless `empty` is
-  run, and nothing at the target, ever.
+* cmli keeps every message. It deletes nothing at the source unless `empty` is run, and nothing at the target
+  but a wrongly dated copy it made itself, once the right one is proven.
 * Within one account `place` changes which folders a message is in, and nothing else. Between accounts it
   removes a message only after its copy has been read back and compared.
 
