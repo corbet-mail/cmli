@@ -213,8 +213,9 @@ pub(super) fn import(
     for (m, blob) in messages.iter().zip(&blobs) {
         let mailbox = &mailboxes[&m.target];
         tx.execute(
-            "INSERT OR REPLACE INTO arrived(folder, uidvalidity, uid, state, sha256, account, target, mailbox, since, size, flags, received)
-             VALUES(?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT OR REPLACE INTO arrived(folder, uidvalidity, uid, state, sha256, account, target, mailbox, since, size, flags, received, gm)
+             VALUES(?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                    COALESCE((SELECT gm_msgid FROM messages WHERE id = ?12), ''))",
             params![
                 m.item.folder,
                 m.item.uidvalidity as i64,
@@ -227,6 +228,7 @@ pub(super) fn import(
                 m.raw.len() as i64,
                 carried(&m.flags),
                 m.item.received.unwrap_or(0),
+                m.item.message,
             ],
         )
         .map_err(sql)?;

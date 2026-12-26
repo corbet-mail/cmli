@@ -290,6 +290,29 @@ fn bank_to_trash(state: &mut State) {
 }
 
 #[test]
+fn an_identical_new_message_does_not_inherit_the_proof_of_one_that_left() {
+    let Some(tools) = stalwart::server_tools("receipt_twin") else {
+        return;
+    };
+    let case = Case::new(&tools, gmail_account(), "");
+    case.done("run");
+    case.done("verify");
+
+    // the bank's message leaves the source and another delivery of the same text arrives
+    case.source(|state| {
+        let mut twin = all_mail(state)[4].clone();
+        (twin.uid, twin.gm_msgid) = (40, 9_000_040);
+        all_mail(state).remove(4);
+        all_mail(state).push(twin);
+    });
+    case.done("run");
+    assert_eq!(case.at_target(), 8, "two messages, two copies");
+    case.done("verify");
+    case.lose("bank");
+    case.refused("are no longer at the target");
+}
+
+#[test]
 fn verify_still_asks_for_a_message_the_source_no_longer_holds() {
     let Some(tools) = stalwart::server_tools("receipt_earlier") else {
         return;

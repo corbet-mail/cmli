@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::inventory::Store;
 use crate::sorting::{Item, Work};
 use cmll::AccountId;
-use rusqlite::params;
+use rusqlite::{OptionalExtension as _, params};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -357,29 +357,58 @@ pub(super) fn snapshot(store: &mut Store, t: &Target, todo: &[&Item]) -> Result<
     Ok(())
 }
 
-/// A message that arrived under another number (the source renumbered the folder, or it was moved or renamed
-/// there) is not brought again: a proven row that no message of the work has any more is taken over by one with
-/// the same content. It stays in the folder it was put in; `place` moves it if the table names another.
+/// A message that arrived under another number is not brought again: a proven row that no message of the work
+/// has any more is taken over by it. Identical content is not enough for that, since two deliveries of one
+/// text are two messages, and each needs a copy of its own:
+/// - at Gmail the row must have the same `X-GM-MSGID`;
+/// - elsewhere the folder must really have been renumbered (same name, another `UIDVALIDITY`), and one old
+///   proof serves one new number.
+///
+/// Anything else is imported: a second copy is better than one copy standing for two messages.
+/// It stays in the folder it was put in; `place` moves it if the table names another.
 pub(super) fn taken_over(
     store: &Store,
     listed: &HashSet<Key>,
     account: &str,
     m: &Message,
 ) -> Result<bool> {
+    let gm: String = store
+        .db()
+        .query_row(
+            "SELECT COALESCE(gm_msgid, '') FROM messages WHERE id = ?1",
+            [m.item.message],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)?
+        .unwrap_or_default();
     let mut st = store
         .db()
         .prepare_cached(
-            "SELECT folder, uidvalidity, uid FROM arrived WHERE state = 'done' AND sha256 = ?1 AND account = ?2 ORDER BY target != ?3",
+            "SELECT folder, uidvalidity, uid FROM arrived
+             WHERE state = 'done' AND sha256 = ?1 AND account = ?2 AND gm = ?4
+                   AND (?4 != '' OR folder = ?5 AND uidvalidity != ?6)
+             ORDER BY target != ?3, uid",
         )
         .map_err(sql)?;
     let rows: Vec<Key> = st
-        .query_map(params![m.sha, account, m.target], |r| {
-            Ok((
-                r.get(0)?,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, i64>(2)? as u64,
-            ))
-        })
+        .query_map(
+            params![
+                m.sha,
+                account,
+                m.target,
+                gm,
+                m.item.folder,
+                m.item.uidvalidity as i64
+            ],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                ))
+            },
+        )
         .map_err(sql)?
         .collect::<std::result::Result<_, _>>()
         .map_err(sql)?;
@@ -401,4 +430,57 @@ pub(super) fn taken_over(
         )
         .map_err(sql)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sorting::Item;
+    use crate::direct::SCHEMA;
+
+    fn message(uidvalidity: u64, uid: u64) -> Message {
+        Message {
+            item: Item {
+                message: 0,
+                folder: "INBOX".into(),
+                uidvalidity,
+                uid,
+                size: 1,
+                received: None,
+                flags: String::new(),
+                message_id: None,
+                account: 0,
+                target: 0,
+                role: None,
+                folder_id: 1,
+                jmap_id: None,
+                blob: None,
+            },
+            target: "path:a".into(),
+            raw: Vec::new(),
+            sha: "same".into(),
+            flags: String::new(),
+        }
+    }
+
+    #[test]
+    fn without_googles_id_only_a_renumbered_folder_hands_a_proof_on() {
+        let store = Store::open(None, "test").unwrap();
+        store.db().execute_batch(SCHEMA).unwrap();
+        store
+            .db()
+            .execute(
+                "INSERT INTO arrived(folder, uidvalidity, uid, state, sha256, account, target)
+                 VALUES('INBOX', 1, 1, 'done', 'same', 'a', 'path:a')",
+                [],
+            )
+            .unwrap();
+        let none = HashSet::new();
+        // the old one left, an identical one has a new number under the same numbering
+        assert!(!taken_over(&store, &none, "a", &message(1, 2)).unwrap());
+        assert!(taken_over(&store, &none, "a", &message(2, 7)).unwrap());
+        // one old proof for one new number
+        let listed = HashSet::from([("INBOX".to_owned(), 2, 7)]);
+        assert!(!taken_over(&store, &listed, "a", &message(2, 8)).unwrap());
+    }
 }

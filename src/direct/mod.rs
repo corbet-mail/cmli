@@ -65,6 +65,8 @@ CREATE TABLE IF NOT EXISTS arrived(
   -- the carried keywords as last brought from the source
   flags TEXT NOT NULL DEFAULT '',
   received INTEGER NOT NULL DEFAULT 0,
+  -- Gmail's id of the message (X-GM-MSGID): what tells two identical messages apart
+  gm TEXT NOT NULL DEFAULT '',
   PRIMARY KEY(folder, uidvalidity, uid)
 );
 CREATE INDEX IF NOT EXISTS arrived_content ON arrived(sha256);
