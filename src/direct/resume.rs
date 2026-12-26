@@ -127,10 +127,18 @@ fn resume_account(store: &mut Store, t: &Target, name: &str, rows: &[&Open]) -> 
                 .into_iter()
                 .filter(|h| !taken.contains(&h.blob) && rows.iter().any(|o| o.could_be(h)))
                 .collect();
-            // The server may still be at work on the import whose answer nobody waits for any more.
-            if rested || candidates.len() >= rows.len() {
+            if candidates.len() >= rows.len() {
                 break candidates;
             }
+            // Before anything is imported again, the whole account is looked at: the server's list of what is
+            // new does not have to name every email.
+            if rested {
+                break held(&t.client, &a, &every_email(&t.client, &a)?)?
+                    .into_iter()
+                    .filter(|h| !taken.contains(&h.blob) && rows.iter().any(|o| o.could_be(h)))
+                    .collect();
+            }
+            // The server may still be at work on the import whose answer nobody waits for any more.
             at_rest(t, &a)?;
             rested = true;
         };
@@ -192,7 +200,7 @@ fn at_rest(t: &Target, a: &AccountId) -> Result<()> {
 
 fn made_since(t: &Target, a: &AccountId, state: &str) -> Result<Vec<String>> {
     match t.client.changes(a, "Email", state) {
-        Ok(changes) => Ok(changes.created),
+        Ok(changes) => Ok(changes.created.into_iter().chain(changes.updated).collect()),
         // The server no longer knows the state: everything is looked at.
         Err(cmll::Error::Method(_)) => every_email(&t.client, a),
         Err(e) => Err(target(e)),

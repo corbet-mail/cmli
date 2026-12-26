@@ -43,6 +43,8 @@ pub struct Proof {
     pub target_limit: u64,
     /// Brought by an earlier run, gone from the source since, and no longer at the target.
     pub lost: u64,
+    /// Further copies of messages brought, beyond the one each stands for: nothing is missing through them.
+    pub surplus: u64,
     /// The messages proven: source folder, `UIDVALIDITY`, uid and the size the source lists.
     pub proven: Vec<(String, u64, u64, u64)>,
     /// The copy that proves each of them, by source folder, `UIDVALIDITY` and uid.
@@ -280,6 +282,20 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
         proof.lost += u64::from(found.is_none());
     }
     proof.lost = proof.lost.max(still_held(&t, &emptied, &mut listed)?);
+    let brought: HashSet<&str> = rows.values().map(|r| r.sha.as_str()).collect();
+    for (_, account) in &listed {
+        proof.surplus += account
+            .there
+            .iter()
+            .filter(|h| !account.used.contains(&h.blob))
+            .filter(|h| {
+                account
+                    .sha
+                    .get(&h.blob)
+                    .is_some_and(|s| brought.contains(s.as_str()))
+            })
+            .count() as u64;
+    }
     Ok(proof)
 }
 

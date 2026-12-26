@@ -658,6 +658,54 @@ fn a_lost_answer_and_the_owner() {
     }
 }
 
+/// The answer to an import is lost and the server names none of what it made as new: the account itself is
+/// asked before anything is imported again.
+#[test]
+fn a_lost_answer_and_a_server_that_names_nothing_new() {
+    let Some(t) = given("a_lost_answer_and_a_server_that_names_nothing_new") else {
+        return;
+    };
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], some(6, "m"))]), "");
+    let once = Arc::new(AtomicBool::new(false));
+    c.on(move |_, body| {
+        if once.load(Ordering::SeqCst) {
+            return Do::Reply(400, json!({}));
+        }
+        if has(body, "\"Email/import\"") {
+            once.store(true, Ordering::SeqCst);
+            return Do::Lose;
+        }
+        Do::Pass
+    });
+    c.must("names nothing", "run", 1, 6, 0, None);
+    c.on(|_, body| {
+        if !has(body, "\"Email/changes\"") {
+            return Do::Pass;
+        }
+        Do::Edit(Box::new(|answer| {
+            let changes = &mut answer["methodResponses"][0][1];
+            changes["newState"] = changes["oldState"].clone();
+            changes["hasMoreChanges"] = json!(false);
+            for list in ["created", "updated", "destroyed"] {
+                changes[list] = json!([]);
+            }
+        }))
+    });
+    c.must("names nothing", "run", 0, 6, 0, None);
+    c.off();
+    // a second email with the content of one brought: said, and not held against the check
+    let new = c.server.new_account();
+    let raw = some(6, "m")[0].raw.clone();
+    c.server
+        .append(&new, "INBOX", "", "18-Mar-2024 13:00:00 +0000", &raw);
+    let (code, said) = c.cmli("verify");
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("1: further copies at the target of messages brought"),
+        "{said}"
+    );
+}
+
 /// The program is killed while the server works on an import, and started again at once. Nothing may come twice.
 #[test]
 fn killed_in_the_import_and_started_at_once() {
@@ -752,8 +800,9 @@ fn two_runs_at_once() {
     );
 }
 
-/// Between two runs the owner files a message into another folder of the source, or renames the folder. The
-/// source has as many as before, so the target must too.
+/// Between two runs the owner files a message into another folder of the source, or renames the folder. Without
+/// Google's id that looks like one message gone and another, identical one come, so it is brought again: one
+/// copy more at the target, never one copy standing for two messages.
 #[test]
 fn moved_at_the_source_between_two_runs() {
     let Some(t) = given("moved_at_the_source_between_two_runs") else {
@@ -786,9 +835,10 @@ fn moved_at_the_source_between_two_runs() {
                     .push(m);
             }
         }
-        c.must(act, "run", 0, 9, 0, None);
+        let again = if act.starts_with("renames") { 3 } else { 1 };
+        c.must(act, "run", 0, 9 + again, again, None);
         println!("    {:?}", c.there());
-        c.must(act, "verify", 0, 9, 0, Some(9));
+        c.must(act, "verify", 0, 9 + again, again, Some(9));
     }
 }
 
