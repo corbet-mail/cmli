@@ -254,7 +254,7 @@ fn each_folder_is_listed_once_under_the_numbering_its_messages_were_read_with() 
 }
 
 #[test]
-fn the_size_listed_is_what_the_source_says_not_what_it_delivers() {
+fn a_body_longer_than_the_listed_size_is_not_proven() {
     let Some(tools) = stalwart::server_tools("receipt_size") else {
         return;
     };
@@ -263,13 +263,13 @@ fn the_size_listed_is_what_the_source_says_not_what_it_delivers() {
     all_mail(&mut state)[1].size_listed = Some(delivered - 7);
     let case = Case::new(&tools, state, "");
     case.done("run");
-    case.done("verify");
-    let listed = case.listed();
-    let shop = listed
-        .iter()
-        .find(|m| m.2 == 2)
-        .expect("the shop's message");
-    assert_eq!(shop.3, delivered - 7, "{listed:?}");
+    // more arrived than was listed: nothing says that it is this message, so it stays at the source
+    case.excepts("another size than it lists");
+    assert!(
+        case.listed().iter().all(|m| m.2 != 2),
+        "{:?}",
+        case.listed()
+    );
 }
 
 #[test]

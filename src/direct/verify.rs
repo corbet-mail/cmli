@@ -434,6 +434,11 @@ fn prove(
             proof.short += 1;
             continue;
         }
+        // more than was listed is not known to be this message either, a placeholder for a damaged one say
+        if row.size > item.size {
+            proof.stay("the source delivered another size than it lists", 1);
+            continue;
+        }
         if carried(&item.flags) != row.flags {
             proof.flags_differ += 1;
             continue;

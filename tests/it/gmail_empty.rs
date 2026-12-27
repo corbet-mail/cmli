@@ -98,6 +98,7 @@ fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut 
         too_large: 0,
         listed: 0,
         stays: Default::default(),
+        fingerprint: Some(job.fingerprint().unwrap()),
     };
     held.prove(&mut r.folders[0], &proven);
     mutate_receipt(&mut r);
@@ -175,6 +176,14 @@ fn journal(c: &Case) -> std::path::PathBuf {
     let mut path = c.job.receipt_path().unwrap().into_os_string();
     path.push(".journal");
     path.into()
+}
+
+/// The receipt as `verify` would have written it for the job as the test changed it.
+fn resign(c: &Case) {
+    let path = c.job.receipt_path().unwrap();
+    let mut r = Receipt::read(&path).unwrap();
+    r.fingerprint = Some(c.job.fingerprint().unwrap());
+    r.write(&path).unwrap();
 }
 
 #[test]
@@ -332,6 +341,7 @@ fn a_message_is_identified_by_uid_id_and_size_and_the_declared_limit_counts() {
     assert_eq!(ids(&c, ALL), [2, 4, 77]);
     let mut c = case(|_| {}, |_| {});
     c.job.limits.max_message_size = Some(10);
+    resign(&c);
     let text = shown(&c);
     assert!(
         text.contains("3 too large for the job or the target"),
@@ -413,6 +423,7 @@ fn everything_that_cannot_be_relied_on_is_refused_before_any_change() {
     );
     let mut c = case(|_| {}, |_| {});
     c.job.source.skip_roles.clear();
+    resign(&c);
     refused(c, "skips the trash role");
 }
 
@@ -613,6 +624,7 @@ fn a_receipt_and_a_job_must_open_the_same_mailbox() {
     assert!(err.to_string().contains("another job"), "{err}");
     let mut same = case(|_| {}, |r| r.source.act_as = Some("someone".into()));
     same.job.source.act_as = Some("someone".into());
+    resign(&same);
     let p = empty::plan(&same.job, Mode::Trash, None, quick(), receipt::now()).unwrap();
     assert!(
         p.phrase.contains("from user acting as someone"),
@@ -666,4 +678,14 @@ fn identical_messages_cut_after_the_move_and_one_copy_lost() {
     assert_eq!(ids(&c, ALL), [2, 3, 4]);
     assert_eq!(records(&c).len(), 1);
     assert_eq!(records(&c)[0].2, r.folders[0].arrived[&2].sha256);
+}
+
+#[test]
+fn a_copy_that_goes_with_the_first_message_stops_the_run_after_it() {
+    let c = case(|_| {}, |_| {});
+    let first = c.held.state().emails[0].0.clone();
+    c.held.state().destroy_on_ask = Some((2, first));
+    let err = carry_out(&c, None).unwrap_err();
+    assert!(err.to_string().contains("one mailbox"), "{err}");
+    assert_eq!(records(&c).len(), 1);
 }

@@ -288,6 +288,8 @@ pub fn verify(job: &Job, opts: Options) -> Result<Report> {
     let path = job.receipt_path()?;
     // An older receipt does not outlive a check that does not succeed.
     Receipt::discard(&path)?;
+    // taken before anything is read: what is edited while verify runs must not count as checked
+    let fingerprint = job.fingerprint()?;
     let (store, _, work, _, _) = sorted(job, opts, false)?;
     let proof = super::verify(job, &store, &work)?;
     let mut out = as_report(&proof, &work);
@@ -310,6 +312,7 @@ pub fn verify(job: &Job, opts: Options) -> Result<Report> {
         too_large: proof.too_large,
         listed: proof.listed,
         stays: proof.stays,
+        fingerprint: Some(fingerprint),
     }
     .write(&path)?;
     out.receipt = Some(path.display().to_string());

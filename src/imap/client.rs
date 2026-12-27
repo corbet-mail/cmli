@@ -687,6 +687,13 @@ impl Connection {
                 _ => {}
             }
         }
+        // without it a uid cannot be told from the same number after a renumbering
+        if sel.uidvalidity == 0 {
+            return Err(Error::Source(
+                "the server names no UIDVALIDITY for a folder, so its UIDs cannot be relied on"
+                    .into(),
+            ));
+        }
         Ok(sel)
     }
 

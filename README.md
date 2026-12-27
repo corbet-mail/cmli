@@ -533,6 +533,10 @@ A source message counts as proven when
 * the target holds a message with the archived copy's SHA-256, in as many copies as the busiest single
   mailbox needs (two identical messages in one folder need two at the target).
 
+A copy that lies in the target's trash or junk, or below them, proves nothing, since it goes by itself. A
+message that the source itself holds in trash or junk is then counted and left out of the receipt; any other
+whose only copy is there is not proven.
+
 A message larger than the job or the target allows (see above), or refused by the engine for its size and not
 at the target, is counted on a line of its own. It is not expected, does not block the receipt, is not listed
 in it, and so is never emptied.
@@ -576,6 +580,12 @@ is refused.
 * it needs the receipt from `verify`: not older than a day (`receipt.max_age_hours`), made for this very job,
   and every folder in it must still have the UIDVALIDITY it recorded (a renumbered folder means the UIDs name
   other messages, so nothing at all is done);
+  The receipt holds a fingerprint of the job, the sorting table and every filter: after a change of any of them,
+  and for a receipt of an older version or one dated in the future, `verify` has to run again;
+* source and target must not be one mailbox. A job that names the same host and account twice is refused. Since
+  one mailbox can have two names, the first portion is a single message, and the target is asked again after it
+  left; if a copy went with it, the run stops. With `delete` that message goes by way of the Trash folder where
+  there is one;
 * only the receipt's UIDs are touched, and only those whose size is still the one that was proven;
 * `--limit N` takes the next N proven messages that can still be moved, for a supervised first trial or for
   equal portions;

@@ -123,6 +123,7 @@ fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut 
         too_large: 0,
         listed: 0,
         stays: Default::default(),
+        fingerprint: Some(job.fingerprint().unwrap()),
     };
     let originals = source();
     for f in &mut r.folders {
@@ -172,6 +173,14 @@ fn uids(c: &Case, folder: &str) -> Vec<u64> {
         .iter()
         .map(|m| m.uid)
         .collect()
+}
+
+/// The receipt as `verify` would have written it for the job as the test changed it.
+fn resign(c: &Case) {
+    let path = c.job.receipt_path().unwrap();
+    let mut r = Receipt::read(&path).unwrap();
+    r.fingerprint = Some(c.job.fingerprint().unwrap());
+    r.write(&path).unwrap();
 }
 
 #[test]
@@ -304,6 +313,7 @@ fn moving_to_trash_copies_first_and_then_removes() {
 fn moving_to_trash_needs_a_job_that_skips_the_trash_role() {
     let mut c = case(|_| {}, |_| {});
     c.job.source.skip_roles.clear();
+    resign(&c);
     let err = empty::plan(&c.job, Mode::Trash, None, quick(), receipt::now()).unwrap_err();
     assert!(
         matches!(err, Error::Refused(_)) && err.to_string().contains("skips the trash role"),
@@ -461,6 +471,7 @@ fn a_message_above_the_declared_limit_is_left_at_the_source() {
     let mut c = case(|_| {}, |r| r.too_large = 3);
     let max = c.fake.folder("INBOX").messages[0].raw.len() as u64 - 1;
     c.job.limits.max_message_size = Some(max);
+    resign(&c);
     let mut out = Vec::new();
     empty::run(&c.job, Mode::Delete, None, None, quick(), &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
@@ -611,7 +622,7 @@ fn without_labels_the_move_is_announced_first_and_a_damaged_journal_stops_the_pl
     );
     assert!(carried.is_err());
     // on record although the server then refused: what was about to be done
-    assert_eq!(cmli::journal::records(&c.job).unwrap().len(), 3);
+    assert_eq!(cmli::journal::records(&c.job).unwrap().len(), 1);
 
     let mut path = c.job.receipt_path().unwrap().into_os_string();
     path.push(".journal");
@@ -641,4 +652,56 @@ fn a_copy_in_the_trash_or_spam_folder_or_below_keeps_the_message_at_the_source()
         assert!(err.contains("only in the trash or spam folder"), "{err}");
         assert_eq!(uids(&c, "INBOX"), [1, 2, 3, 4], "{mailbox}");
     }
+}
+
+#[test]
+fn the_first_portion_is_one_mail_whose_copy_is_asked_for_again_after_it_left() {
+    // one mailbox under two names: the copy goes when the source message goes
+    let c = case(|s| s.offer_move = true, |_| {});
+    c.held.state().destroy_on_ask = Some((2, "INBOX-1".into()));
+    let phrase = plan_phrase(&c, Mode::Delete);
+    let err = empty::run(
+        &c.job,
+        Mode::Delete,
+        None,
+        Some(&phrase),
+        quick(),
+        &mut Vec::new(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("one mailbox"), "{err}");
+    assert_eq!(uids(&c, "INBOX"), [2, 3, 4]);
+    assert_eq!(uids(&c, "Receipts"), [1]);
+    assert_eq!(
+        c.fake.folder("Trash").messages.len(),
+        1,
+        "it can be had back"
+    );
+}
+
+#[test]
+fn other_filters_a_receipt_from_the_future_or_an_older_one_are_refused() {
+    let mut c = case(|_| {}, |_| {});
+    c.job.source.exclude.push("Receipts".into());
+    let err = empty::plan(&c.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
+    assert!(err.to_string().contains("changed since verify"), "{err}");
+
+    let c = case(|_| {}, |r| r.created = receipt::now() + 3600);
+    let err = empty::plan(&c.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
+    assert!(err.to_string().contains("future"), "{err}");
+
+    let c = case(|_| {}, |r| r.fingerprint = None);
+    let err = empty::plan(&c.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
+    assert!(err.to_string().contains("older version"), "{err}");
+}
+
+#[test]
+fn a_folder_without_uidvalidity_is_refused() {
+    let c = case(
+        |s| s.folders.iter_mut().for_each(|f| f.uidvalidity = 0),
+        |r| r.folders.iter_mut().for_each(|f| f.uidvalidity = 0),
+    );
+    let err = empty::plan(&c.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
+    assert!(err.to_string().contains("UIDVALIDITY"), "{err}");
 }

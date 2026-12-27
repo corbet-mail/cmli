@@ -109,6 +109,48 @@ impl Check {
         Ok(Check { client, accounts })
     }
 
+    /// How many emails of each content last, in every listed account.
+    pub(super) fn lasting(&mut self) -> Result<HashMap<(String, String), u64>> {
+        let mut out = HashMap::new();
+        for (name, account) in &mut self.accounts {
+            account.catch_up(&self.client)?;
+            let folders = mail::folders(&self.client, &account.id).map_err(failed)?;
+            let discard = disposable(&folders.list);
+            for (blob, m) in account.emails.values() {
+                if !m.is_empty() && m.iter().all(|m| !discard.contains(m)) {
+                    *out.entry((name.clone(), blob.clone())).or_default() += 1;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Asked right after the first message left the source: did anything go at the target with it? One mailbox
+    /// can have two names, and then the removal takes the copy too. The proving copy is not enough to ask for,
+    /// since a twin of the same content may stand in for the one that went.
+    pub(super) fn still<'a>(
+        &mut self,
+        before: &HashMap<(String, String), u64>,
+        copies: impl Iterator<Item = &'a Arrived>,
+    ) -> Result<()> {
+        let held = self.holds(copies);
+        if let Err(e) = &held
+            && !matches!(e, Error::Mismatch(_))
+        {
+            return held;
+        }
+        let now = self.lasting()?;
+        if held.is_err() || before.iter().any(|(k, n)| now.get(k).is_none_or(|m| m < n)) {
+            return Err(Error::Mismatch(
+                "a copy at the target went when the first message left the source: they look like one mailbox \
+                 under two names (or mail was removed at the target just now). Nothing more is removed; that \
+                 first message is to be had back from the Trash folder of the source, if it has one"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Stops unless the target holds every one of these copies now, with the content that was proven.
     pub(super) fn holds<'a>(&mut self, copies: impl Iterator<Item = &'a Arrived>) -> Result<()> {
         let mut wanted: BTreeMap<&str, Vec<&Arrived>> = BTreeMap::new();

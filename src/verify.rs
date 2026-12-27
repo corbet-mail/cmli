@@ -41,6 +41,8 @@ pub struct TargetItem {
     /// The blob id of the email.
     pub blob: String,
     pub mailboxes: BTreeSet<String>,
+    /// Whether it is outside trash, junk and everything below them: only such a copy proves anything.
+    pub lasting: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -106,6 +108,31 @@ const SAMPLE: usize = 20;
 pub(crate) fn note(r: &mut Report, text: String) {
     if r.problems.len() < SAMPLE {
         r.problems.push(text);
+    }
+}
+
+fn bin_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("role:trash") || key.eq_ignore_ascii_case("role:junk")
+}
+
+/// The ids of trash, junk and everything below them.
+fn bins(list: &[TargetMailbox]) -> HashSet<&str> {
+    let mut out: HashSet<&str> = list
+        .iter()
+        .filter(|m| matches!(m.role.as_deref(), Some("trash" | "junk")))
+        .map(|m| m.id.as_str())
+        .collect();
+    loop {
+        let below: Vec<&str> = list
+            .iter()
+            .filter(|m| !out.contains(m.id.as_str()))
+            .filter(|m| m.parent.as_deref().is_some_and(|p| out.contains(p)))
+            .map(|m| m.id.as_str())
+            .collect();
+        if below.is_empty() {
+            return out;
+        }
+        out.extend(below);
     }
 }
 
@@ -219,7 +246,11 @@ pub fn compare(
     }
     let mut have: HashMap<[u8; 32], usize> = HashMap::new();
     let mut by_digest: HashMap<[u8; 32], Vec<&TargetItem>> = HashMap::new();
-    for t in target {
+    let mut binned: HashMap<[u8; 32], usize> = HashMap::new();
+    for t in target.iter().filter(|t| !t.lasting) {
+        *binned.entry(t.sha256).or_default() += 1;
+    }
+    for t in target.iter().filter(|t| t.lasting) {
         *have.entry(t.sha256).or_default() += 1;
         by_digest.entry(t.sha256).or_default().push(t);
     }
@@ -229,7 +260,19 @@ pub fn compare(
     for (m, local) in mapped {
         let e = &archive.emails[&local];
         let required = need[&e.sha256].values().copied().max().unwrap_or(1).max(1);
-        if have.get(&e.sha256).copied().unwrap_or(0) < required {
+        let lasting = have.get(&e.sha256).copied().unwrap_or(0);
+        // What the source itself holds in trash or junk belongs there: it stays, without stopping the rest.
+        let keys = archive_keys(local);
+        let unwanted = !keys.is_empty() && keys.iter().all(|k| bin_key(k));
+        if lasting < required
+            && unwanted
+            && lasting + binned.get(&e.sha256).copied().unwrap_or(0) >= required
+        {
+            report.binned += 1;
+            report.excepted += 1;
+            continue;
+        }
+        if lasting < required {
             if refused.contains(&local) {
                 report.refused_by_target += 1;
                 let why = archive
@@ -250,7 +293,6 @@ pub fn compare(
             }
             continue;
         }
-        let keys = archive_keys(local);
         if !keys.is_empty()
             && !by_digest[&e.sha256]
                 .iter()
@@ -378,10 +420,13 @@ pub fn read_target(job: &Job, archive: &Archive) -> Result<Vec<TargetItem>> {
         .collect();
     let ids: Vec<String> = candidates.iter().map(|e| e.blob_id.clone()).collect();
     let digests = client.digests(&ids)?;
+    let bins = bins(&mailboxes);
     let items = candidates
         .into_iter()
         .filter_map(|e| {
             let sha256 = *digests.get(&e.blob_id)?;
+            let lasting =
+                !e.mailboxes.is_empty() && e.mailboxes.iter().all(|m| !bins.contains(m.as_str()));
             let mailboxes = e
                 .mailboxes
                 .iter()
@@ -392,6 +437,7 @@ pub fn read_target(job: &Job, archive: &Archive) -> Result<Vec<TargetItem>> {
                 sha256,
                 blob: e.blob_id,
                 mailboxes,
+                lasting,
             })
         })
         .collect();
@@ -438,18 +484,11 @@ fn name_copies(
     target: &[TargetItem],
     account: &str,
 ) {
-    let mut by_digest: HashMap<[u8; 32], &TargetItem> = HashMap::new();
-    for t in target {
-        let lasts = t
-            .mailboxes
-            .iter()
-            .any(|m| !m.eq_ignore_ascii_case("role:trash") && !m.eq_ignore_ascii_case("role:junk"));
-        if lasts {
-            by_digest.insert(t.sha256, t);
-        } else {
-            by_digest.entry(t.sha256).or_insert(t);
-        }
-    }
+    let by_digest: HashMap<[u8; 32], &TargetItem> = target
+        .iter()
+        .filter(|t| t.lasting)
+        .map(|t| (t.sha256, t))
+        .collect();
     for f in folders {
         for (uid, _) in &f.messages {
             let local = archive.imap.get(&(f.name.clone(), f.uidvalidity, *uid));
@@ -481,6 +520,8 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
         ));
     }
     let path = receipt_path(job)?;
+    // taken before anything is read: what is edited while verify runs must not count as checked
+    let fingerprint = job.fingerprint()?;
     // An older receipt does not outlive the start of a new check.
     Receipt::discard(&path)?;
     let archive = Archive::open(&job.archive()?.path)?;
@@ -528,6 +569,7 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
             too_large: report.too_large,
             listed: 0,
             stays: BTreeMap::new(),
+            fingerprint: Some(fingerprint),
         };
         receipt.write(&path)?;
         report.receipt = Some(path.display().to_string());
@@ -594,13 +636,25 @@ fn verify_local(job: &Job, archive: &Archive, limit: Option<u64>) -> Result<Repo
         }
     }
     let at_target: HashSet<[u8; 32]> = target.iter().map(|t| t.sha256).collect();
+    let lasting: HashSet<[u8; 32]> = target
+        .iter()
+        .filter(|t| t.lasting)
+        .map(|t| t.sha256)
+        .collect();
     let refused = refused_for_size(archive);
     for (local, e) in &archive.emails {
         let too_big = limit.is_some_and(|max| e.size > max);
         if too_big || (refused.contains(local) && !at_target.contains(&e.sha256)) {
             report.too_large += 1;
             report.expected = report.expected.saturating_sub(1);
-        } else if !at_target.contains(&e.sha256) {
+        } else if !lasting.contains(&e.sha256)
+            && !(at_target.contains(&e.sha256)
+                && !e.mailboxes.is_empty()
+                && e.mailboxes.iter().all(|m| {
+                    let role = archive.mailboxes.get(m).and_then(|x| x.role.as_deref());
+                    matches!(role, Some("trash" | "junk"))
+                }))
+        {
             report.not_at_target += 1;
             note(
                 &mut report,
@@ -788,6 +842,7 @@ mod tests {
             blob: format!("b{h}"),
             sha256: sha(h),
             mailboxes: boxes.iter().map(|b| (*b).to_owned()).collect(),
+            lasting: !boxes.iter().any(|b| bin_key(b)),
         }
     }
 
@@ -906,6 +961,15 @@ mod tests {
         let (r, _) = compare(&[src("INBOX", 1, 30_000_000, None)], &a, &[]);
         assert_eq!((r.refused_by_target, r.not_at_target), (1, 0));
         assert!(r.problems[0].contains("overSize"), "{:?}", r.problems);
+    }
+
+    #[test]
+    fn a_copy_in_the_trash_or_junk_is_no_proof() {
+        let a = archive(&[(1, 10, 1, Some("a"), &[1])], &[("INBOX", 7, 1, 1)]);
+        for bin in ["role:trash", "role:junk"] {
+            let (r, proven) = compare(&[src("INBOX", 1, 10, Some("a"))], &a, &[item(1, &[bin])]);
+            assert!(!r.ok() && proven.is_empty(), "{r:?}");
+        }
     }
 
     #[test]

@@ -150,6 +150,26 @@ fn load_receipt(job: &Job, now: u64) -> Result<Receipt> {
             "the receipt belongs to another job: run verify again".into(),
         ));
     }
+    match &r.fingerprint {
+        None => {
+            return Err(Error::Refused(
+                "the receipt is from an older version and does not say which filters it was made with: run verify again"
+                    .into(),
+            ));
+        }
+        Some(f) if *f != job.fingerprint()? => {
+            return Err(Error::Refused(
+                "the job, the sorting table or a filter changed since verify: run verify again"
+                    .into(),
+            ));
+        }
+        Some(_) => {}
+    }
+    if r.created > now {
+        return Err(Error::Refused(
+            "the receipt is dated in the future (was the clock set back?): run verify again".into(),
+        ));
+    }
     let max = job.receipt.max_age_hours.unwrap_or(DEFAULT_MAX_AGE_HOURS);
     let age_hours = now.saturating_sub(r.created) / 3600;
     if age_hours > max {
@@ -328,6 +348,35 @@ fn plan_folders(
     Ok(())
 }
 
+/// Opens the folder of the plan for writing, if its uids still name the same messages.
+fn select_same(conn: &mut Connection, f: &FolderPlan) -> Result<()> {
+    if conn.select(&f.name)?.uidvalidity != f.uidvalidity {
+        return Err(Error::Refused(format!(
+            "the folder {} was renumbered during the run; stopped",
+            f.name
+        )));
+    }
+    Ok(())
+}
+
+/// Removes from the Trash folder the one message just put there. It stays if it cannot be told apart from
+/// others that arrived, or if the server does not say which uid comes next.
+fn purge(conn: &mut Connection, trash: &str, next: u64, size: u64) -> Result<()> {
+    if next == 0 || conn.select(trash)?.exists == 0 {
+        return Ok(());
+    }
+    let mut new = conn.uid_identities(&format!("{next}:*"))?;
+    new.retain(|m| m.uid >= next);
+    if let [one] = new.as_slice()
+        && one.size == size
+    {
+        let set = uid_set(&[one.uid]);
+        conn.uid_store_deleted(&set)?;
+        conn.uid_expunge(&set)?;
+    }
+    Ok(())
+}
+
 /// What the journal keeps of one message.
 fn record(
     a: &Arrived,
@@ -472,15 +521,16 @@ fn execute_on(conn: &mut Connection, job: &Job, plan: &Plan) -> Result<Done> {
     let server = job.target()?.url.clone();
     let mut check = target::Check::connect(job, plan.listed.values().map(|(_, a)| a))?;
     let mut done = Done::default();
+    // The first portion is one message, and the target is asked again after it left.
+    let mut first = true;
     for f in plan.folders.iter().filter(|f| !f.uids.is_empty()) {
-        let sel = conn.select(&f.name)?;
-        if sel.uidvalidity != f.uidvalidity {
-            return Err(Error::Refused(format!(
-                "the folder {} was renumbered during the run; stopped",
-                f.name
-            )));
-        }
-        for chunk in f.uids.chunks(CHUNK) {
+        select_same(conn, f)?;
+        let (one, rest) = f.uids.split_at(usize::from(first));
+        for chunk in std::iter::once(one)
+            .filter(|c| !c.is_empty())
+            .chain(rest.chunks(CHUNK))
+        {
+            let canary = std::mem::take(&mut first);
             let set = uid_set(chunk);
             let records: Vec<Record> = chunk
                 .iter()
@@ -489,28 +539,48 @@ fn execute_on(conn: &mut Connection, job: &Job, plan: &Plan) -> Result<Done> {
                     record(a, None, &f.name, f.uidvalidity, *uid, *size, &server)
                 })
                 .collect();
-            check.holds(
+            let copies = || {
                 chunk
                     .iter()
-                    .map(|uid| &plan.listed[&(f.name.clone(), *uid)].1),
-            )?;
+                    .map(|uid| &plan.listed[&(f.name.clone(), *uid)].1)
+            };
+            check.holds(copies())?;
+            let before = if canary { Some(check.lasting()?) } else { None };
+            // For good, the first message goes by way of the Trash folder, so that it can be had back.
+            let trash = plan.trash.as_deref().unwrap_or_default();
+            let staged =
+                canary && plan.mode == Mode::Delete && !trash.is_empty() && trash != f.name;
+            let next = if staged {
+                let next = conn.examine(trash)?.uidnext;
+                select_same(conn, f)?;
+                next
+            } else {
+                0
+            };
             journal.record(State::Moving, &records)?;
-            if plan.mode == Mode::Trash && conn.has_move() {
+            let to_trash = plan.mode == Mode::Trash || staged;
+            if to_trash && conn.has_move() {
                 // One step: a stopped run leaves no second copy behind.
-                conn.uid_move(&set, plan.trash.as_deref().unwrap_or_default())?;
-                journal.record(State::Moved, &records)?;
-                done.removed += chunk.len() as u64;
-                continue;
+                conn.uid_move(&set, trash)?;
+            } else {
+                if to_trash {
+                    // The copy comes first: if it fails, nothing has left the folder.
+                    conn.uid_copy(&set, trash)?;
+                }
+                conn.uid_store_deleted(&set)?;
+                conn.uid_expunge(&set)?;
             }
-            if plan.mode == Mode::Trash {
-                // The copy comes first: if it fails, nothing has left the folder.
-                let trash = plan.trash.as_deref().unwrap_or_default();
-                conn.uid_copy(&set, trash)?;
-            }
-            conn.uid_store_deleted(&set)?;
-            conn.uid_expunge(&set)?;
             journal.record(State::Moved, &records)?;
             done.removed += chunk.len() as u64;
+            if let Some(before) = before {
+                check.still(&before, copies())?;
+                if staged {
+                    let size = plan.listed[&(f.name.clone(), chunk[0])].0;
+                    purge(conn, trash, next, size)?;
+                    check.still(&before, copies())?;
+                    select_same(conn, f)?;
+                }
+            }
         }
         // The server must agree that they are gone.
         let after = conn.examine(&f.name)?;

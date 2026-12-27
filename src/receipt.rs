@@ -31,6 +31,9 @@ pub struct Receipt {
     pub listed: u64,
     #[serde(default)]
     pub stays: BTreeMap<String, u64>,
+    /// The job, the table and the filters `verify` ran with. Receipts of older versions have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +170,7 @@ mod tests {
             too_large: 0,
             listed: 0,
             stays: BTreeMap::new(),
+            fingerprint: None,
         }
     }
 

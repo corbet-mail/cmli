@@ -317,7 +317,7 @@ pub(super) fn execute(conn: &mut Connection, job: &Job, work: &Work) -> Result<D
     let server = job.target()?.url.clone();
     let mut check = target::Check::connect(job, work.moves.iter().map(|i| &i.kept))?;
     let mut done = Done::default();
-    for batch in batches(&work.moves) {
+    for (n, batch) in batches(&work.moves).enumerate() {
         let records: Vec<Record> = batch
             .iter()
             .map(|i| {
@@ -335,9 +335,13 @@ pub(super) fn execute(conn: &mut Connection, job: &Job, work: &Work) -> Result<D
             .collect();
         check.holds(batch.iter().map(|i| &i.kept))?;
         journal.record(State::Moving, &records)?;
+        let before = if n == 0 { Some(check.lasting()?) } else { None };
         move_batch(conn, work, batch)?;
         journal.record(State::Moved, &records)?;
         done.removed += batch.len() as u64;
+        if let Some(before) = before {
+            check.still(&before, batch.iter().map(|i| &i.kept))?;
+        }
     }
     Ok(done)
 }
@@ -380,6 +384,7 @@ mod tests {
                 too_large: 0,
                 listed: 0,
                 stays: BTreeMap::new(),
+                fingerprint: None,
             };
             let listed = [Folder {
                 name: folder.into(),
