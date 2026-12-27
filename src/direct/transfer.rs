@@ -125,7 +125,10 @@ pub(super) fn upload(
     a: &AccountId,
     messages: &[&Message],
 ) -> Result<Vec<std::result::Result<String, String>>> {
-    let side_by_side = client.limits().max_concurrent_upload.min(messages.len());
+    // Half of what the server allows: the limit counts per person, and a copy that runs for days must leave
+    // room for the mail program the same person has open (it was refused about one request in ten).
+    let allowed = client.limits().max_concurrent_upload;
+    let side_by_side = allowed.div_ceil(2).max(1).min(messages.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out: Vec<Mutex<Option<cmll::Result<String>>>> =
         messages.iter().map(|_| Mutex::new(None)).collect();
