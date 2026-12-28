@@ -562,7 +562,8 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                 } else {
                     say!(
                         out,
-                        "{tag} NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)\r\n"
+                        "{tag} NO [AUTHENTICATIONFAILED] Invalid credentials (Failure) for {blob} {}\r\n",
+                        String::from_utf8_lossy(fields.last().unwrap_or(&&b""[..]))
                     );
                 }
             }

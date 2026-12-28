@@ -488,6 +488,8 @@ impl Connection {
     /// Signs in. `act_as` is the SASL authorization identity of a master-user login.
     pub fn login(&mut self, user: &str, act_as: Option<&str>, password: &Secret) -> Result<()> {
         let plain = self.caps.contains("AUTH=PLAIN");
+        // The password as it goes over the line, when that is another text.
+        let mut sent = String::new();
         let reply = if plain || act_as.is_some() {
             if !plain {
                 return Err(Error::Source(
@@ -501,6 +503,7 @@ impl Connection {
             blob.push(0);
             blob.extend_from_slice(password.expose().as_bytes());
             let encoded = base64::engine::general_purpose::STANDARD.encode(&blob);
+            sent.clone_from(&encoded);
             if self.caps.contains("SASL-IR") {
                 self.run(&format!("AUTHENTICATE PLAIN {encoded}"), None)?
             } else {
@@ -516,13 +519,20 @@ impl Connection {
                     "the user name or password holds a control character".into(),
                 ));
             };
+            sent.clone_from(&p);
             self.run(&format!("LOGIN {u} {p}"), None)?
         };
         if reply.status != Status::Ok {
-            // The text is the server's; the credentials are never part of it.
+            // The text is the server's, and a server may repeat what it was sent.
+            let mut said = reply.text.clone();
+            for secret in [password.expose(), sent.as_str()] {
+                if !secret.is_empty() {
+                    said = said.replace(secret, "<redacted>");
+                }
+            }
             return Err(match classify(reply.code.as_deref(), &reply.text) {
-                Refusal::Wall => Error::Wall(reply.text),
-                _ => Error::Source(format!("the login was refused: {}", reply.text)),
+                Refusal::Wall => Error::Wall(said),
+                _ => Error::Source(format!("the login was refused: {said}")),
             });
         }
         self.refresh_capabilities()

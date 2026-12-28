@@ -20,9 +20,10 @@ impl SecretRef {
     pub fn parse(text: &str) -> Result<SecretRef> {
         if let Some(name) = text.strip_prefix("env:") {
             if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                return Err(Error::Config(format!(
-                    "`{text}` is not a valid environment reference (env:NAME)"
-                )));
+                // Not echoed: what stands here by mistake is most likely the secret itself.
+                return Err(Error::Config(
+                    "`env:` needs the name of an environment variable (env:NAME)".into(),
+                ));
             }
             Ok(SecretRef::Env(name.to_owned()))
         } else if let Some(path) = text.strip_prefix("file:") {
@@ -123,7 +124,8 @@ mod tests {
     #[test]
     fn an_environment_name_must_be_a_name() {
         assert!(SecretRef::parse("env:").is_err());
-        assert!(SecretRef::parse("env:A B").is_err());
+        let err = SecretRef::parse("env:hunter2!").unwrap_err().to_string();
+        assert!(!err.contains("hunter2"), "{err}");
     }
 
     #[test]

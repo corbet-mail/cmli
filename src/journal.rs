@@ -189,9 +189,6 @@ impl Journal {
             serde_json::to_writer(&mut text, &line).map_err(|e| Error::Io(e.to_string()))?;
             text.push(b'\n');
         }
-        // A line cut short by an earlier stop must not end up in the middle of the file.
-        let bytes = self.bytes()?;
-        let whole = finished(&bytes);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -200,6 +197,11 @@ impl Journal {
             options.mode(0o600);
         }
         let mut f = options.open(&self.path).map_err(|e| self.io(e))?;
+        // Jobs with inventories of their own can share this file: the length is read and the lines are added by
+        // one of them at a time. The lock goes with the file.
+        f.lock().map_err(|e| self.io(e))?;
+        // A line cut short by an earlier stop must not end up in the middle of the file.
+        let whole = finished(&self.bytes()?);
         f.set_len(whole as u64)
             .and_then(|()| std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0)))
             .and_then(|_| f.write_all(&text))
@@ -211,4 +213,46 @@ impl Journal {
 /// The length of the lines that have their line end.
 fn finished(bytes: &[u8]) -> usize {
     bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_jobs_adding_to_one_journal_lose_no_line() {
+        let path = std::env::temp_dir().join(format!("cmli-two-writers-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let journal = || Journal {
+            path: path.clone(),
+            source: Place {
+                url: "imaps://mail.example.org".into(),
+                who: "a".into(),
+                act_as: None,
+            },
+            inventory: None,
+        };
+        std::thread::scope(|scope| {
+            for job in 0..4 {
+                let journal = journal();
+                scope.spawn(move || {
+                    for uid in 0..100 {
+                        let record = Record {
+                            gm: None,
+                            folder: format!("job {job}"),
+                            uidvalidity: 1,
+                            uid,
+                            sha256: "00".repeat(32),
+                            size: 1,
+                            server: "s".into(),
+                            account: "a".into(),
+                        };
+                        journal.record(State::Moving, &[record]).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(journal().read().unwrap().len(), 400);
+        std::fs::remove_file(&path).unwrap();
+    }
 }

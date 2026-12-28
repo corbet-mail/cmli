@@ -725,7 +725,7 @@ pub(super) fn taken_over(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::direct::SCHEMA;
+    use crate::direct::prepare;
     use crate::sorting::Item;
 
     fn message(uidvalidity: u64, uid: u64) -> Message {
@@ -756,7 +756,7 @@ mod tests {
     #[test]
     fn without_googles_id_only_a_renumbered_folder_hands_a_proof_on() {
         let store = Store::open(None, "test").unwrap();
-        store.db().execute_batch(SCHEMA).unwrap();
+        prepare(store.db()).unwrap();
         store
             .db()
             .execute(

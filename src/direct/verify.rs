@@ -6,7 +6,7 @@
 
 use super::plan::largest_taken;
 use super::target::{Held, Target, digests, every_email, held, mailbox_of, target, target_key};
-use super::{Key, SCHEMA, carried, key, sql, utc};
+use super::{Key, carried, key, prepare, sql, utc};
 use crate::disposable::disposable;
 use crate::error::{Error, Result};
 use crate::inventory::Store;
@@ -191,7 +191,7 @@ fn still_held(t: &Target, emptied: &[Record], listed: &mut Vec<(String, Listed)>
 
 /// Asks every target account anew.
 pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
-    store.db().execute_batch(SCHEMA).map_err(sql)?;
+    prepare(store.db())?;
     // What `empty` took from the source is on record beside the receipt, whatever the inventory still knows.
     // a job with no place for a receipt has none for a journal either, so `empty` never ran for it
     let emptied = match job.receipt_path() {

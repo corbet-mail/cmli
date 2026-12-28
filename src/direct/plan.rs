@@ -4,7 +4,7 @@
 //! What a run would do, and what it refuses before anything is read.
 
 use super::target::{Target, mailbox_of, target, target_key};
-use super::{SCHEMA, handled, key, sql};
+use super::{handled, key, prepare};
 use crate::error::{Error, Result};
 use crate::inventory::Store;
 use crate::job::Job;
@@ -148,7 +148,7 @@ pub(super) fn plan_for(job: &Job, t: &Target, work: &Work, items: &[&Item]) -> R
 
 /// What a run would bring now; nothing is read from the source and nothing is changed.
 pub fn plan(job: &Job, store: &Store, work: &Work, limit: Option<usize>) -> Result<Plan> {
-    store.db().execute_batch(SCHEMA).map_err(sql)?;
+    prepare(store.db())?;
     let names: Vec<String> = work.accounts.iter().map(|a| a.name.clone()).collect();
     let t = Target::connect(job, &names)?;
     let done = handled(store)?;

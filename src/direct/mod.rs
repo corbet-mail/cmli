@@ -45,7 +45,7 @@ const BATCH_MESSAGES: usize = 100;
 /// A server that asks for a longer wait ends the run; the next one goes on.
 const LONGEST_WAIT: Duration = Duration::from_secs(300);
 
-pub const SCHEMA: &str = "
+const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS arrived(
   folder TEXT NOT NULL,
   uidvalidity INTEGER NOT NULL,
@@ -98,6 +98,27 @@ CREATE TABLE IF NOT EXISTS wrong_sent(
 -- the contents an account held when the last run began: none of them is a message of an interrupted batch
 CREATE TABLE IF NOT EXISTS before(account TEXT NOT NULL, blob TEXT NOT NULL, PRIMARY KEY(account, blob));
 ";
+
+/// Makes the tables, and gives those of an earlier version what they lack.
+pub fn prepare(db: &rusqlite::Connection) -> Result<()> {
+    db.execute_batch(SCHEMA).map_err(sql)?;
+    for column in ["gm", "why"] {
+        let there: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('arrived') WHERE name = ?1)",
+                [column],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        if !there {
+            db.execute_batch(&format!(
+                "ALTER TABLE arrived ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+            ))
+            .map_err(sql)?;
+        }
+    }
+    Ok(())
+}
 
 /// What names a message at the source: folder, `UIDVALIDITY` and uid. Inventory ids are reused.
 pub(super) type Key = (String, u64, u64);
@@ -338,7 +359,7 @@ pub fn run(
     out: &mut dyn Write,
     summary: &mut Summary,
 ) -> Result<()> {
-    store.db().execute_batch(SCHEMA).map_err(sql)?;
+    prepare(store.db())?;
     let names: Vec<String> = work.accounts.iter().map(|a| a.name.clone()).collect();
     let t = Target::connect(job, &names)?;
     summary.adopted = resume(store, &t)?;
@@ -414,6 +435,25 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ledger_of_an_earlier_version_is_taken_over() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE arrived(folder TEXT NOT NULL, uidvalidity INTEGER NOT NULL, uid INTEGER NOT NULL,
+               state TEXT NOT NULL, sha256 TEXT NOT NULL DEFAULT '', PRIMARY KEY(folder, uidvalidity, uid));
+             INSERT INTO arrived VALUES('INBOX', 1, 2, 'done', 'x');",
+        )
+        .unwrap();
+        prepare(&db).unwrap();
+        prepare(&db).unwrap();
+        let row: (String, String, String) = db
+            .query_row("SELECT state, gm, why FROM arrived", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("done".into(), String::new(), String::new()));
+    }
 
     #[test]
     fn only_five_keywords_are_carried_and_dates_are_written_in_utc() {
