@@ -22,7 +22,7 @@ serde_json = "1"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 sha2 = "0.11"
 base64 = "0.23"
-cmll = { git = "https://git.corbet.ch/corbet-mail/cmll.git", rev = "d187c1c0ddfac8af954892c74bebb92e9a7ad141" }
+cmll = { git = "https://git.corbet.ch/corbet-mail/cmll.git", rev = "a885a7ea2a5fa09f3d07453324e2ac589e79e89a" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 ureq = { version = "3.6", default-features = false, features = ["rustls", "json"] }
