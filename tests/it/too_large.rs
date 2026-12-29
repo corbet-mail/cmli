@@ -313,11 +313,16 @@ fn no_check_goes_on_beside_an_earlier_receipt() {
 /// The archive names a message by folder, UIDVALIDITY and uid, and so does the archive of any other mailbox.
 #[test]
 fn a_mail_without_message_id_is_compared_by_its_content() {
-    let plain = |word: &str| format!("Subject: note\r\n\r\n{word}\r\n").into_bytes();
-    for (archived, proven) in [(plain("ours"), 1), (plain("else"), 0)] {
+    // no header, or one that names nothing
+    let plain = |id: &str, word: &str| format!("{id}Subject: note\r\n\r\n{word}\r\n").into_bytes();
+    for (id, archived, proven) in [
+        ("", plain("", "ours"), 1),
+        ("", plain("", "else"), 0),
+        ("Message-ID: <>\r\n", plain("Message-ID: <>\r\n", "else"), 0),
+    ] {
         let mut c = case();
         c.messages = vec![archived];
-        c.fake.state.lock().unwrap().folders[0].messages = vec![msg(1, &[], plain("ours"))];
+        c.fake.state.lock().unwrap().folders[0].messages = vec![msg(1, &[], plain(id, "ours"))];
         archive(&c.dir.path().join("archive.sqlite"), &c.messages);
         let target = jmap(100_000, c.messages.clone());
         let report = verify::run(

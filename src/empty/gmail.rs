@@ -42,6 +42,13 @@ pub(super) struct Work {
     moves: Vec<Item>,
 }
 
+impl Work {
+    /// The copies at the target that prove the messages to be moved.
+    pub(super) fn copies(&self) -> impl Iterator<Item = &Arrived> {
+        self.moves.iter().map(|i| &i.kept)
+    }
+}
+
 /// A folder's messages by uid: size and Gmail id.
 fn contents(conn: &mut Connection, name: &str) -> Result<(Selected, ByUid)> {
     let sel = conn.examine(name)?;
@@ -312,10 +319,14 @@ fn batches(items: &[Item]) -> impl Iterator<Item = &[Item]> {
         .chain(rest.chunks(BATCH))
 }
 
-pub(super) fn execute(conn: &mut Connection, job: &Job, work: &Work) -> Result<Done> {
+pub(super) fn execute(
+    conn: &mut Connection,
+    job: &Job,
+    work: &Work,
+    check: &mut target::Check,
+) -> Result<Done> {
     let journal = Journal::of(job)?;
     let server = job.target()?.url.clone();
-    let mut check = target::Check::connect(job, work.moves.iter().map(|i| &i.kept))?;
     let mut done = Done::default();
     for (n, batch) in batches(&work.moves).enumerate() {
         let records: Vec<Record> = batch

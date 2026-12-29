@@ -171,17 +171,13 @@ fn decode_words(value: &[u8]) -> String {
 /// The first Message-ID of a header block: the text between `<` and `>` when there is one.
 pub fn message_id(block: &[u8]) -> Option<String> {
     let value = values(block, "message-id").into_iter().next()?;
-    if let (Some(open), Some(close)) = (value.find('<'), value.rfind('>'))
-        && open < close
-    {
-        return Some(value[open + 1..close].trim().to_owned());
-    }
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
+    let id = match (value.find('<'), value.rfind('>')) {
+        (Some(open), Some(close)) if open < close => &value[open + 1..close],
+        _ => value.as_str(),
+    };
+    // `<>` names nothing
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
 /// The addresses of an address header (`To`, `Cc`, `From`, `Delivered-To` ...), lowercased, in order, without

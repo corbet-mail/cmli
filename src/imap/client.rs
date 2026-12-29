@@ -487,9 +487,34 @@ impl Connection {
 
     /// Signs in. `act_as` is the SASL authorization identity of a master-user login.
     pub fn login(&mut self, user: &str, act_as: Option<&str>, password: &Secret) -> Result<()> {
-        let plain = self.caps.contains("AUTH=PLAIN");
         // The password as it goes over the line, when that is another text.
         let mut sent = String::new();
+        let answer = self.sign_in(user, act_as, password, &mut sent);
+        // The text is the server's, whichever way it comes, and a server may repeat what it was sent.
+        let clean = |mut said: String| {
+            for secret in [password.expose(), sent.as_str()] {
+                if !secret.is_empty() {
+                    said = said.replace(secret, "<redacted>");
+                }
+            }
+            said
+        };
+        match answer {
+            Ok(()) => self.refresh_capabilities(),
+            Err(Error::Source(said)) => Err(Error::Source(clean(said))),
+            Err(Error::Wall(said)) => Err(Error::Wall(clean(said))),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn sign_in(
+        &mut self,
+        user: &str,
+        act_as: Option<&str>,
+        password: &Secret,
+        sent: &mut String,
+    ) -> Result<()> {
+        let plain = self.caps.contains("AUTH=PLAIN");
         let reply = if plain || act_as.is_some() {
             if !plain {
                 return Err(Error::Source(
@@ -523,19 +548,12 @@ impl Connection {
             self.run(&format!("LOGIN {u} {p}"), None)?
         };
         if reply.status != Status::Ok {
-            // The text is the server's, and a server may repeat what it was sent.
-            let mut said = reply.text.clone();
-            for secret in [password.expose(), sent.as_str()] {
-                if !secret.is_empty() {
-                    said = said.replace(secret, "<redacted>");
-                }
-            }
             return Err(match classify(reply.code.as_deref(), &reply.text) {
-                Refusal::Wall => Error::Wall(said),
-                _ => Error::Source(format!("the login was refused: {said}")),
+                Refusal::Wall => Error::Wall(reply.text),
+                _ => Error::Source(format!("the login was refused: {}", reply.text)),
             });
         }
-        self.refresh_capabilities()
+        Ok(())
     }
 
     /// One command, one attempt. `continuation` answers a `+` request (SASL without an initial response).

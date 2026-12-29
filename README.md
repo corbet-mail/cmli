@@ -584,10 +584,12 @@ is refused.
   The receipt holds a fingerprint of the job, the sorting table and every filter: after a change of any of them,
   and for a receipt of an older version or one dated in the future, `verify` has to run again;
 * source and target must not be one mailbox. A job that names the same host and account twice is refused. Since
-  one mailbox can have two names, the first portion is a single message, and the target is asked again after it
-  left; if a copy went with it, the run stops. That message always goes to the Trash folder and stays there, with
-  `delete` too, so that it can be had back; if it does not arrive there, the run stops. A source without a Trash
-  folder is refused;
+  one mailbox can have two names, an empty folder with a name nobody has (`cmli-is-this-one-mailbox-...`) is made
+  at the target before anything leaves; if the source shows it, the run is refused. The folder goes again at once.
+  A target that makes no folder for the login is refused too;
+* the first portion is a single message, and the target is asked again after it left; if anything went there with
+  it, the run stops. With `delete`, too, that message goes to the Trash folder where there is one, and stays
+  there. Do not empty a mailbox that another program keeps in step with the target;
 * only the receipt's UIDs are touched, and only those whose size is still the one that was proven;
 * `--limit N` takes the next N proven messages that can still be moved, for a supervised first trial or for
   equal portions;

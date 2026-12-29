@@ -685,32 +685,50 @@ fn the_first_portion_is_one_mail_whose_copy_is_asked_for_again_after_it_left() {
     );
 }
 
+/// The target makes an empty folder and the source shows it: nothing has moved yet when that is noticed.
 #[test]
-fn a_first_mail_that_did_not_reach_the_trash_stops_the_run() {
-    // the owner files it elsewhere in the same second: the server says OK, and it proves nothing about the rest
+fn one_mailbox_under_two_names_is_asked_for_before_anything_leaves() {
     for mode in [Mode::Trash, Mode::Delete] {
-        let c = case(
-            |s| {
-                s.offer_move = true;
-                s.taken_before_move = Some("Receipts".into());
-            },
-            |_| {},
-        );
+        let c = case(|s| s.offer_move = true, |_| {});
+        let source = c.fake.state.clone();
+        c.held.state().on_make = Some(Box::new(move |name| {
+            let shown = folder(&format!("Shared/person/{name}"), &[], vec![]);
+            source.lock().unwrap().folders.push(shown);
+        }));
         let phrase = plan_phrase(&c, mode);
-        let err = empty::run(&c.job, mode, None, Some(&phrase), quick(), &mut Vec::new())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("did not arrive"), "{err}");
-        assert_eq!(uids(&c, "INBOX"), [2, 3, 4]);
-        assert_eq!(uids(&c, "Receipts").len(), 2);
+        let carry = || {
+            empty::run(&c.job, mode, None, Some(&phrase), quick(), &mut Vec::new())
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(carry().contains("one mailbox under two names"));
+        assert_eq!(write_verbs(&c), Vec::<String>::new());
+        assert_eq!(c.held.state().made, Vec::<String>::new(), "it goes again");
+        assert!(cmli::journal::records(&c.job).unwrap().is_empty());
+
+        // and a target that cannot be asked is no yes
+        c.held.state().no_new_folder = true;
+        assert!(carry().contains("cannot be asked"));
+        assert_eq!(uids(&c, "INBOX"), [1, 2, 3, 4]);
     }
 }
 
 #[test]
-fn deleting_needs_a_trash_folder_for_the_first_mail() {
+fn deleting_works_without_a_trash_folder() {
     let c = case(|s| s.folders.retain(|f| f.name != "Trash"), |_| {});
-    let err = empty::plan(&c.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
-    assert!(err.to_string().contains("no Trash folder"), "{err}");
+    let phrase = plan_phrase(&c, Mode::Delete);
+    let done = empty::run(
+        &c.job,
+        Mode::Delete,
+        None,
+        Some(&phrase),
+        quick(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(done.unwrap().removed, 4);
+    assert_eq!(uids(&c, "INBOX"), [4]);
+    assert_eq!(c.held.state().made, Vec::<String>::new());
 }
 
 #[test]

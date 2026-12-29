@@ -112,8 +112,6 @@ pub struct State {
     /// Offer MOVE on a server that is not Gmail (a Gmail-flavoured one always does, unless `no_move`).
     pub offer_move: bool,
     pub no_move: bool,
-    /// Just before the next `UID MOVE` somebody else moves the same messages into this folder.
-    pub taken_before_move: Option<String>,
     /// Where a Gmail-flavoured server departs from what is expected of it.
     pub hostile: Option<Hostile>,
     /// Drop the connection instead of answering the n-th `UID MOVE`, after doing it or without doing it.
@@ -845,9 +843,6 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                             return;
                         }
                         let dest = args.trim().trim_matches('"').to_owned();
-                        if let Some(elsewhere) = st.taken_before_move.take() {
-                            move_messages(&mut st, &name, &elsewhere, &set);
-                        }
                         move_messages(&mut st, &name, &dest, &set);
                         if st.mail_on_move {
                             st.mail_on_move = false;

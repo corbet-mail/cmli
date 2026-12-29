@@ -730,3 +730,115 @@ fn the_receipt_after_a_limited_run_says_first_that_it_is_partial() {
     let said = case.done("verify");
     assert!(!said.contains("PARTIAL"), "{said}");
 }
+
+/// Source and target are one account of one real server, under two names the job cannot tell apart. The receipt
+/// is as good as any; the empty folder made at the target is what tells.
+#[test]
+fn empty_refuses_a_real_mailbox_that_is_its_own_target() {
+    let Some(t) = stalwart::server_tools("receipt_itself") else {
+        return;
+    };
+    let server = Server::start(&t);
+    let who = server.new_account();
+    let raw = mail(
+        &[("Message-ID", "<only@example.org>"), ("Subject", "x")],
+        "only copy",
+    );
+    server.append(&who, "INBOX", "", "18-Mar-2024 13:00:00 +0000", &raw);
+    let dir = TempDir::new("itself");
+    let pw = dir.write("pw", &who.password);
+    let job = |source: &str| {
+        let text = format!(
+            "[source]\nkind = \"imap\"\nurl = \"imap://{source}:{}\"\nuser = \"{}\"\npassword = \"file:{}\"\nallow_cleartext = true\n\n[target]\nurl = \"http://127.0.0.1:{}\"\nuser = \"{}\"\npassword = \"file:{}\"\naccount = \"{}\"\n\n[archive]\npath = \"{}\"\n",
+            server.imap,
+            who.user,
+            pw.display(),
+            server.http,
+            who.user,
+            pw.display(),
+            who.user,
+            dir.path().join("a.sqlite").display()
+        );
+        cmli::job::Job::parse(&text, "test")
+    };
+    let job = job("0.0.0.0").unwrap();
+    let opts = || cmli::imap::Options {
+        allow_cleartext: true,
+        ..cmli::imap::Options::default()
+    };
+    let listed = cmli::verify::list_imap(&job, opts(), 0).unwrap();
+    assert_eq!(listed.len(), 1);
+    let login = cmll::Login::basic(
+        &format!("http://127.0.0.1:{}", server.http),
+        &who.user,
+        cmll::Secret::new(&who.password),
+    )
+    .keep_origin();
+    let client = cmll::Client::connect(&login).unwrap();
+    let a = client.account(&who.user).unwrap();
+    let ids = client
+        .ids(&a, "Email", cmll::Value::Null, cmll::Value::Null)
+        .unwrap();
+    let got = client.get(&a, "Email", &ids, &["id", "blobId"]).unwrap();
+    let blob = got.list[0]["blobId"].as_str().unwrap().to_owned();
+    let digest = cmll::mail::digests(&client, &a, std::slice::from_ref(&blob)).unwrap()[&blob];
+    let place = |url: &str| cmli::receipt::Place {
+        url: url.to_owned(),
+        who: who.user.clone(),
+        act_as: None,
+    };
+    let receipt = Receipt {
+        version: cmli::receipt::VERSION,
+        created: cmli::receipt::now(),
+        source: place(job.source.url.as_deref().unwrap()),
+        target: place(&job.target().unwrap().url),
+        folders: vec![cmli::receipt::Folder {
+            name: listed[0].folder.clone(),
+            uidvalidity: listed[0].uidvalidity,
+            messages: vec![(listed[0].uid, listed[0].size)],
+            gm_msgids: Default::default(),
+            arrived: [(
+                listed[0].uid,
+                cmli::receipt::Arrived {
+                    account: who.user.clone(),
+                    blob,
+                    sha256: digest.iter().map(|b| format!("{b:02x}")).collect(),
+                },
+            )]
+            .into(),
+        }],
+        target_limit: None,
+        too_large: 0,
+        listed: 0,
+        stays: Default::default(),
+        fingerprint: Some(job.fingerprint().unwrap()),
+    };
+    receipt.write(&job.receipt_path().unwrap()).unwrap();
+    let phrase = cmli::empty::plan(
+        &job,
+        cmli::empty::Mode::Delete,
+        None,
+        opts(),
+        cmli::receipt::now(),
+    )
+    .unwrap()
+    .phrase;
+    let err = cmli::empty::run(
+        &job,
+        cmli::empty::Mode::Delete,
+        None,
+        Some(&phrase),
+        opts(),
+        &mut Vec::new(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("one mailbox under two names"), "{err}");
+    let folders = server.read(&who);
+    assert_eq!(folders["INBOX"].len(), 1, "the only copy is still there");
+    assert!(
+        !folders.keys().any(|f| f.contains("one-mailbox")),
+        "{:?}",
+        folders.keys()
+    );
+}

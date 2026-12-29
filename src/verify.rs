@@ -350,7 +350,8 @@ fn take_too_large(
 }
 
 /// Lists the source's messages the import reads, with their folder identity.
-pub fn list_imap(job: &Job, opts: imap::Options) -> Result<Vec<SourceMsg>> {
+/// A message without a Message-ID is read whole and hashed, up to the size `hash_up_to`.
+pub fn list_imap(job: &Job, opts: imap::Options, hash_up_to: u64) -> Result<Vec<SourceMsg>> {
     let s = &job.source;
     let password = s
         .password
@@ -408,7 +409,7 @@ pub fn list_imap(job: &Job, opts: imap::Options) -> Result<Vec<SourceMsg>> {
             }
             let mut nameless: HashMap<u64, &mut SourceMsg> = out[from..]
                 .iter_mut()
-                .filter(|m| m.message_id.is_none() && !m.deleted)
+                .filter(|m| m.message_id.is_none() && !m.deleted && m.size <= hash_up_to)
                 .map(|m| (m.uid, m))
                 .collect();
             let uids: BTreeSet<u64> = nameless.keys().copied().collect();
@@ -568,7 +569,7 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
             ));
         }
         SourceKind::Imap => {
-            let mut source = list_imap(job, opts)?;
+            let mut source = list_imap(job, opts, limit.unwrap_or(u64::MAX))?;
             let target = read_target(job, &archive)?;
             let too_large = take_too_large(&mut source, &archive, &target, limit);
             let gm = source

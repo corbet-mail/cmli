@@ -441,7 +441,7 @@ fn source_over(job: &Job, max: u64) -> Result<u64> {
                 allow_cleartext: job.source.allow_cleartext,
                 ..crate::imap::Options::default()
             };
-            n = verify::list_imap(job, opts)?
+            n = verify::list_imap(job, opts, 0)?
                 .iter()
                 .filter(|m| !m.deleted && m.size > max)
                 .count() as u64;

@@ -441,8 +441,12 @@ mod tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE arrived(folder TEXT NOT NULL, uidvalidity INTEGER NOT NULL, uid INTEGER NOT NULL,
-               state TEXT NOT NULL, sha256 TEXT NOT NULL DEFAULT '', PRIMARY KEY(folder, uidvalidity, uid));
-             INSERT INTO arrived VALUES('INBOX', 1, 2, 'done', 'x');",
+               state TEXT NOT NULL, sha256 TEXT NOT NULL DEFAULT '', account TEXT NOT NULL DEFAULT '',
+               target TEXT NOT NULL DEFAULT '', mailbox TEXT NOT NULL DEFAULT '', since TEXT NOT NULL DEFAULT '',
+               email TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, blob TEXT NOT NULL DEFAULT '',
+               flags TEXT NOT NULL DEFAULT '', received INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY(folder, uidvalidity, uid));
+             INSERT INTO arrived(folder, uidvalidity, uid, state, sha256) VALUES('INBOX', 1, 2, 'done', 'x');",
         )
         .unwrap();
         prepare(&db).unwrap();

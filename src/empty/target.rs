@@ -7,9 +7,18 @@ use crate::disposable::disposable;
 use crate::error::{Error, Result};
 use crate::job::Job;
 use crate::receipt::Arrived;
-use cmll::{AccountId, Client, Login, Secret, Value, mail};
+use cmll::{AccountId, Client, Login, Secret, Set, Value, mail};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
+
+/// A number nobody can have used before: the standard library's hasher starts from the system's randomness.
+fn random() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+}
 
 fn failed(e: cmll::Error) -> Error {
     match e {
@@ -109,6 +118,80 @@ impl Check {
         Ok(Check { client, accounts })
     }
 
+    /// Source and target must not be one mailbox under two names: emptying the one would empty the other. That
+    /// is asked, not guessed: an empty folder with a name nobody has is made at the target, and the source must
+    /// not show it. No mail is touched for it.
+    pub(super) fn apart(&self, at_source: impl FnOnce() -> Result<Vec<String>>) -> Result<()> {
+        let name = format!(
+            "cmli-is-this-one-mailbox-{:016x}{:016x}",
+            random(),
+            random()
+        );
+        let mut made = Vec::new();
+        let mut answer = Ok(());
+        for account in self.accounts.values() {
+            match self.make(&account.id, &name) {
+                Ok(id) => made.push((&account.id, id)),
+                Err(e) => {
+                    answer = Err(e);
+                    break;
+                }
+            }
+        }
+        if answer.is_ok() {
+            answer = at_source().and_then(|folders| {
+                // with a prefix where the source shows the folders of others
+                if folders.iter().any(|f| f.contains(&name)) {
+                    return Err(Error::Refused(
+                        "source and target are one mailbox under two names: a folder just made at the \
+                         target shows up at the source. Nothing was removed"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            });
+        }
+        // It goes again whatever the answer was.
+        for (a, id) in made {
+            let gone = self
+                .client
+                .set(
+                    a,
+                    "Mailbox",
+                    Set {
+                        destroy: vec![id],
+                        ..Set::default()
+                    },
+                )
+                .map_err(failed)?;
+            if !gone.not_destroyed.is_empty() {
+                return Err(Error::Target(format!(
+                    "the empty folder {name} could not be removed again: remove it, nothing else was touched"
+                )));
+            }
+        }
+        answer
+    }
+
+    fn make(&self, a: &AccountId, name: &str) -> Result<String> {
+        let new = json!({"name": name, "parentId": null, "isSubscribed": true});
+        let change = Set {
+            create: [("new".to_owned(), new)].into_iter().collect(),
+            ..Set::default()
+        };
+        let answer = self.client.set(a, "Mailbox", change).map_err(failed)?;
+        answer.created_id("new").map(str::to_owned).ok_or_else(|| {
+            let why = answer
+                .not_created
+                .get("new")
+                .map_or("no reason given", |r| r.kind.as_str());
+            Error::Refused(format!(
+                "the target makes no folder for this login ({why}), so it cannot be asked whether source and \
+                 target are one mailbox: nothing was removed"
+            ))
+        })
+    }
+
     /// How many emails of each content last, in every listed account.
     pub(super) fn lasting(&mut self) -> Result<HashMap<(String, String), u64>> {
         let mut out = HashMap::new();
@@ -125,9 +208,9 @@ impl Check {
         Ok(out)
     }
 
-    /// Asked right after the first message left the source: did anything go at the target with it? One mailbox
-    /// can have two names, and then the removal takes the copy too. The proving copy is not enough to ask for,
-    /// since a twin of the same content may stand in for the one that went.
+    /// The second line behind `apart`, asked right after the first message left the source: did anything go at
+    /// the target with it? The proving copy is not enough to ask for, since a twin of the same content may
+    /// stand in for the one that went.
     pub(super) fn still<'a>(
         &mut self,
         before: &HashMap<(String, String), u64>,

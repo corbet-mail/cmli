@@ -98,8 +98,9 @@ impl Trial {
                 )
             })
             .collect();
-        // both ways need it: the first message goes there whatever the way
-        folders.push(folder("Trash", &["\\Trash"], vec![]));
+        if trash {
+            folders.push(folder("Trash", &["\\Trash"], vec![]));
+        }
         let had = count(
             numbers
                 .iter()
@@ -307,7 +308,7 @@ fn trial(seed: u64) {
     t.done(&["verify"], seed);
     if which == 2 {
         for _ in 0..deaths {
-            let (at, carried) = die(43);
+            let (at, carried) = die(51);
             t.empty(at, carried);
             t.nothing_lost(seed, "empty killed");
         }

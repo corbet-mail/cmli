@@ -1203,6 +1203,13 @@ pub(crate) fn light() -> (String, Arc<Mutex<Light>>) {
                 }
                 json!({"oldState": state, "newState": l.emails.len().to_string(), "created": created, "notCreated": null})
             }
+            // the empty folder `empty` asks with: made and removed, never shown by the source
+            "Mailbox/set" => match args["create"].get("new") {
+                Some(new) => {
+                    json!({"oldState": "m", "newState": "m", "created": {"new": {"id": new["name"]}}})
+                }
+                None => json!({"oldState": "m", "newState": "m", "destroyed": args["destroy"]}),
+            },
             other => panic!("{other}"),
         };
         json!({"methodResponses": [[method, result, q["methodCalls"][0][2]]], "sessionState": "s"})

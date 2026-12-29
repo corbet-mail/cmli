@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
+pub type Tell = Box<dyn Fn(&str) + Send>;
+
 #[derive(Default)]
 pub struct State {
     /// Email id (its blob id too) and its content.
@@ -22,6 +24,12 @@ pub struct State {
     /// Destroy this one when the digests are asked for the n-th time.
     pub destroy_on_ask: Option<(u32, String)>,
     pub asked: u32,
+    /// Refuse to make a folder.
+    pub no_new_folder: bool,
+    /// Told of each folder that is made, by name: how a source that is the same mailbox gets to show it.
+    pub on_make: Option<Tell>,
+    /// The folders made and not removed again.
+    pub made: Vec<String>,
     /// Email id to the mailbox it was moved to; all others are in `in`.
     pub moved: std::collections::HashMap<String, String>,
 }
@@ -94,6 +102,28 @@ fn answer(st: &mut State, name: &str, args: &Value) -> Value {
                 folder("junk", Some("junk"), None),
                 folder("below", None, Some("trash")),
             ]})
+        }
+        "Mailbox/set" => {
+            if args["create"].get("new").is_some() && st.no_new_folder {
+                return json!({"oldState": now, "newState": now,
+                              "notCreated": {"new": {"type": "forbidden"}}});
+            }
+            if let Some(new) = args["create"].get("new") {
+                let name = new["name"].as_str().unwrap().to_owned();
+                if let Some(tell) = &st.on_make {
+                    tell(&name);
+                }
+                st.made.push(name.clone());
+                return json!({"oldState": now, "newState": now, "created": {"new": {"id": name}}});
+            }
+            let destroyed: Vec<&str> = args["destroy"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            st.made.retain(|m| !destroyed.contains(&m.as_str()));
+            json!({"oldState": now, "newState": now, "destroyed": destroyed})
         }
         "Email/query" => {
             let ids: Vec<&String> = if args.get("anchor").is_some() {

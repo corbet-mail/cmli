@@ -13,6 +13,8 @@
 //! * a call without the confirmation phrase only shows the plan and the phrase, and changes nothing;
 //! * messages are removed with `UID MOVE`, or with `UID STORE` and `UID EXPUNGE`, on exact UIDs; a plain
 //!   `EXPUNGE`, which would also remove what somebody else flagged, is never sent;
+//! * before anything leaves, the target gets a folder with a name nobody has, and the source must not show it:
+//!   that is how one mailbox under two names is told;
 //! * before each portion the target is asked again for the copy that proves each of its messages;
 //! * what is taken is written down beside the receipt (see [`crate::journal`]);
 //! * with a limit, only the next that many messages that can still be moved are taken; the phrase names it;
@@ -33,7 +35,7 @@ use std::io::Write;
 pub enum Mode {
     /// Move into the Trash folder (or copy there, then remove from the folder). The provider's own retention applies.
     Trash,
-    /// Remove at once, all but the first message, which goes to the Trash folder and stays there.
+    /// Remove at once. The first message goes to the Trash folder, where there is one, and stays there.
     Delete,
 }
 
@@ -293,18 +295,13 @@ fn plan_folders(
     listed: &[Folder],
     plan: &mut Plan,
 ) -> Result<()> {
-    if plan.trash.is_none() {
+    if plan.mode == Mode::Trash && plan.trash.is_none() {
         return Err(Error::Refused(
-            "the source has no Trash folder: at least the first message goes there, so that it can be had \
-             back; create one"
-                .into(),
+            "the source has no Trash folder to move the mail into".into(),
         ));
     }
     let mut room = plan.limit.unwrap_or(usize::MAX);
-    // The Trash folder itself comes last: the first message has to be one that can go there.
-    let mut folders: Vec<&receipt::Folder> = receipt.folders.iter().collect();
-    folders.sort_by_key(|f| plan.trash.as_ref() == Some(&f.name));
-    for rf in folders {
+    for rf in &receipt.folders {
         if !listed.iter().any(|f| f.name == rf.name) {
             return Err(Error::Refused(format!(
                 "the folder {} of the receipt no longer exists",
@@ -360,20 +357,6 @@ fn select_same(conn: &mut Connection, f: &FolderPlan) -> Result<()> {
             "the folder {} was renumbered during the run; stopped",
             f.name
         )));
-    }
-    Ok(())
-}
-
-/// Did the one message just sent to the Trash folder arrive there? A server says OK also when the message was
-/// no longer in the folder, and then its leaving says nothing about the copies at the target.
-fn arrived(conn: &mut Connection, trash: &str, before: imap::client::Selected) -> Result<()> {
-    let now = conn.examine(trash)?;
-    if now.uidvalidity != before.uidvalidity || now.exists != before.exists + 1 {
-        return Err(Error::Source(
-            "the first message did not arrive in the Trash folder by itself (somebody else moves mail there \
-             just now?): nothing more is removed; run the command again"
-                .into(),
-        ));
     }
     Ok(())
 }
@@ -508,19 +491,34 @@ pub fn run(
 }
 
 fn execute(job: &Job, plan: &Plan, opts: imap::Options) -> Result<Done> {
+    let mut check = match &plan.gmail {
+        Some(work) => target::Check::connect(job, work.copies())?,
+        None => target::Check::connect(job, plan.listed.values().map(|(_, a)| a))?,
+    };
+    check.apart(|| {
+        // A session of its own: one that was open before may still show the folders of then.
+        let mut conn = open(job, opts.clone())?;
+        let folders = conn.list();
+        conn.logout();
+        Ok(folders?.into_iter().map(|f| f.name).collect())
+    })?;
     let mut conn = open(job, opts)?;
     let result = match &plan.gmail {
-        Some(work) => gmail::execute(&mut conn, job, work),
-        None => execute_on(&mut conn, job, plan),
+        Some(work) => gmail::execute(&mut conn, job, work, &mut check),
+        None => execute_on(&mut conn, job, plan, &mut check),
     };
     conn.logout();
     result
 }
 
-fn execute_on(conn: &mut Connection, job: &Job, plan: &Plan) -> Result<Done> {
+fn execute_on(
+    conn: &mut Connection,
+    job: &Job,
+    plan: &Plan,
+    check: &mut target::Check,
+) -> Result<Done> {
     let journal = Journal::of(job)?;
     let server = job.target()?.url.clone();
-    let mut check = target::Check::connect(job, plan.listed.values().map(|(_, a)| a))?;
     let mut done = Done::default();
     // The first portion is one message, and the target is asked again after it left.
     let mut first = true;
@@ -547,17 +545,11 @@ fn execute_on(conn: &mut Connection, job: &Job, plan: &Plan) -> Result<Done> {
             };
             check.holds(copies())?;
             let before = if canary { Some(check.lasting()?) } else { None };
-            // The first message always goes to the Trash folder and stays there, so that it can be had back.
+            // The first message goes to the Trash folder where that can be, and stays there to be had back.
             let trash = plan.trash.as_deref().unwrap_or_default();
-            let trash_before = if canary && trash != f.name {
-                let t = conn.examine(trash)?;
-                select_same(conn, f)?;
-                Some(t)
-            } else {
-                None
-            };
+            let to_trash =
+                plan.mode == Mode::Trash || canary && !trash.is_empty() && trash != f.name;
             journal.record(State::Moving, &records)?;
-            let to_trash = plan.mode == Mode::Trash || trash_before.is_some();
             if to_trash && conn.has_move() {
                 // One step: a stopped run leaves no second copy behind.
                 conn.uid_move(&set, trash)?;
@@ -573,10 +565,6 @@ fn execute_on(conn: &mut Connection, job: &Job, plan: &Plan) -> Result<Done> {
             done.removed += chunk.len() as u64;
             if let Some(before) = before {
                 check.still(&before, copies())?;
-            }
-            if let Some(t) = trash_before {
-                arrived(conn, trash, t)?;
-                select_same(conn, f)?;
             }
         }
         // The server must agree that they are gone.

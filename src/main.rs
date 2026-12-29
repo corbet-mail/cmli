@@ -33,7 +33,7 @@ enum EmptyMode {
     /// Move into the source's Trash folder; on a server without MOVE, copy there and then remove from the
     /// folder.
     Trash,
-    /// Remove at once, all but the first message, which goes to the Trash folder. Refused on Gmail, where
+    /// Remove at once; the first message goes to the Trash folder where there is one. Refused on Gmail, where
     /// nothing is ever removed for good by this tool.
     Delete,
 }
