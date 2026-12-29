@@ -309,3 +309,27 @@ fn no_check_goes_on_beside_an_earlier_receipt() {
         assert!(err.to_string().contains("cannot be removed"), "{err}");
     }
 }
+
+/// The archive names a message by folder, UIDVALIDITY and uid, and so does the archive of any other mailbox.
+#[test]
+fn a_mail_without_message_id_is_compared_by_its_content() {
+    let plain = |word: &str| format!("Subject: note\r\n\r\n{word}\r\n").into_bytes();
+    for (archived, proven) in [(plain("ours"), 1), (plain("else"), 0)] {
+        let mut c = case();
+        c.messages = vec![archived];
+        c.fake.state.lock().unwrap().folders[0].messages = vec![msg(1, &[], plain("ours"))];
+        archive(&c.dir.path().join("archive.sqlite"), &c.messages);
+        let target = jmap(100_000, c.messages.clone());
+        let report = verify::run(
+            &job(&c, &target, None, "true"),
+            Options {
+                allow_cleartext: true,
+                retry_base: Duration::from_millis(1),
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.verified, proven, "{:?}", report.problems);
+        assert_eq!(report.differs_from_archive, 1 - proven);
+    }
+}

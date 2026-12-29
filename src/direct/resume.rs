@@ -146,7 +146,8 @@ fn resume_account(store: &mut Store, t: &Target, name: &str, rows: &[&Open]) -> 
         let blobs: Vec<String> = candidates.iter().map(|h| h.blob.clone()).collect();
         let found = digests(&t.client, &a, &blobs)?;
         for o in rows {
-            let fits = |h: &Held| found.get(&h.blob) == Some(&o.sha);
+            // Its own date too: with the date of another of these messages it is somebody else's.
+            let fits = |h: &Held| o.could_be(h) && found.get(&h.blob) == Some(&o.sha);
             let i = candidates
                 .iter()
                 .position(|h| fits(h) && h.mailboxes.contains(&o.mailbox))

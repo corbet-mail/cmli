@@ -483,8 +483,9 @@ from folders opened read-only.
   of one that left: only Gmail's message id, or a renumbered folder, carries a proof on. So mail moved or
   renamed between runs at a source other than Gmail arrives a second time.
 * The same command goes on where it was stopped, at any step. An upload or import whose answer was lost is
-  looked up by content among what the account names as changed, so nothing arrives twice. A provider's limit
-  at the source ends the run with status 75.
+  looked up by content, date and size among what the account names as changed, after ten seconds without a
+  change there. Only an import the server carries out later than that arrives a second time: nothing is lost,
+  and `verify` counts it as a further copy. A provider's limit at the source ends the run with status 75.
 * Keywords are taken when the body is read. A later change of read, answered, flagged, draft or forwarded at
   the source is carried over by the next run as a difference, so the owner's own changes at the target stay.
 * A message deleted at the target that the source still has is brought again.
@@ -584,14 +585,18 @@ is refused.
   and for a receipt of an older version or one dated in the future, `verify` has to run again;
 * source and target must not be one mailbox. A job that names the same host and account twice is refused. Since
   one mailbox can have two names, the first portion is a single message, and the target is asked again after it
-  left; if a copy went with it, the run stops. With `delete` that message goes by way of the Trash folder where
-  there is one;
+  left; if a copy went with it, the run stops. That message always goes to the Trash folder and stays there, with
+  `delete` too, so that it can be had back; if it does not arrive there, the run stops. A source without a Trash
+  folder is refused;
 * only the receipt's UIDs are touched, and only those whose size is still the one that was proven;
 * `--limit N` takes the next N proven messages that can still be moved, for a supervised first trial or for
   equal portions;
 * the receipt and the journal belong to one source, login and `act_as`; another one is refused;
 * before each portion the target is asked again for the copy that proves each message of it: the email must
-  be there and its content must have the proven SHA-256. One missing stops the run before the portion moves;
+  be there and its content must have the proven SHA-256. One missing stops the run before the portion moves.
+  What counts is the content: of two identical messages both may go while the target holds one of them. Between
+  the question and the removal lies a moment in which nobody else should clear the target: do not empty two
+  mailboxes into each other at the same time;
 * every portion is written to a journal beside the receipt (`<receipt>.journal`) before it moves: place at
   the source, size, SHA-256, target server and account. A damaged journal stops the tool; only an unfinished
   last line is dropped. Keep it with your own files;

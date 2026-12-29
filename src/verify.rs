@@ -18,6 +18,7 @@ use crate::limits;
 use crate::receipt::{self, Receipt};
 use crate::survey;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// One message of the source, as listed.
@@ -32,6 +33,8 @@ pub struct SourceMsg {
     pub deleted: bool,
     /// Gmail's `X-GM-MSGID`.
     pub gm_msgid: Option<u64>,
+    /// The hash of the whole message, read only where there is no Message-ID to tell it by.
+    pub sha256: Option<[u8; 32]>,
 }
 
 /// One message at the target: its content hash and the mailboxes it is in (as role or path keys).
@@ -215,7 +218,12 @@ pub fn compare(
             }
             Some(local) => {
                 let e = &archive.emails[local];
-                if e.size != m.size || e.message_id != m.message_id {
+                // Folder, uid and size can agree with the archive of another mailbox: something of the message
+                // itself has to agree too.
+                if e.size != m.size
+                    || e.message_id != m.message_id
+                    || m.sha256.is_some_and(|h| h != e.sha256)
+                {
                     report.differs_from_archive += 1;
                     note(
                         &mut report,
@@ -368,7 +376,9 @@ pub fn list_imap(job: &Job, opts: imap::Options) -> Result<Vec<SourceMsg>> {
                 message_id,
                 deleted: m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")),
                 gm_msgid: m.gm_msgid.as_deref().and_then(|v| v.parse().ok()),
+                sha256: None,
             };
+            let from = out.len();
             let mut held = HashSet::new();
             conn.listing(sel.exists, &mut |m| {
                 held.insert(m.uid);
@@ -394,6 +404,29 @@ pub fn list_imap(job: &Job, opts: imap::Options) -> Result<Vec<SourceMsg>> {
                     "the source lists messages of the folder {} that it does not deliver (uid {}): no receipt",
                     crate::utf7::decode(&p.folder.name),
                     imap::client::uid_set(&missing)
+                )));
+            }
+            let mut nameless: HashMap<u64, &mut SourceMsg> = out[from..]
+                .iter_mut()
+                .filter(|m| m.message_id.is_none() && !m.deleted)
+                .map(|m| (m.uid, m))
+                .collect();
+            let uids: BTreeSet<u64> = nameless.keys().copied().collect();
+            for few in uids.into_iter().collect::<Vec<_>>().chunks(20) {
+                conn.bodies(&imap::client::uid_set(few), &mut |got| {
+                    if let (Some(m), Some(body)) = (nameless.get_mut(&got.uid), &got.body) {
+                        m.sha256 = Some(Sha256::digest(body).into());
+                    }
+                    Ok(())
+                })?;
+            }
+            // Not delivered means not known, and what is not known does not count as the same.
+            if let Some(m) = nameless.values().find(|m| m.sha256.is_none()) {
+                return Err(Error::Source(format!(
+                    "the source did not deliver the message uid {} of the folder {}, which has no Message-ID \
+                     to compare it by: no receipt",
+                    m.uid,
+                    crate::utf7::decode(&p.folder.name)
                 )));
             }
         }
@@ -834,6 +867,7 @@ mod tests {
             message_id: mid.map(str::to_owned),
             deleted: false,
             gm_msgid: None,
+            sha256: None,
         }
     }
 

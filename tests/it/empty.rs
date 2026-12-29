@@ -256,6 +256,11 @@ fn deleting_removes_exactly_the_proven_uids_and_never_sends_a_plain_expunge() {
         "the message that arrived after verification stays"
     );
     assert_eq!(uids(&c, "Receipts"), Vec::<u64>::new());
+    assert_eq!(
+        c.fake.folder("Trash").messages.len(),
+        1,
+        "the first message goes there and stays, all others go for good"
+    );
     let verbs = c.fake.verbs();
     assert!(
         !verbs
@@ -678,6 +683,34 @@ fn the_first_portion_is_one_mail_whose_copy_is_asked_for_again_after_it_left() {
         1,
         "it can be had back"
     );
+}
+
+#[test]
+fn a_first_mail_that_did_not_reach_the_trash_stops_the_run() {
+    // the owner files it elsewhere in the same second: the server says OK, and it proves nothing about the rest
+    for mode in [Mode::Trash, Mode::Delete] {
+        let c = case(
+            |s| {
+                s.offer_move = true;
+                s.taken_before_move = Some("Receipts".into());
+            },
+            |_| {},
+        );
+        let phrase = plan_phrase(&c, mode);
+        let err = empty::run(&c.job, mode, None, Some(&phrase), quick(), &mut Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not arrive"), "{err}");
+        assert_eq!(uids(&c, "INBOX"), [2, 3, 4]);
+        assert_eq!(uids(&c, "Receipts").len(), 2);
+    }
+}
+
+#[test]
+fn deleting_needs_a_trash_folder_for_the_first_mail() {
+    let c = case(|s| s.folders.retain(|f| f.name != "Trash"), |_| {});
+    let err = empty::plan(&c.job, Mode::Delete, None, quick(), receipt::now()).unwrap_err();
+    assert!(err.to_string().contains("no Trash folder"), "{err}");
 }
 
 #[test]

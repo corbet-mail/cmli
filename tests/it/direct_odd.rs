@@ -766,6 +766,37 @@ fn a_lost_answer_and_a_server_that_names_nothing_new() {
     );
 }
 
+/// An import never reached the server, and meanwhile the owner put a mail there that has the content of one of its
+/// messages and the date of the other. It is the owner's: it is not taken for ours, and so not tidied away.
+#[test]
+fn a_mail_of_the_owner_with_a_date_of_the_same_import_stays() {
+    let Some(t) = given("a_mail_of_the_owner_with_a_date_of_the_same_import_stays") else {
+        return;
+    };
+    let mut m = some(2, "m");
+    m[0].internal_date = "18-Mar-2024 13:00:00 +0000".into();
+    m[1].internal_date = "19-Mar-2024 13:00:00 +0000".into();
+    let raw = m[0].raw.clone();
+    assert_eq!(raw.len(), m[1].raw.len());
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], m)]), "");
+    c.on(|_, body| {
+        if has(body, "\"Email/import\"") {
+            Do::Reply(502, json!({}))
+        } else {
+            Do::Pass
+        }
+    });
+    c.step("not carried out", "run");
+    assert_eq!(c.count(), (0, 0));
+    c.off();
+    let new = c.server.new_account();
+    c.server
+        .append(&new, "rest", "\\Seen", "19-Mar-2024 13:00:00 +0000", &raw);
+    c.must("the owner's mail", "run", 0, 3, 1, None);
+    c.must("the owner's mail", "run", 0, 3, 1, None);
+    c.must("the owner's mail", "verify", 0, 3, 1, Some(2));
+}
+
 /// The program is killed while the server works on an import, and started again at once. Nothing may come twice.
 #[test]
 fn killed_in_the_import_and_started_at_once() {

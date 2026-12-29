@@ -98,9 +98,8 @@ impl Trial {
                 )
             })
             .collect();
-        if trash {
-            folders.push(folder("Trash", &["\\Trash"], vec![]));
-        }
+        // both ways need it: the first message goes there whatever the way
+        folders.push(folder("Trash", &["\\Trash"], vec![]));
         let had = count(
             numbers
                 .iter()

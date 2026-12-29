@@ -33,7 +33,7 @@ use std::io::Write;
 pub enum Mode {
     /// Move into the Trash folder (or copy there, then remove from the folder). The provider's own retention applies.
     Trash,
-    /// Remove at once.
+    /// Remove at once, all but the first message, which goes to the Trash folder and stays there.
     Delete,
 }
 
@@ -293,13 +293,18 @@ fn plan_folders(
     listed: &[Folder],
     plan: &mut Plan,
 ) -> Result<()> {
-    if plan.mode == Mode::Trash && plan.trash.is_none() {
+    if plan.trash.is_none() {
         return Err(Error::Refused(
-            "the source has no Trash folder to move the mail into".into(),
+            "the source has no Trash folder: at least the first message goes there, so that it can be had \
+             back; create one"
+                .into(),
         ));
     }
     let mut room = plan.limit.unwrap_or(usize::MAX);
-    for rf in &receipt.folders {
+    // The Trash folder itself comes last: the first message has to be one that can go there.
+    let mut folders: Vec<&receipt::Folder> = receipt.folders.iter().collect();
+    folders.sort_by_key(|f| plan.trash.as_ref() == Some(&f.name));
+    for rf in folders {
         if !listed.iter().any(|f| f.name == rf.name) {
             return Err(Error::Refused(format!(
                 "the folder {} of the receipt no longer exists",
@@ -359,20 +364,16 @@ fn select_same(conn: &mut Connection, f: &FolderPlan) -> Result<()> {
     Ok(())
 }
 
-/// Removes from the Trash folder the one message just put there. It stays if it cannot be told apart from
-/// others that arrived, or if the server does not say which uid comes next.
-fn purge(conn: &mut Connection, trash: &str, next: u64, size: u64) -> Result<()> {
-    if next == 0 || conn.select(trash)?.exists == 0 {
-        return Ok(());
-    }
-    let mut new = conn.uid_identities(&format!("{next}:*"))?;
-    new.retain(|m| m.uid >= next);
-    if let [one] = new.as_slice()
-        && one.size == size
-    {
-        let set = uid_set(&[one.uid]);
-        conn.uid_store_deleted(&set)?;
-        conn.uid_expunge(&set)?;
+/// Did the one message just sent to the Trash folder arrive there? A server says OK also when the message was
+/// no longer in the folder, and then its leaving says nothing about the copies at the target.
+fn arrived(conn: &mut Connection, trash: &str, before: imap::client::Selected) -> Result<()> {
+    let now = conn.examine(trash)?;
+    if now.uidvalidity != before.uidvalidity || now.exists != before.exists + 1 {
+        return Err(Error::Source(
+            "the first message did not arrive in the Trash folder by itself (somebody else moves mail there \
+             just now?): nothing more is removed; run the command again"
+                .into(),
+        ));
     }
     Ok(())
 }
@@ -546,19 +547,17 @@ fn execute_on(conn: &mut Connection, job: &Job, plan: &Plan) -> Result<Done> {
             };
             check.holds(copies())?;
             let before = if canary { Some(check.lasting()?) } else { None };
-            // For good, the first message goes by way of the Trash folder, so that it can be had back.
+            // The first message always goes to the Trash folder and stays there, so that it can be had back.
             let trash = plan.trash.as_deref().unwrap_or_default();
-            let staged =
-                canary && plan.mode == Mode::Delete && !trash.is_empty() && trash != f.name;
-            let next = if staged {
-                let next = conn.examine(trash)?.uidnext;
+            let trash_before = if canary && trash != f.name {
+                let t = conn.examine(trash)?;
                 select_same(conn, f)?;
-                next
+                Some(t)
             } else {
-                0
+                None
             };
             journal.record(State::Moving, &records)?;
-            let to_trash = plan.mode == Mode::Trash || staged;
+            let to_trash = plan.mode == Mode::Trash || trash_before.is_some();
             if to_trash && conn.has_move() {
                 // One step: a stopped run leaves no second copy behind.
                 conn.uid_move(&set, trash)?;
@@ -574,12 +573,10 @@ fn execute_on(conn: &mut Connection, job: &Job, plan: &Plan) -> Result<Done> {
             done.removed += chunk.len() as u64;
             if let Some(before) = before {
                 check.still(&before, copies())?;
-                if staged {
-                    let size = plan.listed[&(f.name.clone(), chunk[0])].0;
-                    purge(conn, trash, next, size)?;
-                    check.still(&before, copies())?;
-                    select_same(conn, f)?;
-                }
+            }
+            if let Some(t) = trash_before {
+                arrived(conn, trash, t)?;
+                select_same(conn, f)?;
             }
         }
         // The server must agree that they are gone.
