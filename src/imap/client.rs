@@ -489,7 +489,9 @@ impl Connection {
     pub fn login(&mut self, user: &str, act_as: Option<&str>, password: &Secret) -> Result<()> {
         // The password as it goes over the line, when that is another text.
         let mut sent = String::new();
-        let answer = self.sign_in(user, act_as, password, &mut sent);
+        let answer = self
+            .sign_in(user, act_as, password, &mut sent)
+            .and_then(|()| self.refresh_capabilities());
         // The text is the server's, whichever way it comes, and a server may repeat what it was sent.
         let clean = |mut said: String| {
             for secret in [password.expose(), sent.as_str()] {
@@ -500,7 +502,7 @@ impl Connection {
             said
         };
         match answer {
-            Ok(()) => self.refresh_capabilities(),
+            Ok(()) => Ok(()),
             Err(Error::Source(said)) => Err(Error::Source(clean(said))),
             Err(Error::Wall(said)) => Err(Error::Wall(clean(said))),
             Err(e) => Err(e),

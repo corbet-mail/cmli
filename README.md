@@ -587,6 +587,8 @@ is refused.
   one mailbox can have two names, an empty folder with a name nobody has (`cmli-is-this-one-mailbox-...`) is made
   at the target before anything leaves; if the source shows it, the run is refused. The folder goes again at once.
   A target that makes no folder for the login is refused too;
+* right before each portion leaves, the sizes of its messages are compared with the plan once more, so that other
+  messages under the same uids (a login that now reaches another mailbox) are not removed;
 * the first portion is a single message, and the target is asked again after it left; if anything went there with
   it, the run stops. With `delete`, too, that message goes to the Trash folder where there is one, and stays
   there. Do not empty a mailbox that another program keeps in step with the target;

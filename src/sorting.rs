@@ -2016,7 +2016,7 @@ pub fn work(store: &Store, table: &Table, limits: &Limits) -> Result<Work> {
     }
     let mut st = db
         .prepare(
-            "SELECT m.id, f.id, f.name, f.uidvalidity, m.uid, m.size, m.received, m.flags, m.message_id, j.id, NULLIF(j.blob, '')
+            "SELECT m.id, f.id, f.name, f.uidvalidity, m.uid, m.size, m.received, m.flags, NULLIF(m.message_id, ''), j.id, NULLIF(j.blob, '')
              FROM messages m JOIN folders f ON f.id = m.folder LEFT JOIN jmap j ON j.message = m.id
              ORDER BY f.name, m.uid",
         )

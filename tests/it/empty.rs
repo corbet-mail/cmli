@@ -713,6 +713,55 @@ fn one_mailbox_under_two_names_is_asked_for_before_anything_leaves() {
     }
 }
 
+/// The session that removes may reach another mailbox than the one that made the plan (a provider that moves its
+/// customers): the same uids then name other messages.
+#[test]
+fn other_messages_under_the_same_uids_are_not_removed() {
+    for mode in [Mode::Trash, Mode::Delete] {
+        let c = case(|s| s.offer_move = true, |_| {});
+        let source = c.fake.state.clone();
+        c.held.state().on_make = Some(Box::new(move |_| {
+            for m in &mut source.lock().unwrap().folders[0].messages {
+                m.raw.extend_from_slice(b"another one\r\n");
+            }
+        }));
+        let phrase = plan_phrase(&c, mode);
+        let mut out = Vec::new();
+        let err = empty::run(&c.job, mode, None, Some(&phrase), quick(), &mut out)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not the messages"), "{err}");
+        assert_eq!(write_verbs(&c), ["SELECT"], "opened, nothing else");
+        assert!(cmli::journal::records(&c.job).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_folder_that_cannot_be_removed_again_is_named_and_nothing_leaves() {
+    let c = case(|_| {}, |_| {});
+    let phrase = plan_phrase(&c, Mode::Trash);
+    c.held.state().keeps_folder = true;
+    let mut out = Vec::new();
+    let err = empty::run(&c.job, Mode::Trash, None, Some(&phrase), quick(), &mut out)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&c.held.state().made[0]), "{err}");
+    assert_eq!(write_verbs(&c), Vec::<String>::new());
+}
+
+/// A server may end the session with the words of the sign-in, at once or a moment later.
+#[test]
+fn a_session_the_server_ends_shows_no_password() {
+    for verb in ["AUTHENTICATE", "CAPABILITY"] {
+        let c = case(|s| s.bye_at = Some(verb.into()), |_| {});
+        let err = empty::plan(&c.job, Mode::Trash, None, quick(), receipt::now())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not welcome"), "{verb}: {err}");
+        assert!(err.contains("<redacted>"), "{verb}: {err}");
+    }
+}
+
 #[test]
 fn deleting_works_without_a_trash_folder() {
     let c = case(|s| s.folders.retain(|f| f.name != "Trash"), |_| {});

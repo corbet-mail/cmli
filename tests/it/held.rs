@@ -28,6 +28,8 @@ pub struct State {
     pub no_new_folder: bool,
     /// Told of each folder that is made, by name: how a source that is the same mailbox gets to show it.
     pub on_make: Option<Tell>,
+    /// Refuse to remove one again.
+    pub keeps_folder: bool,
     /// The folders made and not removed again.
     pub made: Vec<String>,
     /// Email id to the mailbox it was moved to; all others are in `in`.
@@ -122,6 +124,14 @@ fn answer(st: &mut State, name: &str, args: &Value) -> Value {
                 .iter()
                 .filter_map(Value::as_str)
                 .collect();
+            if st.keeps_folder {
+                let why = json!({"type": "forbidden"});
+                let refused: serde_json::Map<String, Value> = destroyed
+                    .iter()
+                    .map(|d| (d.to_string(), why.clone()))
+                    .collect();
+                return json!({"oldState": now, "newState": now, "notDestroyed": refused});
+            }
             st.made.retain(|m| !destroyed.contains(&m.as_str()));
             json!({"oldState": now, "newState": now, "destroyed": destroyed})
         }

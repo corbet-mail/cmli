@@ -151,24 +151,21 @@ impl Check {
                 Ok(())
             });
         }
-        // It goes again whatever the answer was.
+        // It goes again whatever the answer was, in every account.
+        let mut left = 0;
         for (a, id) in made {
-            let gone = self
-                .client
-                .set(
-                    a,
-                    "Mailbox",
-                    Set {
-                        destroy: vec![id],
-                        ..Set::default()
-                    },
-                )
-                .map_err(failed)?;
-            if !gone.not_destroyed.is_empty() {
-                return Err(Error::Target(format!(
-                    "the empty folder {name} could not be removed again: remove it, nothing else was touched"
-                )));
-            }
+            let change = Set {
+                destroy: vec![id],
+                ..Set::default()
+            };
+            let gone = self.client.set(a, "Mailbox", change);
+            left += usize::from(!gone.is_ok_and(|g| g.not_destroyed.is_empty()));
+        }
+        if left > 0 && answer.is_ok() {
+            return Err(Error::Target(format!(
+                "the empty folder {name} could not be removed again in {left} accounts: remove it, nothing else \
+                 was touched"
+            )));
         }
         answer
     }

@@ -1039,6 +1039,10 @@ fn odd_message_ids() {
         ),
         ("empty", b"Message-ID:\r\nFrom: a@x\r\n\r\nb\r\n".to_vec()),
         (
+            "names nothing",
+            b"Message-ID: <>\r\nFrom: a@x\r\n\r\nb\r\n".to_vec(),
+        ),
+        (
             "mbox line first",
             b"From a@x Mon Jan 1 00:00:00 2020\r\nMessage-ID: <a11@x>\r\n\r\nb\r\n".to_vec(),
         ),
@@ -1075,7 +1079,17 @@ fn odd_message_ids() {
         let job = dir.write("job.toml", format!("[source]\nkind = \"imap\"\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\nallow_cleartext = true\n\n[target]\nurl = \"{}\"\nuser = \"{}\"\npassword = \"file:{}\"\naccount = \"{}\"\n\n[inventory]\npath = \"{}\"\n\n[sorting]\ntable = \"{}\"\naddresses = [\"me@example.org\"]\n",
             server.imap_url(), old.user, o.display(), server.http_url(), new.user, n.display(), new.user, dir.path().join("i.sqlite").display(), table.display()));
         let mut said = String::new();
-        for c in ["run", "verify"] {
+        for c in ["survey", "run", "verify"] {
+            if c == "run" {
+                // as an earlier version wrote down a Message-ID that names nothing
+                rusqlite::Connection::open(dir.path().join("i.sqlite"))
+                    .unwrap()
+                    .execute(
+                        "UPDATE messages SET message_id = '' WHERE message_id IS NULL",
+                        [],
+                    )
+                    .unwrap();
+            }
             let out = Command::new(env!("CARGO_BIN_EXE_cmli"))
                 .args([c, "--job"])
                 .arg(&job)

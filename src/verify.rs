@@ -392,10 +392,7 @@ pub fn list_imap(job: &Job, opts: imap::Options, hash_up_to: u64) -> Result<Vec<
                 held,
                 &mut |chunk| {
                     for m in chunk {
-                        let id = crate::headers::values(&m.header, "message-id")
-                            .into_iter()
-                            .next();
-                        out.push(message(&m, id));
+                        out.push(message(&m, crate::headers::message_id(&m.header)));
                     }
                     Ok(())
                 },

@@ -99,6 +99,10 @@ pub struct State {
     pub refuse_search: bool,
     /// Leave this uid out of every answer to `FETCH` and `UID FETCH`.
     pub fetch_omits: Option<u64>,
+    /// The same for `FETCH` alone, so that only asking for the uid itself brings it.
+    pub listing_omits: Option<u64>,
+    /// End the session at this command with a `BYE` that repeats what the sign-in sent.
+    pub bye_at: Option<String>,
     /// In its place tell new flags of it, which nobody asked for.
     pub fetch_flags_instead: bool,
     /// So many times a new message has just arrived when a folder is opened.
@@ -491,6 +495,7 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
     };
     let mut reader = BufReader::new(stream);
     let mut selected: Option<String> = None;
+    let mut sent = String::new();
     let mut authenticated = false;
     say!(out, "* OK ready\r\n");
     let mut line = String::new();
@@ -518,6 +523,13 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
         st.verbs.push(verb_logged);
         if let Some(tick) = st.tick.clone() {
             tick();
+        }
+        if matches!(verb.as_str(), "LOGIN" | "AUTHENTICATE") {
+            sent = rest.clone();
+        }
+        if !sent.is_empty() && st.bye_at.as_deref() == Some(verb.as_str()) {
+            say!(out, "* BYE not welcome: {sent}\r\n");
+            return;
         }
         match verb.as_str() {
             "CAPABILITY" => {
@@ -656,7 +668,11 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                 if let Some(f) = folder {
                     for (i, m) in f.messages.iter().enumerate() {
                         let seq = i + 1;
-                        if seq < a || seq > b || (a < b && st.fetch_omits == Some(m.uid)) {
+                        if seq < a
+                            || seq > b
+                            || (a < b && st.fetch_omits == Some(m.uid))
+                            || st.listing_omits == Some(m.uid)
+                        {
                             if (a..=b).contains(&seq) && st.fetch_flags_instead {
                                 say!(out, "* {seq} FETCH (UID {} FLAGS (\\Seen))\r\n", m.uid);
                             }

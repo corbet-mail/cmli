@@ -361,6 +361,27 @@ fn select_same(conn: &mut Connection, f: &FolderPlan) -> Result<()> {
     Ok(())
 }
 
+/// Are these still the messages of the plan? This session may have reached another mailbox than the one that
+/// made it, or the server may have changed; the same uids then name other messages. The size tells.
+fn same_messages(conn: &mut Connection, f: &FolderPlan, uids: &[u64], plan: &Plan) -> Result<()> {
+    let now: HashMap<u64, u64> = conn
+        .uid_identities(&uid_set(uids))?
+        .iter()
+        .map(|m| (m.uid, m.size))
+        .collect();
+    let other = uids
+        .iter()
+        .find(|uid| now.get(uid) != Some(&plan.listed[&(f.name.clone(), **uid)].0));
+    match other {
+        None => Ok(()),
+        Some(uid) => Err(Error::Refused(format!(
+            "uid {uid} of {} and the ones with it are not the messages of the plan any more: none of them was \
+             touched; run verify again",
+            f.name
+        ))),
+    }
+}
+
 /// What the journal keeps of one message.
 fn record(
     a: &Arrived,
@@ -544,6 +565,7 @@ fn execute_on(
                     .map(|uid| &plan.listed[&(f.name.clone(), *uid)].1)
             };
             check.holds(copies())?;
+            same_messages(conn, f, chunk, plan)?;
             let before = if canary { Some(check.lasting()?) } else { None };
             // The first message goes to the Trash folder where that can be, and stays there to be had back.
             let trash = plan.trash.as_deref().unwrap_or_default();
