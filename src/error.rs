@@ -50,6 +50,21 @@ impl Error {
             _ => exit::FAILED,
         }
     }
+
+    /// The same error with something more to say.
+    pub fn and(mut self, more: &str) -> Error {
+        match &mut self {
+            Error::Config(t)
+            | Error::Io(t)
+            | Error::Source(t)
+            | Error::Target(t)
+            | Error::Engine(t)
+            | Error::Wall(t)
+            | Error::Mismatch(t)
+            | Error::Refused(t) => t.push_str(more),
+        }
+        self
+    }
 }
 
 impl fmt::Display for Error {

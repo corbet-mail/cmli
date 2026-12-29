@@ -736,17 +736,33 @@ fn other_messages_under_the_same_uids_are_not_removed() {
     }
 }
 
+/// Whatever the answer was, the folder that is left is named; a pause the target asks for stays a pause.
 #[test]
 fn a_folder_that_cannot_be_removed_again_is_named_and_nothing_leaves() {
-    let c = case(|_| {}, |_| {});
-    let phrase = plan_phrase(&c, Mode::Trash);
-    c.held.state().keeps_folder = true;
-    let mut out = Vec::new();
-    let err = empty::run(&c.job, Mode::Trash, None, Some(&phrase), quick(), &mut out)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains(&c.held.state().made[0]), "{err}");
-    assert_eq!(write_verbs(&c), Vec::<String>::new());
+    for (keeps, shown, says, status) in [
+        (200, false, "not removed for this login", 1),
+        (503, false, "asked for a pause", 75),
+        (200, true, "one mailbox under two names", 1),
+    ] {
+        let c = case(|_| {}, |_| {});
+        let phrase = plan_phrase(&c, Mode::Trash);
+        c.held.state().keeps_folder = Some(keeps);
+        if shown {
+            let source = c.fake.state.clone();
+            c.held.state().on_make = Some(Box::new(move |name| {
+                let folder = folder(name, &[], vec![]);
+                source.lock().unwrap().folders.push(folder);
+            }));
+        }
+        let mut out = Vec::new();
+        let err =
+            empty::run(&c.job, Mode::Trash, None, Some(&phrase), quick(), &mut out).unwrap_err();
+        let text = err.to_string();
+        assert_eq!(err.status(), status, "{text}");
+        assert!(text.contains(says), "{text}");
+        assert!(text.contains(&c.held.state().made[0]), "{text}");
+        assert_eq!(write_verbs(&c), Vec::<String>::new());
+    }
 }
 
 /// A server may end the session with the words of the sign-in, at once or a moment later.

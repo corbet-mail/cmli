@@ -28,8 +28,8 @@ pub struct State {
     pub no_new_folder: bool,
     /// Told of each folder that is made, by name: how a source that is the same mailbox gets to show it.
     pub on_make: Option<Tell>,
-    /// Refuse to remove one again.
-    pub keeps_folder: bool,
+    /// Refuse to remove one again: 200 in the answer to the call, any other status in place of an answer.
+    pub keeps_folder: Option<u16>,
     /// The folders made and not removed again.
     pub made: Vec<String>,
     /// Email id to the mailbox it was moved to; all others are in `in`.
@@ -124,7 +124,7 @@ fn answer(st: &mut State, name: &str, args: &Value) -> Value {
                 .iter()
                 .filter_map(Value::as_str)
                 .collect();
-            if st.keeps_folder {
+            if st.keeps_folder == Some(200) {
                 let why = json!({"type": "forbidden"});
                 let refused: serde_json::Map<String, Value> = destroyed
                     .iter()
@@ -182,6 +182,11 @@ impl Held {
             &["person".to_owned()],
             Box::new(move |calls| {
                 let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(status) = st.keeps_folder.filter(|s| *s != 200)
+                    && calls.iter().any(|c| c[1]["destroy"][0].is_string())
+                {
+                    return Err(status);
+                }
                 Ok(calls
                     .iter()
                     .map(|c| {

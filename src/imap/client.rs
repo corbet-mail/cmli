@@ -968,7 +968,7 @@ impl Connection {
     }
 
     /// Uid, size and Gmail message id of the messages of the open folder that a uid set names. A uid that
-    /// is not there is simply not answered.
+    /// is not there is simply not answered. News of a changed flag, which nobody asked for, is left out.
     pub fn uid_identities(&mut self, uids: &str) -> Result<Vec<Msg>> {
         let gm = if self.is_gmail() { " X-GM-MSGID" } else { "" };
         let reply = self.run_ok(&format!("UID FETCH {uids} (UID RFC822.SIZE{gm})"))?;
@@ -978,6 +978,7 @@ impl Connection {
             .filter(|d| d.len() == 3 && d[1].is_atom("FETCH"))
             .filter_map(|d| d[2].list())
             .map(parse_fetch)
+            .filter(Msg::described)
             .collect())
     }
 

@@ -787,6 +787,13 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                                         m.uid,
                                         m.raw.len()
                                     );
+                                    // another program marks it at this moment: news nobody asked for
+                                    say!(
+                                        out,
+                                        "* {} FETCH (UID {} FLAGS (\\Seen))\r\n",
+                                        i + 1,
+                                        m.uid
+                                    );
                                 }
                             }
                         } else if let Some(f) = folder {

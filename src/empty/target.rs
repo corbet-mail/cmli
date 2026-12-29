@@ -152,22 +152,25 @@ impl Check {
             });
         }
         // It goes again whatever the answer was, in every account.
-        let mut left = 0;
+        let mut left = None;
         for (a, id) in made {
             let change = Set {
                 destroy: vec![id],
                 ..Set::default()
             };
-            let gone = self.client.set(a, "Mailbox", change);
-            left += usize::from(!gone.is_ok_and(|g| g.not_destroyed.is_empty()));
+            let why = match self.client.set(a, "Mailbox", change) {
+                Ok(gone) if gone.not_destroyed.is_empty() => continue,
+                Ok(_) => Error::Target("a folder is not removed for this login".into()),
+                Err(e) => failed(e),
+            };
+            left.get_or_insert(why);
         }
-        if left > 0 && answer.is_ok() {
-            return Err(Error::Target(format!(
-                "the empty folder {name} could not be removed again in {left} accounts: remove it, nothing else \
-                 was touched"
-            )));
+        match (answer, left) {
+            (answer, None) => answer,
+            (Err(e), Some(_)) | (Ok(()), Some(e)) => Err(e.and(&format!(
+                "; the empty folder {name} is still at the target: remove it, no mail was touched"
+            ))),
         }
-        answer
     }
 
     fn make(&self, a: &AccountId, name: &str) -> Result<String> {
