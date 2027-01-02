@@ -377,7 +377,11 @@ Subject: four
 
 fourth
 ";
-    dir.write("takeout/Mail/All mail Including Spam and Trash.mbox", mbox);
+    // as real mail has them: CRLF. A bare LF has a test of its own below.
+    dir.write(
+        "takeout/Mail/All mail Including Spam and Trash.mbox",
+        mbox.replace('\n', "\r\n"),
+    );
     dir.write(
         "takeout/Calendar/me.ics",
         "BEGIN:VCALENDAR\nEND:VCALENDAR\n",
@@ -440,6 +444,46 @@ fourth
     );
     assert!(report["receipt"].is_null());
     assert!(!dir.path().join("archive.sqlite.receipt.json").exists());
+}
+
+/// The same through the engine with bare LF line ends, as a file on disk can have them: 1.2.4 stores the
+/// message as sent, 1.4.0 rewrites it, and `verify` names that as the reason it is not proven.
+#[test]
+fn a_takeout_mbox_with_bare_line_feeds_is_proven_or_says_why_not() {
+    let Some(tools) = tools("a_takeout_mbox_with_bare_line_feeds_is_proven_or_says_why_not") else {
+        return;
+    };
+    let server = Server::start(&tools);
+    let dir = TempDir::new("real-takeout-lf");
+    dir.write(
+        "takeout/Mail/All mail Including Spam and Trash.mbox",
+        "From 1@xxx Mon Jan 15 10:00:00 +0000 2020\nMessage-ID: <lf@old.example>\n\
+         Date: Wed, 15 Jan 2020 10:00:00 +0000\nX-Gmail-Labels: Inbox\nSubject: one\n\nfirst\n",
+    );
+    let job = write_job(
+        &dir,
+        &tools,
+        &server,
+        &format!(
+            "kind = \"takeout\"\npath = \"{}\"",
+            dir.path().join("takeout").display()
+        ),
+    );
+    let run = cmli(&["run"], &job);
+    assert!(run.status.success(), "{}", show(&run));
+    let verified = cmli(&["verify"], &job);
+    let said = String::from_utf8_lossy(&verified.stdout);
+    let refused = tools.rewrites_line_ends();
+    assert_eq!(
+        verified.status.code(),
+        Some(if refused { 3 } else { 0 }),
+        "{said}"
+    );
+    assert_eq!(
+        said.contains("the server changes its line ends"),
+        refused,
+        "{said}"
+    );
 }
 
 #[test]

@@ -22,6 +22,8 @@ pub struct Mailbox {
 pub struct Email {
     pub size: u64,
     pub sha256: [u8; 32],
+    /// Size and SHA-256 with its bare LF rewritten, as some servers store it; none when it has no such LF.
+    pub rewritten: Option<(u64, [u8; 32])>,
     pub message_id: Option<String>,
     /// Local mailbox ids.
     pub mailboxes: Vec<i64>,
@@ -115,6 +117,7 @@ impl Archive {
                 Email {
                     size: data.len() as u64,
                     sha256: Sha256::digest(data).into(),
+                    rewritten: crate::lines::rewritten(data),
                     message_id: headers::message_id(header_block(data)),
                     mailboxes,
                 },

@@ -29,6 +29,7 @@ pub mod jmap;
 pub mod job;
 pub mod journal;
 pub mod limits;
+mod lines;
 pub mod maildir;
 pub mod mbox;
 pub mod mime;

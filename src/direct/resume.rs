@@ -35,11 +35,15 @@ struct Open {
     received: i64,
     /// Known when the server's answer had arrived.
     blob: String,
+    /// `size:SHA-256` it would have with its line ends rewritten.
+    crlf: String,
 }
 
 impl Open {
     fn could_be(&self, h: &Held) -> bool {
-        h.size == self.size && h.received == utc(self.received)
+        // also in the form a server that rewrites line ends holds it, or it would be imported a second time
+        let size = h.size == self.size || self.crlf.starts_with(&format!("{}:", h.size));
+        size && h.received == utc(self.received)
     }
 }
 
@@ -49,7 +53,7 @@ pub(super) fn resume(store: &mut Store, t: &Target) -> Result<u64> {
         let mut st = store
             .db()
             .prepare(
-                "SELECT folder, uidvalidity, uid, account, mailbox, since, sha256, size, received, blob
+                "SELECT folder, uidvalidity, uid, account, mailbox, since, sha256, size, received, blob, crlf
                  FROM arrived WHERE state = 'open'",
             )
             .map_err(sql)?;
@@ -65,6 +69,7 @@ pub(super) fn resume(store: &mut Store, t: &Target) -> Result<u64> {
                 size: r.get::<_, i64>(7)?.max(0) as u64,
                 received: r.get(8)?,
                 blob: r.get(9)?,
+                crlf: r.get(10)?,
             })
         })
         .map_err(sql)?
@@ -146,19 +151,34 @@ fn resume_account(store: &mut Store, t: &Target, name: &str, rows: &[&Open]) -> 
         };
         let blobs: Vec<String> = candidates.iter().map(|h| h.blob.clone()).collect();
         let found = digests(&t.client, &a, &blobs)?;
-        for o in rows {
-            // Its own date too: with the date of another of these messages it is somebody else's.
-            let fits = |h: &Held| o.could_be(h) && found.get(&h.blob) == Some(&o.sha);
-            let i = candidates
-                .iter()
-                .position(|h| fits(h) && h.mailboxes.contains(&o.mailbox))
-                .or_else(|| candidates.iter().position(fits));
-            let one = i.map(|i| candidates.swap_remove(i));
-            if let Some(h) = &one {
+        // Those that are there as sent come first, so that none of them is taken for the rewritten form of
+        // another.
+        let mut left = rows;
+        for rewritten in [false, true] {
+            left.retain(|o| {
+                // Its own date too: with the date of another of these messages it is somebody else's.
+                let fits = |h: &Held| {
+                    o.could_be(h)
+                        && found.get(&h.blob).is_some_and(|sha| {
+                            if rewritten {
+                                o.crlf == format!("{}:{sha}", h.size)
+                            } else {
+                                h.size == o.size && *sha == o.sha
+                            }
+                        })
+                };
+                let i = candidates
+                    .iter()
+                    .position(|h| fits(h) && h.mailboxes.contains(&o.mailbox))
+                    .or_else(|| candidates.iter().position(fits));
+                let Some(i) = i else { return true };
+                let h = candidates.swap_remove(i);
                 taken.insert(h.blob.clone());
-            }
-            adopt.push((o, one));
+                adopt.push((*o, Some(h)));
+                false
+            });
         }
+        adopt.extend(left.into_iter().map(|o| (o, None)));
     }
 
     let tx = store.db_mut().transaction().map_err(sql)?;
@@ -221,6 +241,8 @@ struct Arrival {
     flags: String,
     received: i64,
     mailbox: String,
+    /// `size:SHA-256` it would have with its line ends rewritten.
+    crlf: String,
 }
 
 /// One that is not proven yet, because it was found otherwise than sent or because an interrupted run never
@@ -238,7 +260,7 @@ fn look_again(store: &mut Store, t: &Target) -> Result<()> {
             let mut st = store
                 .db()
                 .prepare(
-                    "SELECT folder, uidvalidity, uid, blob, sha256, flags, received, mailbox FROM arrived
+                    "SELECT folder, uidvalidity, uid, blob, sha256, flags, received, mailbox, crlf FROM arrived
                      WHERE state = 'bad' AND account = ?1",
                 )
                 .map_err(sql)?;
@@ -254,6 +276,7 @@ fn look_again(store: &mut Store, t: &Target) -> Result<()> {
                     flags: r.get(5)?,
                     received: r.get(6)?,
                     mailbox: r.get(7)?,
+                    crlf: r.get(8)?,
                 })
             })
             .map_err(sql)?
@@ -288,7 +311,21 @@ fn look_again(store: &mut Store, t: &Target) -> Result<()> {
                         .map_err(sql)?;
                     continue;
                 }
-                Some(_) if found.get(&row.blob) != Some(&row.sha) => false,
+                Some(h) if found.get(&row.blob) != Some(&row.sha) => {
+                    let rewritten = found
+                        .get(&row.blob)
+                        .is_some_and(|sha| row.crlf == format!("{}:{sha}", h.size));
+                    if rewritten {
+                        store
+                            .db()
+                            .execute(
+                                "UPDATE arrived SET why = ?4 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                                params![row.key.0, row.key.1 as i64, row.key.2 as i64, crate::lines::REASON],
+                            )
+                            .map_err(sql)?;
+                    }
+                    false
+                }
                 Some(h) if h.received != utc(row.received) => {
                     let thrown_away = !h.mailboxes.is_empty()
                         && !h.mailboxes.contains(&row.mailbox)

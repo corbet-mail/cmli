@@ -31,6 +31,8 @@ pub enum Do {
     Edit(Box<dyn FnOnce(&mut Value) + Send>),
     /// The server gets this request instead.
     Send(Value),
+    /// The server gets this request instead, cmli gets no answer.
+    Cut(Value),
 }
 
 type Hook = Arc<Mutex<Box<dyn FnMut(&str, &[u8]) -> Do + Send>>>;
@@ -97,7 +99,7 @@ fn pass(client: TcpStream, to: u16, hook: &Hook) -> std::io::Result<()> {
     if let Do::Reply(status, v) = &what {
         return say(&mut out, *status, v.to_string().as_bytes());
     }
-    if let Do::Send(v) = &what {
+    if let Do::Send(v) | Do::Cut(v) = &what {
         body = v.to_string().into_bytes();
         let text = String::from_utf8_lossy(&head);
         head = text
@@ -118,7 +120,7 @@ fn pass(client: TcpStream, to: u16, hook: &Hook) -> std::io::Result<()> {
     let mut answer = Vec::new();
     server.read_to_end(&mut answer)?;
     match what {
-        Do::Lose => Ok(()),
+        Do::Lose | Do::Cut(_) => Ok(()),
         Do::Then(f) => {
             f();
             out.write_all(&answer)
@@ -1762,3 +1764,112 @@ fn a_limited_run_takes_the_same_messages_and_the_next_one_goes_on() {
 
 #[path = "direct_odd/only_new.rs"]
 mod only_new;
+
+/// A message with a bare LF. Server 1.2.4 stores it as sent: it arrived. 1.4.0 puts a CR before that LF, and a
+/// copy that is not the bytes sent never counts: the message stays at the source, and `run` and `verify` say
+/// why. With a run that reads the import back itself, and with one cut off before that, after or before the
+/// server's answer to the import: the next run finds the copy and does not bring the message again.
+#[test]
+fn a_bare_line_feed_arrives_or_is_named_as_the_reason() {
+    let Some(t) = given("a_bare_line_feed_arrives_or_is_named_as_the_reason") else {
+        return;
+    };
+    let why = "the server changes its line ends";
+    for cut in ["", "before it is read back", "with the answer lost"] {
+        let raw = b"Message-ID: <lf@example.org>\r\nFrom: a@example.org\r\nSubject: s\r\n\r\none\ntwo\r\n";
+        let inbox = folder("INBOX", &[], vec![msg(1, &[], raw.to_vec())]);
+        let c = Case::new(&t, state(vec![inbox]), "");
+        if !cut.is_empty() {
+            let answered = cut == "before it is read back";
+            let imported = AtomicBool::new(false);
+            c.on(move |_, body| {
+                if !imported.load(Ordering::SeqCst) {
+                    if has(body, "\"Email/import\"") {
+                        imported.store(true, Ordering::SeqCst);
+                        if !answered {
+                            return Do::Lose;
+                        }
+                    }
+                } else if !answered || (has(body, "\"Email/get\"") && has(body, "\"receivedAt\"")) {
+                    return Do::Reply(400, json!({}));
+                }
+                Do::Pass
+            });
+            c.must(cut, "run", 1, 1, 0, None);
+            c.off();
+        }
+        let refused = t.rewrites_line_ends();
+        let code = if refused { 3 } else { 0 };
+        for run in ["run", "run again"] {
+            let (status, said) = c.cmli("run");
+            assert_eq!((status, c.count()), (code, (1, 0)), "{run}: {said}");
+            assert_eq!(said.contains(why), refused, "{run}: {said}");
+            assert!(!said.contains("arrived otherwise"), "{run}: {said}");
+        }
+        let (status, said) = c.cmli("verify");
+        assert_eq!(status, 0, "{said}");
+        assert_eq!(said.contains(why), refused, "{said}");
+        assert_eq!(c.receipt(), Some(usize::from(!refused)), "{said}");
+    }
+}
+
+/// Two messages that differ only in their line ends, and only the CRLF one reached the server before the
+/// answer was lost. Its copy is its own, not the rewritten form of the other: taken for that, the other would
+/// never be brought where the server stores what it is sent.
+#[test]
+fn a_crlf_twin_keeps_its_own_copy_and_the_bare_line_feed_one_is_still_brought() {
+    let Some(t) =
+        given("a_crlf_twin_keeps_its_own_copy_and_the_bare_line_feed_one_is_still_brought")
+    else {
+        return;
+    };
+    let head = "Message-ID: <twin@example.org>\r\nFrom: a@example.org\r\nSubject: s\r\n\r\n";
+    let raw = |body: &str| format!("{head}{body}").into_bytes();
+    let inbox = folder(
+        "INBOX",
+        &[],
+        vec![
+            msg(1, &[], raw("one\ntwo\r\n")),
+            msg(2, &[], raw("one\r\ntwo\r\n")),
+        ],
+    );
+    let c = Case::new(&t, state(vec![inbox]), "");
+    let once = AtomicBool::new(false);
+    c.on(move |_, body| {
+        if once.load(Ordering::SeqCst) {
+            return Do::Reply(400, json!({}));
+        }
+        if !has(body, "\"Email/import\"") {
+            return Do::Pass;
+        }
+        once.store(true, Ordering::SeqCst);
+        let mut request: Value = serde_json::from_slice(body).unwrap();
+        let emails = request["methodCalls"][0][1]["emails"]
+            .as_object_mut()
+            .unwrap();
+        assert_eq!(emails.len(), 2);
+        // the keys are the inventory's ids: the lower one is UID 1, with the bare line feed
+        let first = emails.keys().min_by_key(|k| k.parse::<u64>().unwrap());
+        let first = first.unwrap().clone();
+        emails.remove(&first);
+        Do::Cut(request)
+    });
+    c.must("only the twin arrives", "run", 1, 1, 0, None);
+    c.off();
+    let refused = t.rewrites_line_ends();
+    let (status, said) = c.cmli("run");
+    // one each; the count goes by Message-ID, which they share
+    assert_eq!(
+        (status, c.count()),
+        (if refused { 3 } else { 0 }, (2, 1)),
+        "{said}"
+    );
+    assert_eq!(
+        said.contains("the server changes its line ends"),
+        refused,
+        "{said}"
+    );
+    let (status, said) = c.cmli("verify");
+    assert_eq!(status, 0, "{said}");
+    assert_eq!(c.receipt(), Some(if refused { 1 } else { 2 }), "{said}");
+}

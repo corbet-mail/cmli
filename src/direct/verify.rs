@@ -31,6 +31,8 @@ pub struct Proof {
     pub binned: u64,
     pub missing: u64,
     pub bad: u64,
+    /// Of the bad: the server rewrote their line ends.
+    pub line_ends: u64,
     /// Of the missing: the source lists them but did not deliver them.
     pub undelivered: u64,
     /// At the target as they were delivered, which is less than the size the source lists: not in the receipt.
@@ -315,6 +317,8 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
                 }
                 row => {
                     proof.expected += 1;
+                    proof.line_ends +=
+                        u64::from(row.is_some_and(|r| r.why == crate::lines::REASON));
                     proof.bad += u64::from(row.is_some());
                     proof.missing += u64::from(row.is_none());
                 }
@@ -400,7 +404,11 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
             proof.undelivered,
         ),
         ("larger than the target takes", proof.too_large),
-        ("arrived otherwise than they were sent", proof.bad),
+        (
+            "arrived otherwise than they were sent",
+            proof.bad - proof.line_ends,
+        ),
+        (crate::lines::REASON, proof.line_ends),
         (
             "only in the trash or spam folder, which empties itself",
             proof.discarded + proof.binned,

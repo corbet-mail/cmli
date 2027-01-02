@@ -476,6 +476,14 @@ from folders opened read-only.
 * A message is proven when the server's SHA-256 of what arrived equals that of the bytes read, and it has the
   source's arrival date and the keywords sent. It is recorded by its blob id, which stays when it is moved or
   joins a conversation. Missing keywords are set; a wrongly dated copy is brought once more.
+* Servers differ in line ends. Stalwart 1.2 stores the bytes it is given. Stalwart 1.4 writes a CR before every
+  LF that has none, in whatever is imported or appended (not in a message with a NUL byte or a `binary` part).
+  Such a copy is not the message that was sent, so it never counts as arrived: `run` and `verify` say that the
+  server changes its line ends and for how many, the message stays at the source and `empty` does not take it.
+  Mail read over IMAP normally has CRLF already; files on disk often do not. Should the answer to its import be
+  lost, the copy is still found and it is not brought again. Without a `[sorting]` table
+  `verify` names the reason too, and one such message keeps the receipt from being written at all, like any other
+  that is not proven.
 * A message without an arrival date stays at the source. One from before 1970 that the target dates
   otherwise stays too. A delivery shorter than the listed size arrives as delivered and stays at the source.
   `run` counts each of these.

@@ -9,7 +9,7 @@
 //! proven only when its archived copy has the source's size and Message-ID and the target holds a
 //! message with the archived copy's hash.
 
-use crate::archive::{Archive, ImapKey};
+use crate::archive::{Archive, Email, ImapKey};
 use crate::error::{Error, Result};
 use crate::imap::{self, Connection};
 use crate::jmap::{Client, TargetMailbox};
@@ -60,6 +60,8 @@ pub struct Report {
     pub not_in_archive: u64,
     pub differs_from_archive: u64,
     pub not_at_target: u64,
+    /// Of those not at the target: a copy is there, with the line ends the server made of it.
+    pub line_ends: u64,
     pub refused_by_target: u64,
     /// At the target, but not in the mailbox the archive names (not blocking: the content is safe).
     pub placement_differs: u64,
@@ -294,9 +296,15 @@ pub fn compare(
                 );
             } else {
                 report.not_at_target += 1;
+                let why = if rewritten(e, target) {
+                    report.line_ends += 1;
+                    format!(" as it was sent: {}", crate::lines::REASON)
+                } else {
+                    String::new()
+                };
                 note(
                     &mut report,
-                    format!("{} uid {}: not at the target", m.folder, m.uid),
+                    format!("{} uid {}: not at the target{why}", m.folder, m.uid),
                 );
             }
             continue;
@@ -312,6 +320,12 @@ pub fn compare(
         proven.push((m.folder.clone(), m.uidvalidity, m.uid, m.size));
     }
     (report, proven)
+}
+
+/// Whether the target holds this message as a server that rewrites line ends stores it. That proves nothing.
+fn rewritten(e: &Email, target: &[TargetItem]) -> bool {
+    e.rewritten
+        .is_some_and(|(_, sha)| target.iter().any(|t| t.sha256 == sha))
 }
 
 /// The archived messages the engine recorded as refused for their size.
@@ -443,7 +457,13 @@ pub fn read_target(job: &Job, archive: &Archive) -> Result<Vec<TargetItem>> {
     let mailboxes = client.mailboxes()?;
     let by_id: HashMap<&str, &TargetMailbox> =
         mailboxes.iter().map(|m| (m.id.as_str(), m)).collect();
-    let sizes: HashSet<u64> = archive.emails.values().map(|e| e.size).collect();
+    // also the size each would have with its line ends rewritten, so that such a copy can be told
+    let sizes: HashSet<u64> = archive
+        .emails
+        .values()
+        .flat_map(|e| [Some(e.size), e.rewritten.map(|r| r.0)])
+        .flatten()
+        .collect();
     let candidates: Vec<_> = client
         .emails()?
         .into_iter()
@@ -687,9 +707,15 @@ fn verify_local(job: &Job, archive: &Archive, limit: Option<u64>) -> Result<Repo
                 }))
         {
             report.not_at_target += 1;
+            let why = if rewritten(e, &target) {
+                report.line_ends += 1;
+                format!(" as it was sent: {}", crate::lines::REASON)
+            } else {
+                String::new()
+            };
             note(
                 &mut report,
-                "an archived message is not at the target".into(),
+                format!("an archived message is not at the target{why}"),
             );
         }
     }
@@ -742,6 +768,7 @@ pub fn render(r: &Report) -> String {
             "archived copy differs from the source",
         ),
         (r.not_at_target, "not at the target"),
+        (r.line_ends, &format!("of these: {}", crate::lines::REASON)),
         (r.refused_by_target, "refused by the target"),
         (
             other(r.too_large),
@@ -845,6 +872,7 @@ mod tests {
                 Email {
                     size: *size,
                     sha256: sha(*h),
+                    rewritten: None,
                     message_id: mid.map(str::to_owned),
                     mailboxes: boxes.to_vec(),
                 },
@@ -896,6 +924,19 @@ mod tests {
         assert!(r.ok(), "{r:?}");
         assert_eq!((r.expected, r.verified, r.placement_differs), (2, 2, 0));
         assert_eq!(proven.len(), 2);
+    }
+
+    /// The copy a server made by rewriting the line ends proves nothing, and says why.
+    #[test]
+    fn a_copy_with_rewritten_line_ends_is_no_proof_and_is_named() {
+        let mut a = archive(&[(1, 10, 1, Some("a"), &[1])], &[("INBOX", 7, 1, 1)]);
+        a.emails.get_mut(&1).unwrap().rewritten = Some((12, sha(2)));
+        let (r, proven) = compare(&[src("INBOX", 1, 10, Some("a"))], &a, &[item(2, &[INBOX])]);
+        assert!(!r.ok() && proven.is_empty());
+        assert_eq!((r.not_at_target, r.line_ends), (1, 1));
+        assert!(render(&r).contains("the server changes its line ends"));
+        let (r, _) = compare(&[src("INBOX", 1, 10, Some("a"))], &a, &[item(3, &[INBOX])]);
+        assert_eq!((r.not_at_target, r.line_ends), (1, 0));
     }
 
     #[test]

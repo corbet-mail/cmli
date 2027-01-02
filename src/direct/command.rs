@@ -110,6 +110,7 @@ pub fn run(
     let done = super::run(job, &mut store, &work, opts, limit, out, &mut summary);
     // also the folders this run made, when it did not get to its end
     let recorded = record_found(job, &mut store, &table);
+    summary.line_ends = super::line_ends(&store, &work)?;
     let _ = write!(out, "{}", report(&summary));
     done?;
     recorded?;
@@ -179,7 +180,17 @@ fn report(r: &Summary) -> String {
             "delivered by the source with less than the size it lists: at the target as delivered, they stay at the source",
         ),
         (r.refused, "refused by the target or too large for it"),
-        (r.bad, "arrived otherwise than they were sent"),
+        (
+            r.bad.saturating_sub(r.line_ends),
+            "arrived otherwise than they were sent",
+        ),
+        (
+            r.line_ends,
+            &format!(
+                "{}, so the copy is not what was sent: they stay at the source",
+                crate::lines::REASON
+            ),
+        ),
         (
             r.vanished,
             "not delivered by the source: asked for again by the next run",

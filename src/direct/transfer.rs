@@ -6,8 +6,8 @@
 use super::resume::{Earlier, Prior, taken_over};
 use super::target::{Target, digests, every_email, target};
 use super::{
-    BATCH_BYTES, BATCH_MESSAGES, BUDGET, Key, LONGEST_WAIT, Summary, carried, key, keywords, sql,
-    target_key, utc,
+    BATCH_BYTES, BATCH_MESSAGES, BUDGET, Key, LONGEST_WAIT, Summary, carried, hex, key, keywords,
+    sql, target_key, utc,
 };
 use crate::error::{Error, Result};
 use crate::headers;
@@ -238,9 +238,9 @@ pub(super) fn import(
     for (m, blob) in messages.iter().zip(&blobs) {
         let mailbox = &mailboxes[&m.target];
         tx.execute(
-            "INSERT OR REPLACE INTO arrived(folder, uidvalidity, uid, state, sha256, account, target, mailbox, since, size, flags, received, gm)
+            "INSERT OR REPLACE INTO arrived(folder, uidvalidity, uid, state, sha256, account, target, mailbox, since, size, flags, received, gm, crlf)
              VALUES(?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                    COALESCE((SELECT gm_msgid FROM messages WHERE id = ?12), ''))",
+                    COALESCE((SELECT gm_msgid FROM messages WHERE id = ?12), ''), ?13)",
             params![
                 m.item.folder,
                 m.item.uidvalidity as i64,
@@ -254,6 +254,8 @@ pub(super) fn import(
                 carried(&m.flags),
                 m.item.received.unwrap_or(0),
                 m.item.message,
+                crate::lines::rewritten(&m.raw)
+                    .map_or_else(String::new, |(size, sha)| format!("{size}:{}", hex(&sha))),
             ],
         )
         .map_err(sql)?;
@@ -362,9 +364,15 @@ pub(super) fn import(
                 r < 0 && email.is_some_and(|e| e["receivedAt"].as_str() != Some(utc(r).as_str()))
             });
         let id = email.and_then(|e| e["id"].as_str()).unwrap_or_default();
+        let why = match crate::lines::rewritten(&m.raw) {
+            Some((_, sha)) if !proven && !early && found.get(blob) == Some(&hex(&sha)) => {
+                crate::lines::REASON
+            }
+            _ => "",
+        };
         tx.execute(
-            "UPDATE arrived SET state = ?4, email = ?5 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
-            params![m.item.folder, m.item.uidvalidity as i64, m.item.uid as i64, if proven { "done" } else if early { "early" } else { "bad" }, id],
+            "UPDATE arrived SET state = ?4, email = ?5, why = ?6 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+            params![m.item.folder, m.item.uidvalidity as i64, m.item.uid as i64, if proven { "done" } else if early { "early" } else { "bad" }, id, why],
         )
         .map_err(sql)?;
         if proven {

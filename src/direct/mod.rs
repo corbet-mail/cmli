@@ -72,8 +72,11 @@ CREATE TABLE IF NOT EXISTS arrived(
   received INTEGER NOT NULL DEFAULT 0,
   -- Gmail's id of the message (X-GM-MSGID): what tells two identical messages apart
   gm TEXT NOT NULL DEFAULT '',
-  -- the target's word for a refusal
+  -- the target's word for a refusal, or why a bad one is not what was sent, where that is known
   why TEXT NOT NULL DEFAULT '',
+  -- `size:SHA-256` it would have with its bare LF rewritten, if it has one: finds such a copy and names the
+  -- reason, proves nothing
+  crlf TEXT NOT NULL DEFAULT '',
   PRIMARY KEY(folder, uidvalidity, uid)
 );
 CREATE INDEX IF NOT EXISTS arrived_content ON arrived(sha256);
@@ -104,7 +107,7 @@ CREATE TABLE IF NOT EXISTS before(account TEXT NOT NULL, blob TEXT NOT NULL, PRI
 /// Makes the tables, and gives those of an earlier version what they lack.
 pub fn prepare(db: &rusqlite::Connection) -> Result<()> {
     db.execute_batch(SCHEMA).map_err(sql)?;
-    for column in ["gm", "why"] {
+    for column in ["gm", "why", "crlf"] {
         let there: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('arrived') WHERE name = ?1)",
@@ -146,6 +149,8 @@ pub struct Summary {
     pub reasons: BTreeMap<String, u64>,
     /// Arrived otherwise than sent, in this run or an earlier one.
     pub bad: u64,
+    /// Of the bad: the server rewrote their line ends.
+    pub line_ends: u64,
     pub left_to_do: u64,
     /// Without an arrival date at the source: not brought, since the target would date them now.
     pub undated: u64,
@@ -365,6 +370,19 @@ fn emptied(job: &Job) -> Result<HashSet<Key>> {
         .filter(|r| r.gm.is_none())
         .map(|r| (r.folder, r.uidvalidity, r.uid))
         .collect())
+}
+
+/// How many of the listed messages are not what was sent because the server rewrote their line ends.
+pub(super) fn line_ends(store: &Store, work: &Work) -> Result<u64> {
+    let named = keys(
+        store,
+        &format!("state = 'bad' AND why = '{}'", crate::lines::REASON),
+    )?;
+    Ok(work
+        .messages
+        .iter()
+        .filter(|i| named.contains(&key(i)))
+        .count() as u64)
 }
 
 /// Brings everything the work lists that no earlier run has brought, or only the first `limit` of it. `summary`

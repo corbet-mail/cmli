@@ -34,6 +34,23 @@ pub struct Tools {
     pub cli: PathBuf,
 }
 
+impl Tools {
+    /// Whether the server rewrites a bare LF to CRLF in what it is given: 1.4 does, 1.2 stores the bytes sent.
+    /// A test says what each does, and another version has to be looked at before it is believed either way.
+    pub fn rewrites_line_ends(&self) -> bool {
+        let said = std::process::Command::new(&self.stalwart)
+            .arg("--version")
+            .output()
+            .expect("the server's version");
+        let said = String::from_utf8_lossy(&said.stdout).into_owned();
+        match said.trim() {
+            v if v.starts_with("1.2.") => false,
+            v if v.starts_with("1.4.") => true,
+            other => panic!("what does version {other} do with a bare LF?"),
+        }
+    }
+}
+
 /// Says that a test did not run. Written past the test harness, which keeps what `eprintln!` says of a test
 /// that passes.
 fn skipped(test: &str, set: &str) {
