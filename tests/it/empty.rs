@@ -9,8 +9,10 @@ use crate::support::{TempDir, message};
 use cmli::empty::{self, Mode};
 use cmli::error::Error;
 use cmli::imap::Options;
+use cmli::imap::client::Connection;
 use cmli::job::Job;
 use cmli::receipt::{self, Receipt};
+use std::io::{BufRead as _, Write as _};
 use std::time::Duration;
 
 fn quick() -> Options {
@@ -838,6 +840,44 @@ fn a_message_of_no_bytes_is_the_one_of_the_plan() {
     .unwrap();
     assert_eq!(done.unwrap().removed, 4);
     assert_eq!(uids(&c, "INBOX"), [4]);
+}
+
+/// A size that is no number, or that is not there at all, describes no message: taken for 0 it would match one
+/// of no bytes.
+#[test]
+fn a_size_that_is_no_number_describes_no_message() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("imap://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut out = stream.try_clone().unwrap();
+        write!(out, "* OK ready\r\n").unwrap();
+        for line in std::io::BufReader::new(stream)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let (tag, rest) = line.split_once(' ').unwrap();
+            let data = if rest.starts_with("UID FETCH") {
+                "* 1 FETCH (UID 1 RFC822.SIZE NIL)\r\n\
+                 * 2 FETCH (UID 2 RFC822.SIZE many)\r\n\
+                 * 3 FETCH (UID 3 RFC822.SIZE)\r\n\
+                 * 4 FETCH (UID 4 RFC822.SIZE 0)\r\n"
+            } else {
+                ""
+            };
+            if write!(out, "{data}{tag} OK done\r\n").is_err() {
+                return;
+            }
+        }
+    });
+    let mut conn = Connection::connect(&url, quick()).unwrap();
+    let told: Vec<u64> = conn
+        .uid_identities("1:4")
+        .unwrap()
+        .iter()
+        .map(|m| m.uid)
+        .collect();
+    assert_eq!(told, [4]);
 }
 
 /// A server may end the session with the words of the sign-in, at once or a moment later.

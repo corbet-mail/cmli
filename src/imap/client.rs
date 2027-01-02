@@ -961,12 +961,15 @@ impl Connection {
             .iter()
             .filter(|d| d.len() == 3 && d[1].is_atom("FETCH"))
             .filter_map(|d| d[2].list())
-            // Told by the size being there, not by what it is: a message can have no bytes, and no date was
-            // asked for here. Dropped, it would count as gone and a whole unchanged portion would be refused.
+            // Told by a size being said, not by which: a message can have no bytes, and no date was asked for
+            // here. Dropped, it would count as gone and a whole unchanged portion would be refused. One that is
+            // no number is not said: read as 0 it would match a message of no bytes.
             .filter(|items| {
                 items.chunks(2).any(|p| {
-                    p[0].atom()
+                    matches!(p, [key, value] if key
+                        .atom()
                         .is_some_and(|k| k.eq_ignore_ascii_case("RFC822.SIZE"))
+                        && value.number().is_some())
                 })
             })
             .map(parse_fetch)
