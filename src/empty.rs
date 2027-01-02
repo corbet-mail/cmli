@@ -492,6 +492,18 @@ pub fn run(
     opts: imap::Options,
     out: &mut dyn Write,
 ) -> Result<Option<Done>> {
+    // the word the target has for what went wrong can be anything it was sent
+    show_or_remove(job, mode, limit, confirm, opts, out).map_err(|e| e.without(&job.target_forms()))
+}
+
+fn show_or_remove(
+    job: &Job,
+    mode: Mode,
+    limit: Option<usize>,
+    confirm: Option<&str>,
+    opts: imap::Options,
+    out: &mut dyn Write,
+) -> Result<Option<Done>> {
     let now = receipt::now();
     let p = plan(job, mode, limit, opts.clone(), now)?;
     let _ = write!(out, "{}", render(&p));

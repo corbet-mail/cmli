@@ -335,6 +335,7 @@ pub(super) fn import(
                 .not_created
                 .get(&m.item.message.to_string())
                 .map_or("no reason given", |r| r.kind.as_str());
+            let why = crate::secret::redact(why.to_owned(), &t.forms);
             tx.execute(
                 "UPDATE arrived SET state = 'refused', why = ?4 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
                 params![m.item.folder, m.item.uidvalidity as i64, m.item.uid as i64, why],

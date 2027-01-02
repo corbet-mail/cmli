@@ -30,6 +30,8 @@ pub struct Target {
     pub accounts: Vec<AccountId>,
     /// Their names in the session, under which the inventory keeps what arrived in them.
     pub names: Vec<String>,
+    /// The password's forms: a server's word for a refusal is written down and shown without them.
+    pub forms: Vec<String>,
 }
 
 impl Target {
@@ -71,6 +73,7 @@ impl Target {
             client,
             accounts,
             names: used,
+            forms: password.forms(&t.user, None),
         })
     }
 }

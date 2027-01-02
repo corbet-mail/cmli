@@ -1873,3 +1873,84 @@ fn a_crlf_twin_keeps_its_own_copy_and_the_bare_line_feed_one_is_still_brought() 
     assert_eq!(status, 0, "{said}");
     assert_eq!(c.receipt(), Some(if refused { 1 } else { 2 }), "{said}");
 }
+
+/// A server can name the password as its word for a refusal, inside an answer or as the problem of a failed
+/// request. It is shown nowhere and not written down.
+#[test]
+fn a_refusal_word_that_is_the_password_is_shown_nowhere() {
+    let Some(t) = given("a_refusal_word_that_is_the_password_is_shown_nowhere") else {
+        return;
+    };
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], some(2, "m"))]), "");
+    let password = c.server.new_account().password;
+    let hidden = |what: &str, status: i32, (code, said): (i32, String)| {
+        assert_eq!(code, status, "{what}: {said}");
+        assert!(!said.contains(&password), "{what}: {said}");
+        assert!(said.contains("<redacted>"), "{what}: {said}");
+    };
+    // every request after the sign-in fails
+    let fail = |c: &Case| {
+        let word = password.clone();
+        c.on(move |_, body| {
+            if has(body, "\"methodCalls\"") {
+                return Do::Reply(400, json!({"type": word, "status": 400}));
+            }
+            Do::Pass
+        });
+    };
+    fail(&c);
+    hidden("run", 1, c.cmli("run"));
+    // every message refused, each with that word
+    let word = password.clone();
+    c.on(move |_, body| {
+        if !has(body, "\"Email/import\"") {
+            return Do::Pass;
+        }
+        let word = word.clone();
+        Do::Edit(Box::new(move |v| {
+            let answer = &mut v["methodResponses"][0][1];
+            let made = answer["created"].as_object().unwrap();
+            let refused: serde_json::Map<String, Value> = made
+                .keys()
+                .map(|k| (k.clone(), json!({"type": word})))
+                .collect();
+            answer["notCreated"] = Value::Object(refused);
+            answer["created"] = json!({});
+        }))
+    });
+    hidden("run, each refused", 3, c.cmli("run"));
+    c.off();
+    let db = rusqlite::Connection::open(c.dir.path().join("inventory.sqlite")).unwrap();
+    let why: String = db
+        .query_row("SELECT DISTINCT why FROM arrived", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(why, "<redacted>");
+    hidden("verify", 0, c.cmli("verify"));
+    fail(&c);
+    hidden("verify, failing", 1, c.cmli("verify"));
+    c.off();
+
+    // `empty` asks the target again, after the phrase
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], some(2, "m"))]), "");
+    c.must("run", "run", 0, 2, 0, None);
+    c.must("verify", "verify", 0, 2, 0, Some(2));
+    let empty = |more: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_cmli"))
+            .args(["empty", "--mode", "delete", "--job"])
+            .arg(&c.job)
+            .args(more)
+            .output()
+            .unwrap();
+        let said = [o.stdout, o.stderr].concat();
+        (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    };
+    let (status, plan) = empty(&[]);
+    let phrase = plan.split("--confirm \"").nth(1);
+    let phrase = phrase.and_then(|p| p.split('"').next());
+    let phrase = phrase.unwrap_or_else(|| panic!("{status}: {plan}"));
+    fail(&c);
+    hidden("empty", 1, empty(&["--confirm", phrase]));
+}

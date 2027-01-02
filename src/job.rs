@@ -363,6 +363,18 @@ impl Job {
     }
 
     /// The `[target]` table, for the commands that write to or read from the target.
+    /// The forms in which the target's password could come back in a word of its server, to be blanked out.
+    /// None when there is no password to be had: then none was sent either.
+    pub(crate) fn target_forms(&self) -> Vec<String> {
+        self.target()
+            .ok()
+            .and_then(|t| {
+                let password = t.password.resolve().ok()?;
+                Some(password.forms(&t.user, None))
+            })
+            .unwrap_or_default()
+    }
+
     pub fn target(&self) -> Result<&Target> {
         self.target.as_ref().ok_or_else(|| {
             Error::Config("this command needs a [target] table in the job file".into())

@@ -81,6 +81,17 @@ pub fn run(
     opts: Options,
     out: &mut dyn Write,
 ) -> Result<()> {
+    // the word a server has for what went wrong can be anything it was sent
+    bring(job, dry_run, limit, opts, out).map_err(|e| e.without(&job.target_forms()))
+}
+
+fn bring(
+    job: &Job,
+    dry_run: bool,
+    limit: Option<usize>,
+    opts: Options,
+    out: &mut dyn Write,
+) -> Result<()> {
     let (mut store, table, work, warnings, surveyed) = sorted(job, opts.clone(), true)?;
     let bytes: u64 = work.messages.iter().map(|m| m.size).sum();
     let _ = writeln!(
@@ -296,6 +307,10 @@ fn folders(
 }
 
 pub fn verify(job: &Job, opts: Options) -> Result<Report> {
+    check(job, opts).map_err(|e| e.without(&job.target_forms()))
+}
+
+fn check(job: &Job, opts: Options) -> Result<Report> {
     let path = job.receipt_path()?;
     // An older receipt does not outlive a check that does not succeed.
     Receipt::discard(&path)?;
