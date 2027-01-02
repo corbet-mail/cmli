@@ -977,8 +977,16 @@ impl Connection {
             .iter()
             .filter(|d| d.len() == 3 && d[1].is_atom("FETCH"))
             .filter_map(|d| d[2].list())
+            // Told by the size being there, not by what it is: a message can have no bytes, and no date was
+            // asked for here. Dropped, it would count as gone and a whole unchanged portion would be refused.
+            .filter(|items| {
+                items.chunks(2).any(|p| {
+                    p[0].atom()
+                        .is_some_and(|k| k.eq_ignore_ascii_case("RFC822.SIZE"))
+                })
+            })
             .map(parse_fetch)
-            .filter(Msg::described)
+            .filter(|m| m.uid > 0)
             .collect())
     }
 

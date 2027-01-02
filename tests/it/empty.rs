@@ -819,6 +819,27 @@ fn a_pause_is_kept_when_the_source_failed_first() {
     assert_eq!(write_verbs(&c), Vec::<String>::new());
 }
 
+/// A message of no bytes is told by its size, which is 0: it is the message of the plan all the same.
+#[test]
+fn a_message_of_no_bytes_is_the_one_of_the_plan() {
+    let c = case(
+        |s| s.folders[0].messages[1].raw.clear(),
+        |r| r.folders[0].messages[1].1 = 0,
+    );
+    let phrase = plan_phrase(&c, Mode::Delete);
+    let done = empty::run(
+        &c.job,
+        Mode::Delete,
+        None,
+        Some(&phrase),
+        quick(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(done.unwrap().removed, 4);
+    assert_eq!(uids(&c, "INBOX"), [4]);
+}
+
 /// A server may end the session with the words of the sign-in, at once or a moment later.
 #[test]
 fn a_session_the_server_ends_shows_no_password() {
