@@ -30,6 +30,8 @@ pub struct State {
     pub on_make: Option<Tell>,
     /// Refuse to remove one again: 200 in the answer to the call, any other status in place of an answer.
     pub keeps_folder: Option<u16>,
+    /// The account (its id) in which the removal of a folder is answered by a pause, whatever the others say.
+    pub pauses_removal_in: Option<String>,
     /// The folders made and not removed again.
     pub made: Vec<String>,
     /// Email id to the mailbox it was moved to; all others are in `in`.
@@ -179,13 +181,20 @@ impl Held {
         let state = Arc::new(Mutex::new(State::default()));
         let shared = state.clone();
         let fake = fake_jmap::start(
-            &["person".to_owned()],
+            &["person".to_owned(), "team".to_owned()],
             Box::new(move |calls| {
                 let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(status) = st.keeps_folder.filter(|s| *s != 200)
                     && calls.iter().any(|c| c[1]["destroy"][0].is_string())
                 {
                     return Err(status);
+                }
+                if let Some(id) = &st.pauses_removal_in
+                    && calls
+                        .iter()
+                        .any(|c| c[1]["accountId"] == **id && c[1]["destroy"][0].is_string())
+                {
+                    return Err(503);
                 }
                 Ok(calls
                     .iter()

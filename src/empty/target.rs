@@ -32,6 +32,10 @@ fn failed(e: cmll::Error) -> Error {
     }
 }
 
+fn pause(e: &Error) -> bool {
+    matches!(e, Error::Wall(_))
+}
+
 /// Of one email: the blob id of its content and the mailboxes it is in.
 type Email = (String, Vec<String>);
 
@@ -163,13 +167,21 @@ impl Check {
                 Ok(_) => Error::Target("a folder is not removed for this login".into()),
                 Err(e) => failed(e),
             };
-            left.get_or_insert(why);
+            // The first failure is kept, but a pause takes its place: it is what a rerun cures, and scripts
+            // read that from the exit status.
+            if left.is_none() || pause(&why) && !left.as_ref().is_some_and(pause) {
+                left = Some(why);
+            }
         }
+        let stays = format!(
+            "; the empty folder {name} is still at the target: remove it, no mail was touched"
+        );
         match (answer, left) {
             (answer, None) => answer,
-            (Err(e), Some(_)) | (Ok(()), Some(e)) => Err(e.and(&format!(
-                "; the empty folder {name} is still at the target: remove it, no mail was touched"
-            ))),
+            (Err(first), Some(Error::Wall(asked))) if !pause(&first) => {
+                Err(Error::Wall(format!("{asked}; before that: {first}{stays}")))
+            }
+            (Err(e), Some(_)) | (Ok(()), Some(e)) => Err(e.and(&stays)),
         }
     }
 

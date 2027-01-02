@@ -765,6 +765,60 @@ fn a_folder_that_cannot_be_removed_again_is_named_and_nothing_leaves() {
     }
 }
 
+/// A pause is what a rerun cures: exit status 75 must not be lost behind another failure to remove the folder.
+#[test]
+fn a_pause_is_kept_when_something_else_failed_first() {
+    // the first account refuses the removal, the second asks for a pause
+    let c = case(
+        |_| {},
+        |r| r.folders[1].arrived.get_mut(&1).unwrap().account = "team".into(),
+    );
+    let phrase = plan_phrase(&c, Mode::Trash);
+    c.held.state().keeps_folder = Some(200);
+    c.held.state().pauses_removal_in = Some("id-team".into());
+    let err = empty::run(
+        &c.job,
+        Mode::Trash,
+        None,
+        Some(&phrase),
+        quick(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(err.status(), 75, "{err}");
+    assert!(err.to_string().contains("still at the target"), "{err}");
+    assert_eq!(write_verbs(&c), Vec::<String>::new());
+}
+
+/// The source cannot be listed, and then the removal of the folder is answered by a pause.
+#[test]
+fn a_pause_is_kept_when_the_source_failed_first() {
+    let c = case(|_| {}, |_| {});
+    let phrase = plan_phrase(&c, Mode::Trash);
+    c.held.state().keeps_folder = Some(429);
+    let source = c.fake.state.clone();
+    c.held.state().on_make = Some(Box::new(move |_| {
+        source.lock().unwrap().bye_at = Some("LIST".into());
+    }));
+    let err = empty::run(
+        &c.job,
+        Mode::Trash,
+        None,
+        Some(&phrase),
+        quick(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    let text = err.to_string();
+    assert_eq!(err.status(), 75, "{text}");
+    assert!(
+        text.contains("not welcome"),
+        "the first failure too: {text}"
+    );
+    assert!(text.contains(&c.held.state().made[0]), "{text}");
+    assert_eq!(write_verbs(&c), Vec::<String>::new());
+}
+
 /// A server may end the session with the words of the sign-in, at once or a moment later.
 #[test]
 fn a_session_the_server_ends_shows_no_password() {
