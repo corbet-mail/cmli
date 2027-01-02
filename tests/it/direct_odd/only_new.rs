@@ -334,6 +334,17 @@ fn one_the_table_now_sends_to_another_account_is_checked_where_it_lies() {
     }
     c.must("filed at the source", "run", 0, 3, 0, None);
     c.says("run", &["place"]);
+    // a flag set at the source since is passed to the copy, in the account where that is
+    c.fake.state.lock().unwrap().folders[1].messages[0]
+        .flags
+        .push("\\Flagged".into());
+    c.must("flagged", "run", 0, 3, 0, None);
+    let flagged = c.server.read(&c.server.new_account());
+    let flagged = flagged
+        .values()
+        .flatten()
+        .filter(|m| m.flags.iter().any(|f| f == "\\Flagged"));
+    assert_eq!(flagged.count(), 1);
     c.must("verify", "verify", 0, 3, 0, Some(3));
     let (_, said) = c.cmli("verify --json");
     let json = &said[said.find('{').unwrap()..=said.rfind('}').unwrap()];

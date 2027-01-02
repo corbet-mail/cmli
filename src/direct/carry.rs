@@ -12,10 +12,12 @@ use crate::sorting::{Item, Work};
 use cmll::{Set, Value};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 struct Change<'a> {
     item: &'a Item,
+    /// Where the copy lies: one taken over stays there, whatever account the table names now.
+    account: String,
     blob: String,
     now: String,
     patch: Map<String, Value>,
@@ -25,18 +27,20 @@ struct Change<'a> {
 fn changed<'a>(store: &Store, items: impl Iterator<Item = &'a Item>) -> Result<Vec<Change<'a>>> {
     let mut st = store
         .db()
-        .prepare("SELECT blob, flags FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3 AND state = 'done'")
+        .prepare("SELECT blob, flags, account FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3 AND state = 'done'")
         .map_err(sql)?;
     let mut out = Vec::new();
     for item in items {
-        let row: Option<(String, String)> = st
+        let row: Option<(String, String, String)> = st
             .query_row(
                 params![item.folder, item.uidvalidity as i64, item.uid as i64],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(sql)?;
-        let Some((blob, then)) = row else { continue };
+        let Some((blob, then, account)) = row else {
+            continue;
+        };
         let now = carried(&item.flags);
         if now == then {
             continue;
@@ -52,6 +56,7 @@ fn changed<'a>(store: &Store, items: impl Iterator<Item = &'a Item>) -> Result<V
         }
         out.push(Change {
             item,
+            account,
             blob,
             now,
             patch,
@@ -62,11 +67,18 @@ fn changed<'a>(store: &Store, items: impl Iterator<Item = &'a Item>) -> Result<V
 
 pub(super) fn carry(store: &mut Store, t: &Target, work: &Work) -> Result<u64> {
     let mut count = 0;
-    for (i, a) in t.accounts.iter().enumerate() {
-        let changes = changed(store, work.messages.iter().filter(|m| m.account == i))?;
-        if changes.is_empty() {
+    let mut by_account: BTreeMap<String, Vec<Change>> = BTreeMap::new();
+    for change in changed(store, work.messages.iter())? {
+        by_account
+            .entry(change.account.clone())
+            .or_default()
+            .push(change);
+    }
+    for (name, changes) in by_account {
+        // an account the login no longer sees: nothing is recorded, so `verify` goes on naming the difference
+        let Ok(a) = &t.client.account(&name) else {
             continue;
-        }
+        };
         let all = held(&t.client, a, &every_email(&t.client, a)?)?;
         let ids: HashMap<&str, &str> = all
             .iter()
