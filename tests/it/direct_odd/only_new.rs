@@ -4,6 +4,8 @@
 //! A later run brings only what no earlier run has brought, whatever became of it at the target since.
 
 use super::*;
+use cmli::jmap::{Client, Copied, CopyRequest};
+use cmli::secret::SecretRef;
 use std::collections::BTreeSet;
 
 const DATE_2030: &str = "2030";
@@ -301,6 +303,87 @@ fn a_wrong_copy_that_was_thrown_away_is_brought_again() {
         c.must(act, "run", 0, 3, 0, None);
         c.must(act, "verify", 0, 3, 0, Some(3));
     }
+}
+
+/// Filed at the source into a folder whose mail the table sends to another account: the copy is not brought
+/// again, and is checked where it lies. `place` is what moves it.
+#[test]
+fn one_the_table_now_sends_to_another_account_is_checked_where_it_lies() {
+    let Some(t) = given("one_the_table_now_sends_to_another_account_is_checked_where_it_lies")
+    else {
+        return;
+    };
+    let table = "version = 1\nunmatched = \"new@example.test\"\n[[row]]\nname = \"shop\"\nto = \"shops@example.test\"\nwhen = { folder = [\"Kept\"] }\n";
+    let accounts = "[[sorting.account]]\naccount = \"new@example.test\"\naddresses = [\"new@example.test\"]\n[[sorting.account]]\naccount = \"shops@example.test\"\naddresses = [\"shops@example.test\"]\n";
+    let c = Case::with(
+        &t,
+        state(vec![
+            folder("INBOX", &[], some(3, "m")),
+            folder("Kept", &[], vec![]),
+        ]),
+        "",
+        table,
+        accounts,
+    );
+    c.must("first", "run", 0, 3, 0, None);
+    {
+        let mut s = c.fake.state.lock().unwrap();
+        let mut m = s.folders[0].messages.remove(0);
+        m.uid += 500;
+        s.folders[1].messages.push(m);
+    }
+    c.must("filed at the source", "run", 0, 3, 0, None);
+    c.says("run", &["place"]);
+    c.must("verify", "verify", 0, 3, 0, Some(3));
+    let (_, said) = c.cmli("verify --json");
+    let json = &said[said.find('{').unwrap()..=said.rfind('}').unwrap()];
+    let report: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(report["placement_differs"], 1, "{said}");
+
+    // carried to that account, as `place` does: found there without a run in between
+    carry_over(&c, "Kept", "shops@example.test");
+    c.must("verify after the move", "verify", 0, 3, 0, Some(3));
+}
+
+/// Copies the one arrival of a source folder into another account and removes it where it was.
+fn carry_over(c: &Case, folder: &str, to: &str) {
+    let db = rusqlite::Connection::open(c.dir.path().join("inventory.sqlite")).unwrap();
+    let id: String = db
+        .query_row(
+            "SELECT email FROM arrived WHERE folder = ?1",
+            [folder],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let new = c.server.new_account();
+    let secret = SecretRef::File(c.dir.write("carry.pw", &new.password))
+        .resolve()
+        .unwrap();
+    let url = c.server.http_url();
+    let from = Client::connect(&url, &new.user, &secret, &new.user).unwrap();
+    let other = from.for_account(to).unwrap();
+    let mailbox = other
+        .mailboxes()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.role.as_deref() == Some("inbox"))
+        .unwrap()
+        .id;
+    let received = from.emails_by_id(std::slice::from_ref(&id), &["id", "receivedAt"]);
+    let received = received.unwrap().1[0]["receivedAt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let request = CopyRequest {
+        id: &id,
+        mailboxes: &BTreeSet::from([mailbox]),
+        keywords: &BTreeSet::new(),
+        received: &received,
+    };
+    let copied = other.copy(&from, &[request]).unwrap();
+    assert!(matches!(copied[..], [Copied::New(_)]), "{copied:?}");
+    let state = from.email_state().unwrap();
+    from.destroy(&[id], &state).unwrap().unwrap();
 }
 
 /// `empty` took everything, and the owner puts one back at the source: it is brought again, since each time a

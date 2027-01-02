@@ -15,7 +15,7 @@ use crate::journal::{self, Record};
 use crate::receipt::Arrived;
 use crate::sorting::{Item, Work};
 use cmll::{AccountId, mail};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// What the fresh listing of the target says about everything that was brought.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -46,7 +46,7 @@ pub struct Proof {
     /// Further copies of messages brought, beyond the one each stands for: nothing is missing through them.
     pub surplus: u64,
     /// Why each message the source lists is not in `proven`, and how many: each is counted once.
-    pub stays: std::collections::BTreeMap<String, u64>,
+    pub stays: BTreeMap<String, u64>,
     /// Messages the source lists: the proven ones and every one of `stays`.
     pub listed: u64,
     /// The messages proven: source folder, `UIDVALIDITY`, uid and the size the source lists.
@@ -156,6 +156,23 @@ impl Listed {
     }
 }
 
+/// The listing of an account, asked for once.
+fn listing<'a>(
+    t: &Target,
+    listed: &'a mut Vec<(String, Listed)>,
+    name: &str,
+    a: &AccountId,
+) -> Result<&'a mut Listed> {
+    let i = match listed.iter().position(|(n, _)| n == name) {
+        Some(i) => i,
+        None => {
+            listed.push((name.to_owned(), Listed::of(t, a)?));
+            listed.len() - 1
+        }
+    };
+    Ok(&mut listed[i].1)
+}
+
 /// Every message the journal names must still be at the target, in a folder that lasts, and as many copies of a
 /// content as the journal names messages with it.
 /// Returns how many are not.
@@ -165,10 +182,8 @@ fn still_held(t: &Target, emptied: &[Record], listed: &mut Vec<(String, Listed)>
         *wanted.entry(&r.sha256).or_default() += 1;
     }
     for r in emptied {
-        if !listed.iter().any(|(name, _)| *name == r.account) {
-            let a = t.client.account(&r.account).map_err(target)?;
-            listed.push((r.account.clone(), Listed::of(t, &a)?));
-        }
+        let a = t.client.account(&r.account).map_err(target)?;
+        listing(t, listed, &r.account, &a)?;
     }
     // In any account of the job: `place` may have moved one.
     let mut there: HashMap<&str, u64> = HashMap::new();
@@ -226,7 +241,8 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
         }
     }
     let mut listed: Vec<(String, Listed)> = Vec::new();
-    let mut unfound: Vec<&Row> = Vec::new();
+    // Brought ones whose record names another account than the table does now.
+    let mut moved: BTreeMap<(&str, usize), Vec<(&Item, &Row)>> = BTreeMap::new();
     for (i, a) in t.accounts.iter().enumerate() {
         let mut items: Vec<(&Item, &Row)> = Vec::new();
         for item in work.messages.iter().filter(|m| m.account == i) {
@@ -247,7 +263,14 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
                 }
                 Some(row) if row.state == "done" => {
                     proof.expected += 1;
-                    items.push((item, row));
+                    if row.account == t.names[i] {
+                        items.push((item, row));
+                    } else {
+                        moved
+                            .entry((&row.account, i))
+                            .or_default()
+                            .push((item, row));
+                    }
                 }
                 row if item.size > largest && row.is_none_or(|r| r.state == "refused") => {
                     proof.too_large += 1
@@ -270,39 +293,47 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
                 }
             }
         }
-        let earlier = old.remove(t.names[i].as_str()).unwrap_or_default();
-        if items.is_empty() && earlier.is_empty() {
-            continue;
+        if !items.is_empty() {
+            let account = listing(&t, &mut listed, &t.names[i], a)?;
+            let there = (&t, t.names[i].as_str(), a);
+            proof.missing += prove(there, work, account, &items, false, &mut proof)?.len() as u64;
         }
-        let mut account = Listed::of(&t, a)?;
-        prove((&t, &t.names[i]), a, work, &mut account, &items, &mut proof)?;
+    }
+    // Each is looked for where it lies, then where the table sends it: `place` may have carried it there since.
+    for ((name, i), mut items) in moved {
+        if let Ok(a) = t.client.account(name) {
+            let account = listing(&t, &mut listed, name, &a)?;
+            items = prove((&t, name, &a), work, account, &items, true, &mut proof)?;
+        }
+        if !items.is_empty() {
+            let a = &t.accounts[i];
+            let account = listing(&t, &mut listed, &t.names[i], a)?;
+            let there = (&t, t.names[i].as_str(), a);
+            items = prove(there, work, account, &items, false, &mut proof)?;
+        }
+        proof.missing += items.len() as u64;
+    }
+    // Those the source lists no longer, after the ones it does: a copy there is one message's only.
+    let mut unfound: Vec<&Row> = Vec::new();
+    for (name, earlier) in old {
+        let Ok(a) = t.client.account(name) else {
+            unfound.extend(earlier);
+            continue;
+        };
+        let named = t.names.iter().any(|n| n == name);
+        let account = listing(&t, &mut listed, name, &a)?;
         for row in earlier {
             let found = account.claim_blob(row).is_some()
-                || account
-                    .there
-                    .iter()
-                    .find(|h| account.free(h, row))
-                    .map(|h| h.blob.clone())
-                    .is_some_and(|blob| account.used.insert(blob));
+                || named
+                    && account
+                        .there
+                        .iter()
+                        .find(|h| account.free(h, row))
+                        .map(|h| h.blob.clone())
+                        .is_some_and(|blob| account.used.insert(blob));
             if !found {
                 unfound.push(row);
             }
-        }
-        listed.push((t.names[i].clone(), account));
-    }
-    // In accounts the work names no more.
-    for (name, earlier) in old {
-        match t.client.account(name) {
-            Ok(a) => {
-                let mut account = Listed::of(&t, &a)?;
-                unfound.extend(
-                    earlier
-                        .into_iter()
-                        .filter(|r| account.claim_blob(r).is_none()),
-                );
-                listed.push((name.to_owned(), account));
-            }
-            Err(_) => unfound.extend(earlier),
         }
     }
     // `place` may have moved one into another account, where it has another blob id.
@@ -370,15 +401,16 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
     Ok(proof)
 }
 
-/// Matches the messages of one account with its emails, one for one.
-fn prove(
-    (t, name): (&Target, &str),
-    a: &AccountId,
+/// Matches messages with the emails of one account, one for one, and returns those that have none there.
+/// `moved`: the table now sends them to another account, so where they lie is not where it wants them.
+fn prove<'a>(
+    (t, name, a): (&Target, &str, &AccountId),
     work: &Work,
     account: &mut Listed,
-    items: &[(&Item, &Row)],
+    items: &[(&'a Item, &'a Row)],
+    moved: bool,
     proof: &mut Proof,
-) -> Result<()> {
+) -> Result<Vec<(&'a Item, &'a Row)>> {
     let folders = mail::folders(&t.client, a).map_err(target)?;
     let discard = crate::disposable::disposable(&folders.list);
     let mut found: Vec<(&Item, &Row, Option<usize>)> = Vec::new();
@@ -415,13 +447,14 @@ fn prove(
         }
         found.push((item, row, one));
     }
+    let mut unfound = Vec::new();
     for (item, row, one) in found {
         let Some(h) = one.map(|i| &account.there[i]) else {
-            proof.missing += 1;
+            unfound.push((item, row));
             continue;
         };
         let wanted = mailbox_of(&folders, &target_key(work, item)?);
-        if !wanted.is_some_and(|w| h.mailboxes.contains(&w)) {
+        if moved || !wanted.is_some_and(|w| h.mailboxes.contains(&w)) {
             if h.mailboxes.iter().all(|m| discard.contains(m.as_str())) {
                 proof.discarded += 1;
                 continue;
@@ -459,5 +492,5 @@ fn prove(
             .proven
             .push((item.folder.clone(), item.uidvalidity, item.uid, item.size));
     }
-    Ok(())
+    Ok(unfound)
 }

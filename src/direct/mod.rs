@@ -291,22 +291,23 @@ fn check(
             summary.elsewhere += u64::from(*target != now || *account != t.names[item.account]);
         }
     }
-    let mut missing = 0;
-    for (i, a) in t.accounts.iter().enumerate() {
-        let blobs: Vec<&str> = brought
-            .iter()
-            .filter(|m| m.account == i)
-            .filter_map(|m| placed.get(&key(m)))
-            .map(|(_, _, blob)| blob.as_str())
-            .collect();
-        if blobs.is_empty() {
-            continue;
+    // Each in the account its record names: one taken over stays where it was put, whatever the table says now.
+    let mut wanted: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for item in brought {
+        if let Some((account, _, blob)) = placed.get(&key(item)) {
+            wanted.entry(account).or_default().push(blob);
         }
-        let there: HashSet<String> =
-            target::held(&t.client, a, &target::every_email(&t.client, a)?)?
+    }
+    let mut missing = 0;
+    for (name, blobs) in wanted {
+        // an account the login no longer sees shows nothing
+        let there: HashSet<String> = match t.client.account(name) {
+            Ok(a) => target::held(&t.client, &a, &target::every_email(&t.client, &a)?)?
                 .into_iter()
                 .map(|h| h.blob)
-                .collect();
+                .collect(),
+            Err(_) => HashSet::new(),
+        };
         missing += blobs.iter().filter(|b| !there.contains(**b)).count();
     }
     if missing > 0 {

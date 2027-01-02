@@ -216,7 +216,8 @@ impl Case {
 
     fn start(&self, command: &str) -> Child {
         Command::new(env!("CARGO_BIN_EXE_cmli"))
-            .args([command, "--job"])
+            .args(command.split(' '))
+            .arg("--job")
             .arg(&self.job)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
