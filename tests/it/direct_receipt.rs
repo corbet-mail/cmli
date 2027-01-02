@@ -208,11 +208,26 @@ fn a_message_is_listed_only_when_the_target_holds_it_now_copy_for_copy() {
         "the receipt leaves out the one without a copy"
     );
 
+    // deleted stays deleted, and the message it was stays at the source
     let said = case.done("run");
     assert!(said.contains("1: deleted at the target"), "{said}");
-    assert_eq!(case.at_target(), 8);
-    case.done("verify");
-    assert_eq!(case.listed(), whole);
+    assert_eq!(case.at_target(), 7);
+    case.excepts("1: not at the target");
+    assert_eq!(case.listed().len(), 7);
+
+    // also under new numbers at the source
+    case.source(|state| {
+        let all = state.folders.iter_mut().find(|f| f.name == ALL).unwrap();
+        all.uidvalidity = 2000;
+        for m in &mut all.messages {
+            m.uid += 100;
+        }
+    });
+    let said = case.done("run");
+    assert!(said.contains("1: deleted at the target"), "{said}");
+    assert_eq!(case.at_target(), 7);
+    case.excepts("1: not at the target");
+    assert_eq!((whole.len(), case.listed().len()), (8, 7));
 }
 
 #[test]
@@ -566,11 +581,13 @@ fn two_identical_messages_and_one_copy_never_both_leave_the_source() {
     assert_ne!(status, 0, "{said}");
     assert_eq!(twins(&case), 1, "{said}");
 
-    // brought again, both have their copy
+    // what the owner deleted is not brought again, and the one without a copy stays at the source
     case.done("run");
-    assert_eq!(case.at_target(), 8);
-    case.done("verify");
-    assert_eq!(case.listed().len(), 1);
+    assert_eq!(case.at_target(), 7);
+    case.excepts("1: not at the target");
+    assert!(case.listed().is_empty());
+    let (_, said) = empty(&case);
+    assert_eq!(twins(&case), 1, "{said}");
 }
 
 /// The inventory and the journal together lost, or put back from before mail left: `empty` asks the target for

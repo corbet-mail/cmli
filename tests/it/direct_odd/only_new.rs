@@ -1,0 +1,382 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! A later run brings only what no earlier run has brought, whatever became of it at the target since.
+
+use super::*;
+use std::collections::BTreeSet;
+
+const DATE_2030: &str = "2030";
+
+fn ids(c: &Case) -> BTreeSet<String> {
+    c.there().into_values().flatten().collect()
+}
+
+/// The owner at the target, by IMAP.
+fn owner(c: &Case, commands: &[&str]) {
+    let new = c.server.new_account();
+    imap_commands(c.server.imap, &(new.user, new.password), commands);
+}
+
+fn six(t: &Tools) -> Case {
+    Case::new(
+        t,
+        state(vec![
+            folder("INBOX", &[], some(6, "m")),
+            folder("Kept", &[], vec![]),
+        ]),
+        "",
+    )
+}
+
+#[test]
+fn deleted_and_moved_at_the_target_stay_so_and_new_mail_arrives() {
+    let Some(t) = given("deleted_and_moved_at_the_target_stay_so_and_new_mail_arrives") else {
+        return;
+    };
+    let c = six(&t);
+    c.must("first", "run", 0, 6, 0, None);
+    owner(
+        &c,
+        &[
+            "SELECT \"rest\"",
+            "MOVE 1 \"shop\"",
+            "MOVE 1 \"Deleted Items\"",
+            "STORE 1 +FLAGS (\\Deleted)",
+            "EXPUNGE",
+        ],
+    );
+    let left = ids(&c);
+    let folders = c.there();
+    assert_eq!(left.len(), 5, "{folders:?}");
+    c.says("run", &["1: deleted at the target"]);
+    assert_eq!(
+        c.there(),
+        folders,
+        "nothing came back and nothing was moved"
+    );
+
+    // the trash is emptied, which is what becomes of mail in it
+    owner(
+        &c,
+        &[
+            "SELECT \"Deleted Items\"",
+            "STORE 1:* +FLAGS (\\Deleted)",
+            "EXPUNGE",
+        ],
+    );
+    c.must("the trash is emptied", "run", 0, 4, 0, None);
+    c.says("run", &["2: deleted at the target"]);
+
+    let late = msg(7, &[], plain("m7", "a@example.org", "text"));
+    c.fake.state.lock().unwrap().folders[0].messages.push(late);
+    let before = ids(&c);
+    c.must("one is new", "run", 0, 5, 0, None);
+    assert_eq!(
+        ids(&c).difference(&before).collect::<Vec<_>>(),
+        ["m7"],
+        "only the new one"
+    );
+    c.must("and no more", "run", 0, 5, 0, None);
+    c.must("verify", "verify", 0, 5, 0, Some(5));
+    c.says("verify", &["2: not at the target"]);
+}
+
+/// Cut off in the middle, and the owner deletes one of what had arrived before the run goes on: once with the
+/// import answered and never read back (`open` rows that name their content), once with a proven first portion.
+#[test]
+fn a_run_cut_off_goes_on_without_bringing_back_what_was_deleted() {
+    let Some(t) = given("a_run_cut_off_goes_on_without_bringing_back_what_was_deleted") else {
+        return;
+    };
+    for read_back in [false, true] {
+        let c = Case::new(&t, state(vec![folder("INBOX", &[], some(250, "m"))]), "");
+        let imports = Arc::new(AtomicUsize::new(0));
+        c.on(move |_, body| {
+            if has(body, "\"Email/import\"") {
+                let before = imports.fetch_add(1, Ordering::SeqCst);
+                if read_back && before == 1 {
+                    return Do::Reply(500, json!({}));
+                }
+            } else if !read_back
+                && imports.load(Ordering::SeqCst) == 1
+                && has(body, "\"Email/get\"")
+                && has(body, "\"receivedAt\"")
+            {
+                return Do::Reply(500, json!({}));
+            }
+            Do::Pass
+        });
+        c.must("cut after the first portion", "run", 1, 100, 0, None);
+        c.off();
+        owner(
+            &c,
+            &["SELECT \"rest\"", "STORE 1 +FLAGS (\\Deleted)", "EXPUNGE"],
+        );
+        let left = ids(&c);
+        c.must("goes on", "run", 0, 249, 0, None);
+        assert_eq!(ids(&c).intersection(&left).count(), 99, "{:?}", c.rows());
+        c.says("run", &["1: deleted at the target"]);
+        c.must("verify", "verify", 0, 249, 0, Some(249));
+    }
+}
+
+#[test]
+fn what_was_deleted_stays_away_under_new_numbers_and_in_other_folders_of_the_source() {
+    let Some(t) = given("what_was_deleted_stays_away_under_new_numbers_and_in_other_folders")
+    else {
+        return;
+    };
+    let c = six(&t);
+    c.must("first", "run", 0, 6, 0, None);
+    let all = ids(&c);
+    let delete_one = || {
+        let before = ids(&c);
+        owner(
+            &c,
+            &["SELECT \"rest\"", "STORE 1 +FLAGS (\\Deleted)", "EXPUNGE"],
+        );
+        before.difference(&ids(&c)).next().unwrap().clone()
+    };
+    // files a message of the source's inbox elsewhere there
+    let file_away = |id: &str| {
+        let mut s = c.fake.state.lock().unwrap();
+        let word = format!("<{id}@");
+        let at = s.folders[0]
+            .messages
+            .iter()
+            .position(|m| has(&m.raw, &word))
+            .unwrap();
+        let mut m = s.folders[0].messages.remove(at);
+        m.uid += 500;
+        s.folders[1].messages.push(m);
+    };
+
+    let first = delete_one();
+    {
+        let mut s = c.fake.state.lock().unwrap();
+        s.folders[0].uidvalidity = 2000;
+        for m in &mut s.folders[0].messages {
+            m.uid += 100;
+        }
+    }
+    c.must("renumbered", "run", 0, 5, 0, None);
+    // noticed by an earlier run, filed away afterwards
+    file_away(&first);
+    c.must("filed away", "run", 0, 5, 0, None);
+    // deleted and filed away between the same two runs
+    let second = delete_one();
+    file_away(&second);
+    c.must("both at once", "run", 0, 4, 0, None);
+    c.says("run", &["2: deleted at the target"]);
+    let mut expected = all;
+    expected.remove(&first);
+    expected.remove(&second);
+    assert_eq!(ids(&c), expected);
+    c.must("verify", "verify", 0, 4, 0, Some(4));
+}
+
+/// Deleted at the target and later at the source too: that was the owner both times, and the rest of the mail
+/// still gets its receipt.
+#[test]
+fn deleted_on_both_sides_still_gives_a_receipt() {
+    let Some(t) = given("deleted_on_both_sides_still_gives_a_receipt") else {
+        return;
+    };
+    let c = six(&t);
+    c.must("first", "run", 0, 6, 0, None);
+    let before = ids(&c);
+    owner(
+        &c,
+        &["SELECT \"rest\"", "STORE 1 +FLAGS (\\Deleted)", "EXPUNGE"],
+    );
+    let gone = format!("<{}@", before.difference(&ids(&c)).next().unwrap());
+    c.must("noticed", "run", 0, 5, 0, None);
+    c.fake.state.lock().unwrap().folders[0]
+        .messages
+        .retain(|m| !has(&m.raw, &gone));
+    c.must("gone at the source too", "run", 0, 5, 0, None);
+    c.must("verify", "verify", 0, 5, 0, Some(5));
+}
+
+/// A listing of the target leaves one email out: it is taken for deleted, and for there again once listed.
+#[test]
+fn one_left_out_of_a_listing_is_proven_again_when_listed() {
+    let Some(t) = given("one_left_out_of_a_listing_is_proven_again_when_listed") else {
+        return;
+    };
+    let c = six(&t);
+    c.must("first", "run", 0, 6, 0, None);
+    let once = Arc::new(AtomicBool::new(false));
+    c.on(move |_, body| {
+        if has(body, "\"Email/get\"") && has(body, "\"size\"") && !once.swap(true, Ordering::SeqCst)
+        {
+            return Do::Edit(Box::new(|v| {
+                let answer = &mut v["methodResponses"][0][1];
+                let left_out = answer["list"].as_array_mut().unwrap().remove(0);
+                answer["notFound"] = json!([left_out["id"]]);
+            }));
+        }
+        Do::Pass
+    });
+    c.says("run", &["1: deleted at the target"]);
+    c.off();
+    let (code, said) = c.cmli("run");
+    assert_eq!(code, 0, "{said}");
+    assert!(!said.contains("deleted at the target"), "{said}");
+    c.must("verify", "verify", 0, 6, 0, Some(6));
+}
+
+/// A copy of ours with a wrong date is brought once more, but not when the owner has deleted it or thrown it
+/// into the trash.
+#[test]
+fn a_wrong_copy_that_was_thrown_away_is_not_brought_again() {
+    let Some(t) = given("a_wrong_copy_that_was_thrown_away_is_not_brought_again") else {
+        return;
+    };
+    for act in ["deletes", "trashes"] {
+        let c = one_wrongly_dated(&t);
+        let there = c.server.read(&c.server.new_account());
+        let (name, at) = there
+            .iter()
+            .find_map(|(name, m)| {
+                let wrong = |m: &cmli::imap::client::Msg| {
+                    m.internal_date
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains(DATE_2030)
+                };
+                Some((name, m.iter().position(wrong)? + 1))
+            })
+            .unwrap();
+        let select = format!("SELECT \"{name}\"");
+        if act == "deletes" {
+            let flag = format!("STORE {at} +FLAGS (\\Deleted)");
+            owner(&c, &[&select, &flag, "EXPUNGE"]);
+            c.must(act, "run", 0, 2, 0, None);
+            c.must(act, "verify", 0, 2, 0, Some(2));
+        } else {
+            let to_trash = format!("MOVE {at} \"Deleted Items\"");
+            owner(&c, &[&select, &to_trash]);
+            // still there with its wrong date: named, and no second copy beside it
+            c.must(act, "run", 3, 3, 0, None);
+            owner(
+                &c,
+                &[
+                    "SELECT \"Deleted Items\"",
+                    "STORE 1:* +FLAGS (\\Deleted)",
+                    "EXPUNGE",
+                ],
+            );
+            c.must(act, "run", 0, 2, 0, None);
+        }
+    }
+}
+
+/// `empty` took everything, and the owner puts one back at the source: it is brought again, since each time a
+/// message leaves, the target has to hold a copy for it.
+#[test]
+fn what_empty_took_and_the_owner_put_back_is_brought_again() {
+    let Some(t) = given("what_empty_took_and_the_owner_put_back_is_brought_again") else {
+        return;
+    };
+    let c = six(&t);
+    c.must("first", "run", 0, 6, 0, None);
+    c.must("verify", "verify", 0, 6, 0, Some(6));
+    let back = c.fake.state.lock().unwrap().folders[0].messages[0].clone();
+    let empty = || {
+        let run = |confirm: Option<&str>| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_cmli"));
+            command
+                .args(["empty", "--mode", "delete", "--job"])
+                .arg(&c.job);
+            if let Some(phrase) = confirm {
+                command.args(["--confirm", phrase]);
+            }
+            let o = command.output().unwrap();
+            let said = String::from_utf8_lossy(&o.stdout).into_owned();
+            assert!(
+                o.status.success(),
+                "{said}{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            said
+        };
+        let shown = run(None);
+        let phrase = shown.split("--confirm \"").nth(1).unwrap();
+        run(Some(phrase.split('"').next().unwrap()));
+    };
+    empty();
+    {
+        let mut s = c.fake.state.lock().unwrap();
+        assert!(s.folders[0].messages.is_empty(), "all left");
+        let mut again = back;
+        again.uid = 50;
+        s.folders[0].messages.push(again);
+    }
+    c.must("put back", "run", 0, 7, 1, Some(6));
+    c.must("put back", "verify", 0, 7, 1, Some(1));
+    empty();
+    let (code, said) = c.cmli("verify");
+    assert_eq!(code, 0, "{said}");
+}
+
+/// Deleted at the target and at the source between the same two runs: no run saw that the source still had it,
+/// so `verify` goes on saying that it is nowhere.
+#[test]
+fn gone_from_both_between_two_runs_is_not_called_the_owners_deletion() {
+    let Some(t) = given("gone_from_both_between_two_runs_is_not_called_the_owners_deletion") else {
+        return;
+    };
+    let c = six(&t);
+    c.must("first", "run", 0, 6, 0, None);
+    let before = ids(&c);
+    owner(
+        &c,
+        &["SELECT \"rest\"", "STORE 1 +FLAGS (\\Deleted)", "EXPUNGE"],
+    );
+    let gone = format!("<{}@", before.difference(&ids(&c)).next().unwrap());
+    c.fake.state.lock().unwrap().folders[0]
+        .messages
+        .retain(|m| !has(&m.raw, &gone));
+    c.must("next run", "run", 0, 5, 0, None);
+    let (code, said) = c.cmli("verify");
+    assert_eq!(code, 3, "{said}");
+    assert!(
+        said.contains("1 messages brought earlier are no longer at the target"),
+        "{said}"
+    );
+}
+
+/// The job no longer names an account that was brought into: nothing can be looked up there, so nothing there
+/// is called deleted, and nothing of it is brought again elsewhere.
+#[test]
+fn an_account_the_job_names_no_more_is_not_taken_for_deleted() {
+    let Some(t) = given("an_account_the_job_names_no_more_is_not_taken_for_deleted") else {
+        return;
+    };
+    let table = "version = 1\nunmatched = \"new+rest@example.test\"\n[[row]]\nname = \"shop\"\nto = \"shops+shop@example.test\"\nwhen = { from = \"*@shop.example.com\" }\n";
+    let new =
+        "[[sorting.account]]\naccount = \"new@example.test\"\naddresses = [\"new@example.test\"]\n";
+    let shops = "[[sorting.account]]\naccount = \"shops@example.test\"\naddresses = [\"shops@example.test\"]\n";
+    let c = Case::with(
+        &t,
+        state(vec![folder("INBOX", &[], some(6, "m"))]),
+        "",
+        table,
+        &format!("{new}{shops}"),
+    );
+    c.must("two accounts", "run", 0, 6, 0, None);
+    let job = std::fs::read_to_string(&c.job).unwrap();
+    std::fs::write(&c.job, job.replace(shops, "")).unwrap();
+    std::fs::write(
+        c.dir.path().join("table.toml"),
+        "version = 1\nunmatched = \"new+rest@example.test\"\n",
+    )
+    .unwrap();
+    let (code, said) = c.cmli("run");
+    assert_eq!(code, 0, "{said}");
+    assert!(!said.contains("deleted at the target"), "{said}");
+    assert_eq!(c.count(), (6, 0), "{said}");
+    assert_eq!(c.rows(), ["done 6"]);
+}

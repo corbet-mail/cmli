@@ -857,7 +857,7 @@ when = {{ folder = "Receipts" }}
     assert_eq!(report["misplaced"], 0, "{report}");
     assert!(dir.path().join("archive.sqlite.receipt.json").exists());
 
-    // the target loses a message: the proof fails, and a rerun brings it back
+    // the target loses a message: the proof leaves it out, and a rerun does not bring it back
     server.delete_first(&new, "shop");
     let without = cmli(&["verify"], &job);
     assert!(without.status.success(), "{}", show(&without));
@@ -899,7 +899,8 @@ when = {{ folder = "Receipts" }}
     );
     assert!(show(&third).contains("1 in this run"), "{}", show(&third));
     let target = server.read(&new);
-    assert_eq!(count_of(&target, "shop"), 2, "{target:?}");
+    // the new one; the deleted one stays deleted
+    assert_eq!(count_of(&target, "shop"), 1, "{target:?}");
     assert_eq!(count_of(&target, "INBOX"), 1);
 
     // emptying the source on the strength of the receipt takes exactly the kept messages: what the table left
@@ -930,18 +931,19 @@ when = {{ folder = "Receipts" }}
     let source = server.read(&old);
     assert_eq!(
         count_of(&source, "INBOX"),
-        3,
-        "the message in review stays, and the two whose copy is in the trash or spam folder: {source:?}"
+        4,
+        "the message in review stays, the two whose copy is in the trash or spam folder, and the one whose \
+         copy was deleted at the target: {source:?}"
     );
     assert_eq!(
         count_of(&source, "Receipts"),
         1,
         "what the table left alone stays"
     );
-    assert_eq!(count_of(&source, "Deleted Items"), 9);
+    assert_eq!(count_of(&source, "Deleted Items"), 8);
     assert_eq!(
         count_of(&server.read(&new), "shop"),
-        2,
+        1,
         "the target keeps everything"
     );
 }

@@ -214,11 +214,14 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
         ..Proof::default()
     };
     let now: HashSet<Key> = work.messages.iter().map(key).collect();
-    // Every message ever brought that the source no longer lists: `empty` or the owner took it from there.
+    // Every message brought that the source no longer lists: `empty` or the owner took it from there. One that a
+    // run found deleted at the target while the source still had it (`lost`) is not among them: that was the
+    // owner's own deletion, `empty` never takes such a message, and asking for it would refuse every receipt
+    // from the day the owner deletes it at the source too.
     let mut old: HashMap<&str, Vec<&Row>> = HashMap::new();
     for (at, row) in &rows {
         // one the source still lists and the target lost stays at the source: nothing is gone with it
-        if matches!(row.state.as_str(), "lost" | "done") && !now.contains(at) {
+        if row.state == "done" && !now.contains(at) {
             old.entry(&row.account).or_default().push(row);
         }
     }

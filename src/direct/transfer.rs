@@ -3,7 +3,7 @@
 
 //! Reading, uploading and importing, batch by batch under one budget of bytes.
 
-use super::resume::taken_over;
+use super::resume::{Earlier, Prior, taken_over};
 use super::target::{Target, digests, every_email, target};
 use super::{
     BATCH_BYTES, BATCH_MESSAGES, BUDGET, Key, LONGEST_WAIT, Summary, carried, key, keywords, sql,
@@ -189,7 +189,7 @@ pub(super) fn import(
     name: &str,
     mailboxes: &HashMap<String, String>,
     messages: &[&Message],
-    listed: &HashSet<Key>,
+    earlier: &Earlier,
     full: &AtomicBool,
     summary: &mut Summary,
 ) -> Result<()> {
@@ -197,10 +197,12 @@ pub(super) fn import(
     let a = &t.accounts[account];
     let mut fresh: Vec<&Message> = Vec::with_capacity(messages.len());
     for &m in messages {
-        if taken_over(store, listed, name, m)? {
-            summary.adopted += 1;
-        } else {
-            fresh.push(m);
+        match taken_over(store, earlier, name, m)? {
+            Some(Prior::Arrived) => summary.adopted += 1,
+            Some(Prior::Deleted) => summary.gone += 1,
+            Some(Prior::Bad) => summary.bad += 1,
+            Some(Prior::Early) => summary.early += 1,
+            None => fresh.push(m),
         }
     }
     let messages = &fresh[..];
@@ -415,6 +417,7 @@ pub(super) fn transfer(
     work: &Work,
     todo: &[&Item],
     mailboxes: &[HashMap<String, String>],
+    earlier: &Earlier,
     opts: Options,
     summary: &mut Summary,
     out: &mut dyn Write,
@@ -428,7 +431,7 @@ pub(super) fn transfer(
     let budget = Budget::new();
     let mut vanished: Vec<Key> = Vec::new();
     let (send, receive) = mpsc::channel::<Batch>();
-    let listed: HashSet<Key> = work.messages.iter().map(key).collect();
+    let gone_before = summary.gone;
     let adopted_before = summary.adopted;
     let bad_before = summary.bad;
     let early_before = summary.early;
@@ -469,7 +472,7 @@ pub(super) fn transfer(
                             name,
                             &mailboxes[i],
                             &part,
-                            &listed,
+                            earlier,
                             &full[i],
                             summary,
                         )?;
@@ -501,6 +504,7 @@ pub(super) fn transfer(
     summary.arrived += brought;
     summary.left_to_do = (todo.len() as u64).saturating_sub(
         brought
+            + (summary.gone - gone_before)
             + summary.vanished
             + (summary.refused - too_large)
             + (summary.bad - bad_before)

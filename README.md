@@ -479,16 +479,26 @@ from folders opened read-only.
 * A message without an arrival date stays at the source. One from before 1970 that the target dates
   otherwise stays too. A delivery shorter than the listed size arrives as delivered and stays at the source.
   `run` counts each of these.
-* Two messages with the same bytes are two messages and need two copies. A new one never takes over the proof
-  of one that left: only Gmail's message id, or a renumbered folder, carries a proof on. So mail moved or
-  renamed between runs at a source other than Gmail arrives a second time.
+* Two messages with the same bytes are two messages and need two copies. A message the source has under a new
+  place (moved or renamed there, or the folder renumbered) was brought already: the same content and arrival
+  date, and the recorded place gone from the source, or at Gmail the same message id. While the recorded place
+  is still there, an identical one is a second message. What `empty` took from a source without Gmail's ids and
+  the owner has put back is brought again.
 * The same command goes on where it was stopped, at any step. An upload or import whose answer was lost is
   looked up by content, date and size among what the account names as changed, after ten seconds without a
   change there. Only an import the server carries out later than that arrives a second time: nothing is lost,
   and `verify` counts it as a further copy. A provider's limit at the source ends the run with status 75.
 * Keywords are taken when the body is read. A later change of read, answered, flagged, draft or forwarded at
   the source is carried over by the next run as a difference, so the owner's own changes at the target stay.
-* A message deleted at the target that the source still has is brought again.
+* `run` brings only what no earlier run has brought. A message deleted at the target stays deleted, also when
+  the trash has emptied itself: `run` counts it, `verify` names it as not at the target, and it stays at the
+  source. One moved at the target, into the trash too, is where the owner put it. A later deletion at the
+  source does not then hold up the receipt.
+* What was brought is on record in the inventory file. Without that file everything is brought again, also
+  what is still at the target.
+* One exception: when a run is cut off before the server's answer to an import arrives, and the owner deletes
+  that message for good (or carries it to another account) before the next run, nothing says that it ever
+  arrived, and it is brought once more.
 * A message the table now sends elsewhere is not moved by `run`; it says how many, and `place` moves them.
 * A message larger than the target takes stays at the source and is counted.
 
@@ -505,6 +515,9 @@ reads an IMAP source; Takeout and Maildir sources are not supported by it yet.
   with several labels is one message in several mailboxes).
 * It exports mailboxes and emails only, never prunes and never rewrites the flags of mail the target already
   holds, so a repeated or resumed run adds only what is missing.
+* Without a `[sorting]` table a repeated run also adds again what the owner has deleted at the target since:
+  the engine compares the archive with what the target holds now. Only a sorted run keeps a record of what it
+  has brought.
 * Mail without a label lands in the folder named after the Takeout file it came from; renaming that
   folder is a decision for the person whose mail it is.
 * A message too big for the target is not an error of the run: it stays at the source. The limit is the smaller
@@ -564,7 +577,7 @@ changes at the target are theirs and no fault.
 
 * Every message any run of this job ever brought is asked for, also one the source no longer lists (because
   `empty` moved it to the trash, for instance). One that the target no longer holds blocks, and is named by
-  number.
+  number. Not so one that a run had found deleted at the target while the source still had it.
 * A message whose keywords at the source differ from what was carried over is an exception: run again.
 * The receipt is rebuilt whole by every check, or removed. It lists each source folder once, under one
   UIDVALIDITY, with the size the source states, and for Gmail the `X-GM-MSGID` of every message.

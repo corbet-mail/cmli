@@ -891,9 +891,8 @@ fn two_runs_at_once() {
     );
 }
 
-/// Between two runs the owner files a message into another folder of the source, or renames the folder. Without
-/// Google's id that looks like one message gone and another, identical one come, so it is brought again: one
-/// copy more at the target, never one copy standing for two messages.
+/// Between two runs the owner files a message into another folder of the source, or renames the folder. It was
+/// brought: the same content and date, and the place it was brought from is gone, so nothing comes a second time.
 #[test]
 fn moved_at_the_source_between_two_runs() {
     let Some(t) = given("moved_at_the_source_between_two_runs") else {
@@ -926,10 +925,9 @@ fn moved_at_the_source_between_two_runs() {
                     .push(m);
             }
         }
-        let again = if act.starts_with("renames") { 3 } else { 1 };
-        c.must(act, "run", 0, 9 + again, again, None);
+        c.must(act, "run", 0, 9, 0, None);
         println!("    {:?}", c.there());
-        c.must(act, "verify", 0, 9 + again, again, Some(9));
+        c.must(act, "verify", 0, 9, 0, Some(9));
     }
 }
 
@@ -1760,3 +1758,6 @@ fn a_limited_run_takes_the_same_messages_and_the_next_one_goes_on() {
     run(&[]);
     assert_eq!(c.count(), (6, 0));
 }
+
+#[path = "direct_odd/only_new.rs"]
+mod only_new;

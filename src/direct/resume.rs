@@ -1,17 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 
-//! Going on after an interrupted run: what of the open batch is at the target already?
+//! What earlier runs have brought: what of an interrupted batch is at the target already, what has been moved
+//! or deleted there since, and which message the source now has under another place.
 //!
 //! An arrived message is found by its content, copies are counted, and each arrived email stands for one
-//! source message only.
+//! source message only. What was brought once is not brought again, whatever became of it at the target.
 
 use super::target::{Held, Target, digests, every_email, held, target};
 use super::transfer::Message;
-use super::{Key, LONGEST_WAIT, key, sql, utc};
+use super::{Key, LONGEST_WAIT, sql, utc};
 use crate::error::{Error, Result};
 use crate::inventory::Store;
-use crate::sorting::{Item, Work};
+use crate::sorting::Item;
 use cmll::{AccountId, Set, Value, mail};
 use rusqlite::{OptionalExtension as _, params};
 use serde_json::Map;
@@ -172,6 +173,16 @@ fn resume_account(store: &mut Store, t: &Target, name: &str, rows: &[&Open]) -> 
                 .map_err(sql)?;
                 adopted += 1;
             }
+            // The server had answered that it made this email: it was brought, and somebody deleted it since.
+            None if !o.blob.is_empty() => {
+                tx.execute(
+                    "UPDATE arrived SET state = 'lost' WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                    params![o.folder, o.uidvalidity, o.uid],
+                )
+                .map_err(sql)?;
+            }
+            // No answer and nothing like it there: as far as can be known it never arrived. Brought once more
+            // rather than never.
             None => {
                 tx.execute(
                     "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
@@ -217,6 +228,9 @@ struct Arrival {
     /// The carried keywords it was sent with.
     flags: String,
     received: i64,
+    mailbox: String,
+    /// Empty when it was never seen at the target.
+    email: String,
 }
 
 /// One that is not proven yet, because it was found otherwise than sent or because an interrupted run never
@@ -224,15 +238,17 @@ struct Arrival {
 /// was sent with; the folder may differ, since somebody may have filed it.
 /// - Keywords that are missing are set, and asked for again.
 /// - One with another date is brought once more; the copy made wrongly is removed when the right one is
-///   proven (see `tidy`). Should that one be wrong too, it stays not proven and `verify` names it.
-/// - One that is not there any more is brought again.
+///   proven (see `tidy`). Should that one be wrong too, it stays not proven and `verify` names it. One that
+///   somebody has thrown into the trash is left there.
+/// - One that is not there any more was deleted and stays so. Only one the server claimed to have made and
+///   never showed is brought again.
 fn look_again(store: &mut Store, t: &Target) -> Result<()> {
     for (name, a) in t.names.iter().zip(&t.accounts) {
         let rows: Vec<Arrival> = {
             let mut st = store
                 .db()
                 .prepare(
-                    "SELECT folder, uidvalidity, uid, blob, sha256, flags, received FROM arrived
+                    "SELECT folder, uidvalidity, uid, blob, sha256, flags, received, mailbox, email FROM arrived
                      WHERE state = 'bad' AND account = ?1",
                 )
                 .map_err(sql)?;
@@ -247,6 +263,8 @@ fn look_again(store: &mut Store, t: &Target) -> Result<()> {
                     sha: r.get(4)?,
                     flags: r.get(5)?,
                     received: r.get(6)?,
+                    mailbox: r.get(7)?,
+                    email: r.get(8)?,
                 })
             })
             .map_err(sql)?
@@ -266,21 +284,28 @@ fn look_again(store: &mut Store, t: &Target) -> Result<()> {
             .filter(|b| there.contains_key(b))
             .collect();
         let found = digests(&t.client, a, &blobs)?;
+        let discard =
+            crate::disposable::disposable(&mail::folders(&t.client, a).map_err(target)?.list);
         for row in rows {
             let at = params![row.key.0, row.key.1 as i64, row.key.2 as i64];
             let proven = match there.get(&row.blob) {
                 None => {
-                    store
-                        .db()
-                        .execute(
-                            "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
-                            at,
-                        )
-                        .map_err(sql)?;
+                    let then = if row.email.is_empty() {
+                        "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3"
+                    } else {
+                        "UPDATE arrived SET state = 'lost' WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3"
+                    };
+                    store.db().execute(then, at).map_err(sql)?;
                     continue;
                 }
                 Some(_) if found.get(&row.blob) != Some(&row.sha) => false,
                 Some(h) if h.received != utc(row.received) => {
+                    let thrown_away = !h.mailboxes.is_empty()
+                        && !h.mailboxes.contains(&row.mailbox)
+                        && h.mailboxes.iter().all(|m| discard.contains(m));
+                    if thrown_away {
+                        continue;
+                    }
                     set_aside(store, name, &row)?;
                     continue;
                 }
@@ -528,61 +553,83 @@ fn has_exactly(t: &Target, a: &AccountId, email: &str, flags: &str) -> Result<bo
 /// Account, SHA-256, blob id and arrival date of a proven arrival.
 type Done = (String, String, String, i64);
 
-/// A proven message of the work whose content left its account: moved or copied within the job's accounts it
-/// is followed, gone altogether it is marked lost and so brought again if the source still has it.
-pub(super) fn missing(store: &mut Store, t: &Target, work: &Work) -> Result<u64> {
+/// The rows of one state, with what was proven about each.
+fn rows_in(store: &Store, state: &str) -> Result<HashMap<Key, Done>> {
+    let mut st = store
+        .db()
+        .prepare(
+            "SELECT folder, uidvalidity, uid, account, sha256, blob, received FROM arrived WHERE state = ?1",
+        )
+        .map_err(sql)?;
+    st.query_map([state], |r| {
+        Ok((
+            (
+                r.get(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+            ),
+            (r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?),
+        ))
+    })
+    .map_err(sql)?
+    .collect::<std::result::Result<_, _>>()
+    .map_err(sql)
+}
+
+/// A proven message whose content left its account: moved or copied within the job's accounts it is followed.
+/// Gone altogether while the source still lists it, it is marked `lost`: brought once, deleted since, and not
+/// brought again. One the source no longer lists stays as it was (`verify` has to keep saying that it is
+/// nowhere) and is returned, in case the source turns out to have it under another number. A `lost` one whose
+/// own email is listed again (the server left it out of a listing) is proven again.
+pub(super) fn missing(
+    store: &mut Store,
+    t: &Target,
+    listed: &HashSet<Key>,
+) -> Result<HashSet<Key>> {
     look_again(store, t)?;
-    let done: HashMap<Key, Done> = {
-        let mut st = store
-            .db()
-            .prepare(
-                "SELECT folder, uidvalidity, uid, account, sha256, blob, received FROM arrived WHERE state = 'done'",
-            )
-            .map_err(sql)?;
-        st.query_map([], |r| {
-            Ok((
-                (
-                    r.get(0)?,
-                    r.get::<_, i64>(1)? as u64,
-                    r.get::<_, i64>(2)? as u64,
-                ),
-                (r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?),
-            ))
-        })
-        .map_err(sql)?
-        .collect::<std::result::Result<_, _>>()
-        .map_err(sql)?
-    };
-    let current: Vec<(&Item, &Done)> = work
-        .messages
-        .iter()
-        .filter_map(|m| Some((m, done.get(&key(m))?)))
-        .collect();
-    if current.is_empty() {
-        return Ok(0);
+    let done = rows_in(store, "done")?;
+    let lost = rows_in(store, "lost")?;
+    let mut vanished = HashSet::new();
+    if done.is_empty() && lost.is_empty() {
+        return Ok(vanished);
     }
-    let mut listed: Vec<(&str, Vec<Held>)> = Vec::new();
+    let mut accounts: Vec<(&str, Vec<Held>)> = Vec::new();
     for (name, a) in t.names.iter().zip(&t.accounts) {
-        listed.push((name, held(&t.client, a, &every_email(&t.client, a)?)?));
+        accounts.push((name, held(&t.client, a, &every_email(&t.client, a)?)?));
     }
-    let there: HashSet<&str> = listed
+    let there: HashMap<&str, &str> = accounts
         .iter()
-        .flat_map(|(_, l)| l.iter().map(|h| h.blob.as_str()))
+        .flat_map(|(_, l)| l.iter().map(|h| (h.blob.as_str(), h.received.as_str())))
         .collect();
-    let gone: Vec<_> = current
+    // Every email that stands for a message.
+    let mut used: HashSet<String> = done.values().map(|d| d.2.clone()).collect();
+    for (at, (_, _, blob, received)) in &lost {
+        if there.get(blob.as_str()) == Some(&utc(*received).as_str()) && used.insert(blob.clone()) {
+            store
+                .db()
+                .execute(
+                    "UPDATE arrived SET state = 'done' WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                    params![at.0, at.1 as i64, at.2 as i64],
+                )
+                .map_err(sql)?;
+        }
+    }
+    let gone: Vec<_> = done
         .iter()
-        .filter(|(_, (_, _, blob, _))| !there.contains(blob.as_str()))
+        .filter(|(_, (_, _, blob, _))| !there.contains_key(blob.as_str()))
         .collect();
     if gone.is_empty() {
-        return Ok(0);
+        return Ok(vanished);
     }
-    // Where else the content may be: every email that stands for no message yet.
-    let mut used: HashSet<String> = done.values().map(|d| d.2.clone()).collect();
+    // Where else the content may be: every email that stands for no message yet. Only one with the date of a
+    // missing message can be it, and the server is asked for no other digest: a message that is gone from
+    // both sides stays on record, and every later run comes by here.
+    let dates: HashSet<String> = gone.iter().map(|(_, d)| utc(d.3)).collect();
     let mut free: Vec<(&str, String, String, &str)> = Vec::new();
-    for ((name, list), a) in listed.iter().zip(&t.accounts) {
+    for ((name, list), a) in accounts.iter().zip(&t.accounts) {
         let blobs: Vec<String> = list
             .iter()
-            .filter(|h| !used.contains(&h.blob))
+            .filter(|h| !used.contains(&h.blob) && dates.contains(&h.received))
             .map(|h| h.blob.clone())
             .collect();
         let found = digests(&t.client, a, &blobs)?;
@@ -592,35 +639,38 @@ pub(super) fn missing(store: &mut Store, t: &Target, work: &Work) -> Result<u64>
             }
         }
     }
-    let mut forgotten = 0;
     let tx = store.db_mut().transaction().map_err(sql)?;
-    for (item, (_, sha, _, received)) in gone {
+    for (at, (was_in, sha, _, received)) in gone {
         let date = utc(*received);
         match free
             .iter()
-            .find(|(_, blob, s, at)| s == sha && *at == date && !used.contains(blob))
+            .find(|(_, blob, s, d)| s == sha && *d == date && !used.contains(blob))
         {
             Some((account, blob, _, _)) => {
                 used.insert(blob.clone());
                 tx.execute(
                     "UPDATE arrived SET account = ?4, blob = ?5 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
-                    params![item.folder, item.uidvalidity as i64, item.uid as i64, account, blob],
+                    params![at.0, at.1 as i64, at.2 as i64, account, blob],
+                )
+                .map_err(sql)?;
+            }
+            // An account the job names no more cannot be looked into: nothing is said about what was there.
+            None if !t.names.contains(was_in) => {}
+            None if listed.contains(at) => {
+                // Not forgotten: should the source no longer have it either, `verify` has to know what it was.
+                tx.execute(
+                    "UPDATE arrived SET state = 'lost' WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                    params![at.0, at.1 as i64, at.2 as i64],
                 )
                 .map_err(sql)?;
             }
             None => {
-                // Not forgotten: should the source no longer have it either, `verify` has to keep saying so.
-                tx.execute(
-                    "UPDATE arrived SET state = 'lost' WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
-                    params![item.folder, item.uidvalidity as i64, item.uid as i64],
-                )
-                .map_err(sql)?;
-                forgotten += 1;
+                vanished.insert(at.clone());
             }
         }
     }
     tx.commit().map_err(sql)?;
-    Ok(forgotten)
+    Ok(vanished)
 }
 
 /// Writes down what the accounts of this run hold before anything is imported.
@@ -647,21 +697,54 @@ pub(super) fn snapshot(store: &mut Store, t: &Target, todo: &[&Item]) -> Result<
     Ok(())
 }
 
-/// A message that arrived under another number is not brought again: a proven row that no message of the work
-/// has any more is taken over by it. Identical content is not enough for that, since two deliveries of one
-/// text are two messages, and each needs a copy of its own:
-/// - at Gmail the row must have the same `X-GM-MSGID`;
-/// - elsewhere the folder must really have been renumbered (same name, another `UIDVALIDITY`), and one old
-///   proof serves one new number.
+/// What decides whether a message that has no proof of its own was brought before.
+pub(super) struct Earlier {
+    /// The places the work lists now.
+    pub(super) listed: HashSet<Key>,
+    /// Places whose copy is nowhere at the target and that the work does not list (see `missing`).
+    pub(super) vanished: HashSet<Key>,
+    /// Places `empty` took a message from (not Gmail's).
+    pub(super) emptied: HashSet<Key>,
+}
+
+/// What became of the arrival a message takes over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Prior {
+    Arrived,
+    Deleted,
+    Bad,
+    Early,
+}
+
+/// Whether the source had this place when it was last surveyed.
+fn at_source(store: &Store, at: &Key) -> Result<bool> {
+    store
+        .db()
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder
+             WHERE f.name = ?1 AND f.uidvalidity = ?2 AND m.uid = ?3
+                   AND m.id NOT IN (SELECT message FROM absent))",
+        )
+        .and_then(|mut st| st.query_row(params![at.0, at.1 as i64, at.2 as i64], |r| r.get(0)))
+        .map_err(sql)
+}
+
+/// A message an earlier run brought and that the source now has under another place (the folder renumbered or
+/// renamed, the message filed elsewhere there) is not brought again: the arrival on record is taken over by it,
+/// with whatever became of the copy since. It needs the same content and arrival date, and
+/// - at Gmail the same `X-GM-MSGID`;
+/// - elsewhere a recorded place the source no longer has. While the source still has it, an identical one is a
+///   second message and needs a copy of its own.
 ///
-/// Anything else is imported: a second copy is better than one copy standing for two messages.
+/// One record serves one new place. What `empty` took from a source without Gmail's ids is not handed on: the
+/// owner has put it back, and the journal of `empty` asks for a copy for each time it left.
 /// It stays in the folder it was put in; `place` moves it if the table names another.
 pub(super) fn taken_over(
     store: &Store,
-    listed: &HashSet<Key>,
+    earlier: &Earlier,
     account: &str,
     m: &Message,
-) -> Result<bool> {
+) -> Result<Option<Prior>> {
     let gm: String = store
         .db()
         .query_row(
@@ -675,52 +758,85 @@ pub(super) fn taken_over(
     let mut st = store
         .db()
         .prepare_cached(
-            "SELECT folder, uidvalidity, uid FROM arrived
-             WHERE state = 'done' AND sha256 = ?1 AND account = ?2 AND gm = ?4 AND received = ?7
-                   AND (?4 != '' OR folder = ?5 AND uidvalidity != ?6)
-             ORDER BY target != ?3, uid",
+            "SELECT folder, uidvalidity, uid, state FROM arrived
+             WHERE state IN ('done', 'lost', 'bad', 'early') AND sha256 = ?1 AND gm = ?3 AND received = ?5
+             ORDER BY state != 'done', account != ?2, target != ?4, uid",
         )
         .map_err(sql)?;
-    let rows: Vec<Key> = st
+    let rows: Vec<(Key, String)> = st
         .query_map(
-            params![
-                m.sha,
-                account,
-                m.target,
-                gm,
-                m.item.folder,
-                m.item.uidvalidity as i64,
-                m.item.received.unwrap_or(0)
-            ],
+            params![m.sha, account, gm, m.target, m.item.received.unwrap_or(0)],
             |r| {
                 Ok((
-                    r.get(0)?,
-                    r.get::<_, i64>(1)? as u64,
-                    r.get::<_, i64>(2)? as u64,
+                    (
+                        r.get(0)?,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                    ),
+                    r.get(3)?,
                 ))
             },
         )
         .map_err(sql)?
         .collect::<std::result::Result<_, _>>()
         .map_err(sql)?;
-    let Some(old) = rows.into_iter().find(|row| !listed.contains(row)) else {
-        return Ok(false);
+    let mut found = None;
+    for (at, state) in rows {
+        let free = !earlier.listed.contains(&at)
+            && (!gm.is_empty() || !earlier.emptied.contains(&at) && !at_source(store, &at)?);
+        if free {
+            found = Some((at, state));
+            break;
+        }
+    }
+    let Some((old, state)) = found else {
+        return Ok(None);
     };
+    let was = match state.as_str() {
+        "bad" => Prior::Bad,
+        "early" => Prior::Early,
+        "done" if !earlier.vanished.contains(&old) => Prior::Arrived,
+        _ => Prior::Deleted,
+    };
+    let state = if was == Prior::Deleted {
+        "lost"
+    } else {
+        &state
+    };
+    let place = params![
+        old.0,
+        old.1 as i64,
+        old.2 as i64,
+        m.item.folder,
+        m.item.uidvalidity as i64,
+        m.item.uid as i64
+    ];
+    // `OR REPLACE`: the new place may carry the note of an earlier try (refused, not delivered).
+    for table in ["arrived", "wrongs", "wrong_sent"] {
+        store
+            .db()
+            .execute(
+                &format!(
+                    "UPDATE OR REPLACE {table} SET folder = ?4, uidvalidity = ?5, uid = ?6
+                     WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3"
+                ),
+                place,
+            )
+            .map_err(sql)?;
+    }
     store
         .db()
         .execute(
-            "UPDATE arrived SET folder = ?4, uidvalidity = ?5, uid = ?6 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+            "UPDATE arrived SET state = ?4 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
             params![
-                old.0,
-                old.1 as i64,
-                old.2 as i64,
                 m.item.folder,
                 m.item.uidvalidity as i64,
-                m.item.uid as i64
+                m.item.uid as i64,
+                state
             ],
         )
         .map_err(sql)?;
-    Ok(true)
+    Ok(Some(was))
 }
 
 #[cfg(test)]
@@ -755,23 +871,47 @@ mod tests {
     }
 
     #[test]
-    fn without_googles_id_only_a_renumbered_folder_hands_a_proof_on() {
+    fn without_googles_id_only_a_place_the_source_left_hands_a_proof_on() {
         let store = Store::open(None, "test").unwrap();
         prepare(store.db()).unwrap();
         store
             .db()
-            .execute(
-                "INSERT INTO arrived(folder, uidvalidity, uid, state, sha256, account, target)
-                 VALUES('INBOX', 1, 1, 'done', 'same', 'a', 'path:a')",
-                [],
+            .execute_batch(
+                "INSERT INTO folders(name, uidvalidity) VALUES('INBOX', 1);
+                 INSERT INTO messages(folder, uid, size, seen) VALUES(1, 1, 1, 0);
+                 INSERT INTO arrived(folder, uidvalidity, uid, state, sha256, account, target)
+                 VALUES('INBOX', 1, 1, 'done', 'same', 'a', 'path:a');",
             )
             .unwrap();
-        let none = HashSet::new();
-        // the old one left, an identical one has a new number under the same numbering
-        assert!(!taken_over(&store, &none, "a", &message(1, 2)).unwrap());
-        assert!(taken_over(&store, &none, "a", &message(2, 7)).unwrap());
+        let mut earlier = Earlier {
+            listed: HashSet::new(),
+            vanished: HashSet::new(),
+            emptied: HashSet::new(),
+        };
+        let take = |earlier: &Earlier, m: Message| taken_over(&store, earlier, "a", &m).unwrap();
+        // the source still has the old one: an identical one is a second message
+        assert_eq!(take(&earlier, message(1, 2)), None);
+        store.db().execute("DELETE FROM messages", []).unwrap();
+        // what `empty` took and the owner put back is brought
+        earlier.emptied.insert(("INBOX".into(), 1, 1));
+        assert_eq!(take(&earlier, message(1, 2)), None);
+        earlier.emptied.clear();
+        assert_eq!(take(&earlier, message(2, 7)), Some(Prior::Arrived));
         // one old proof for one new number
-        let listed = HashSet::from([("INBOX".to_owned(), 2, 7)]);
-        assert!(!taken_over(&store, &listed, "a", &message(2, 8)).unwrap());
+        earlier.listed.insert(("INBOX".into(), 2, 7));
+        assert_eq!(take(&earlier, message(2, 8)), None);
+        // one whose copy is nowhere is handed on as deleted
+        earlier.listed.clear();
+        earlier.vanished.insert(("INBOX".into(), 2, 7));
+        assert_eq!(take(&earlier, message(3, 1)), Some(Prior::Deleted));
+        assert_eq!(take(&earlier, message(4, 1)), Some(Prior::Deleted));
+        // one that arrived otherwise than sent was brought too, and stays what it is
+        for (state, was, uidvalidity) in [("bad", Prior::Bad, 5), ("early", Prior::Early, 6)] {
+            store
+                .db()
+                .execute("UPDATE arrived SET state = ?1", [state])
+                .unwrap();
+            assert_eq!(take(&earlier, message(uidvalidity, 1)), Some(was));
+        }
     }
 }

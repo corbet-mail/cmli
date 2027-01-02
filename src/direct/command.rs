@@ -189,8 +189,8 @@ fn report(r: &Summary) -> String {
             "keywords changed at the source and carried over",
         ),
         (
-            r.restored,
-            "deleted at the target since they arrived (brought again where the source still has them)",
+            r.gone,
+            "deleted at the target since they arrived: not brought again, they stay at the source",
         ),
         (
             r.elsewhere,

@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::imap::Options;
 use crate::inventory::Store;
 use crate::job::Job;
+use crate::journal;
 use crate::sorting::{Item, Work};
 use cmll::Value;
 use rusqlite::OptionalExtension as _;
@@ -29,7 +30,7 @@ mod verify;
 use carry::carry;
 pub use plan::{AccountPlan, Plan, plan};
 use plan::{largest_taken, plan_for, wanted_of};
-use resume::{missing, resume, snapshot, tidy};
+use resume::{Earlier, missing, resume, snapshot, tidy};
 use target::{Target, folders, target_key};
 use transfer::transfer;
 pub use verify::{Proof, verify};
@@ -50,7 +51,8 @@ CREATE TABLE IF NOT EXISTS arrived(
   folder TEXT NOT NULL,
   uidvalidity INTEGER NOT NULL,
   uid INTEGER NOT NULL,
-  -- open (about to be imported), done (proven), bad (arrived otherwise than sent), gone (not delivered),
+  -- open (about to be imported), done (proven), bad (arrived otherwise than sent), lost (brought, and since
+  -- gone from the target: the person's doing, so it is not brought again), gone (not delivered by the source),
   -- refused (the target would not take it: asked again by the next run), early (dated before 1970, which the
   -- target did not keep)
   state TEXT NOT NULL,
@@ -156,8 +158,8 @@ pub struct Summary {
     pub beyond_limit: u64,
     /// Messages whose keywords changed at the source and were changed at the target to match.
     pub flags_carried: u64,
-    /// Deleted at the target since it arrived, and brought again.
-    pub restored: u64,
+    /// Brought by an earlier run and deleted at the target since: not brought again, they stay at the source.
+    pub gone: u64,
     /// Brought earlier to another folder than the table names now; `place` moves them.
     pub elsewhere: u64,
     /// Keywords of the source that are not carried, with the number of messages.
@@ -222,8 +224,9 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What an earlier run has brought, whatever became of it at the target since.
 fn handled(store: &Store) -> Result<HashSet<Key>> {
-    keys(store, "state IN ('done', 'bad', 'early')")
+    keys(store, "state IN ('done', 'bad', 'early', 'lost')")
 }
 
 fn bad(store: &Store) -> Result<HashSet<Key>> {
@@ -348,8 +351,23 @@ fn short(store: &Store, work: &Work) -> Result<u64> {
     Ok(n)
 }
 
-/// Brings everything the work lists that is not proven yet, or only the first `limit` of it. `summary` is filled as the run goes, so that
-/// what arrived and what is left can be said also when it stops.
+/// What `empty` took from this job's source, by the place it was at. Gmail names its messages itself and is
+/// not listed.
+fn emptied(job: &Job) -> Result<HashSet<Key>> {
+    // a job with no place for a receipt has none for a journal either, so `empty` never ran for it
+    let records = match job.receipt_path() {
+        Ok(_) => journal::records(job)?,
+        Err(_) => Vec::new(),
+    };
+    Ok(records
+        .into_iter()
+        .filter(|r| r.gm.is_none())
+        .map(|r| (r.folder, r.uidvalidity, r.uid))
+        .collect())
+}
+
+/// Brings everything the work lists that no earlier run has brought, or only the first `limit` of it. `summary`
+/// is filled as the run goes, so that what arrived and what is left can be said also when it stops.
 pub fn run(
     job: &Job,
     store: &mut Store,
@@ -363,7 +381,12 @@ pub fn run(
     let names: Vec<String> = work.accounts.iter().map(|a| a.name.clone()).collect();
     let t = Target::connect(job, &names)?;
     summary.adopted = resume(store, &t)?;
-    summary.restored = missing(store, &t, work)?;
+    let listed: HashSet<Key> = work.messages.iter().map(key).collect();
+    let earlier = Earlier {
+        vanished: missing(store, &t, &listed)?,
+        emptied: emptied(job)?,
+        listed,
+    };
     summary.flags_carried = carry(store, &t, work)?;
     let finished = handled(store)?;
     let mut todo: Vec<&Item> = work
@@ -383,7 +406,14 @@ pub fn run(
         .iter()
         .filter(|i| early.contains(&key(i)))
         .count() as u64;
-    summary.arrived = (work.messages.len() - todo.len()) as u64 - summary.bad - summary.early;
+    let lost = keys(store, "state = 'lost'")?;
+    summary.gone = work
+        .messages
+        .iter()
+        .filter(|i| lost.contains(&key(i)))
+        .count() as u64;
+    summary.arrived =
+        (work.messages.len() - todo.len()) as u64 - summary.bad - summary.early - summary.gone;
     let undated = todo.len();
     todo.retain(|i| i.received.is_some());
     summary.undated = (undated - todo.len()) as u64;
@@ -423,7 +453,7 @@ pub fn run(
 
     if !todo.is_empty() {
         transfer(
-            job, store, &t, work, &todo, &mailboxes, source, summary, out,
+            job, store, &t, work, &todo, &mailboxes, &earlier, source, summary, out,
         )?;
     }
     check(store, &t, work, &todo, summary)?;
