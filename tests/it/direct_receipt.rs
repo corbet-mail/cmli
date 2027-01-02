@@ -974,3 +974,61 @@ fn empty_refuses_a_real_mailbox_that_is_its_own_target() {
         folders.keys()
     );
 }
+
+/// `empty` wrote down that it was about to move a portion and the connection dropped. A copy the owner then
+/// deletes at the target belongs to a mail that never left: it stays at the source and stops nothing else.
+/// One that did leave is still asked for.
+#[test]
+fn a_mail_that_never_left_does_not_stop_the_receipt_after_empty_broke_off() {
+    let Some(tools) = stalwart::server_tools("receipt_never_left") else {
+        return;
+    };
+    for (moved, marked) in [(false, false), (false, true), (true, false)] {
+        let case = Case::new(&tools, gmail_account(), "");
+        case.done("run");
+        case.done("verify");
+        let all = case.listed().len();
+        // the first portion is one message, the canary; the connection drops at the second
+        case.source(|s| {
+            let cut = Some(s.moves + 2);
+            if moved {
+                s.cut_after_move = cut;
+            } else {
+                s.cut_before_move = cut;
+            }
+        });
+        let (status, said) = empty(&case);
+        assert_ne!(status, 0, "{said}");
+        // the owner deletes the copy of a mail of that portion
+        let mut uid = 0;
+        case.source(|s| {
+            (s.cut_after_move, s.cut_before_move) = (None, None);
+            let cut = s.changes.iter().rfind(|c| c.starts_with("MOVE ")).unwrap();
+            let set = cut.split(' ').next_back().unwrap();
+            uid = set.split([',', ':']).next().unwrap().parse().unwrap();
+        });
+        destroy_copy_of(&case, uid);
+        if marked {
+            // as a server without MOVE leaves it between marking and removing
+            case.source(|s| {
+                for m in all_mail(s) {
+                    if m.uid == u64::from(uid) {
+                        m.flags.push("\\Deleted".into());
+                    }
+                }
+            });
+        }
+        let what = format!("moved {moved}, marked {marked}");
+        case.cmli("run");
+        let (status, said) = case.cmli("verify");
+        if moved {
+            assert_eq!(status, 3, "{what}: {said}");
+            assert!(said.contains("no longer at the target"), "{what}: {said}");
+            assert!(case.receipt().is_none(), "{what}: {said}");
+        } else {
+            assert_eq!(status, 0, "{what}: {said}");
+            // all but the canary, which has left, and the one without a copy, which stays
+            assert_eq!(case.listed().len(), all - 2, "{what}: {said}");
+        }
+    }
+}

@@ -185,10 +185,38 @@ fn listing<'a>(
     Ok(&mut listed[i].1)
 }
 
+/// Every place the source lists now, also of mail that no run brings any more: left by the table, in review,
+/// flagged `\Deleted` or in a folder the job leaves out.
+fn listed_now(store: &Store) -> Result<HashSet<Key>> {
+    store
+        .db()
+        .prepare(
+            "SELECT f.name, f.uidvalidity, m.uid FROM messages m JOIN folders f ON f.id = m.folder
+             WHERE m.id NOT IN (SELECT message FROM absent)",
+        )
+        .map_err(sql)?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+            ))
+        })
+        .map_err(sql)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(sql)
+}
+
 /// Every message the journal names must still be at the target, in a folder that lasts: in the copy given to it,
 /// or in one of the same content that is given to no message, each of those for one of them.
-/// Returns how many are not.
-fn still_held(t: &Target, emptied: &[Record], listed: &mut Vec<(String, Listed)>) -> Result<u64> {
+/// Returns how many are not. A record is written before the move: one whose place the source still lists never
+/// left, so nothing is asked of the target for it.
+fn still_held(
+    t: &Target,
+    emptied: &[Record],
+    listed: &mut Vec<(String, Listed)>,
+    here: &HashSet<Key>,
+) -> Result<u64> {
     for r in emptied {
         let a = t.client.account(&r.account).map_err(target)?;
         listing(t, listed, &r.account, &a)?;
@@ -223,7 +251,10 @@ fn still_held(t: &Target, emptied: &[Record], listed: &mut Vec<(String, Listed)>
     for r in emptied {
         let place = (r.folder.clone(), r.uidvalidity, r.uid);
         // at Gmail it may be back under another place: the same message, and the same copy
-        if !r.gm.is_some_and(|id| with_id.contains(&id)) && !at_place.contains(&place) {
+        if !r.gm.is_some_and(|id| with_id.contains(&id))
+            && !at_place.contains(&place)
+            && !here.contains(&place)
+        {
             *wanted.entry(&r.sha256).or_default() += 1;
         }
     }
@@ -258,6 +289,7 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
         ..Proof::default()
     };
     let now: HashSet<Key> = work.messages.iter().map(key).collect();
+    let here = listed_now(store)?;
     // Every message brought that the source no longer lists: `empty` or the owner took it from there. One that a
     // run found deleted at the target while the source still had it (`lost`) is not among them: that was the
     // owner's own deletion, `empty` never takes such a message, and asking for it would refuse every receipt
@@ -376,9 +408,12 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
             account.give(blob, row);
             Some(())
         });
-        proof.lost += u64::from(found.is_none());
+        // what the source still lists stays there: nothing is gone with it
+        proof.lost += u64::from(found.is_none() && !here.contains(&row.at));
     }
-    proof.lost = proof.lost.max(still_held(&t, &emptied, &mut listed)?);
+    proof.lost = proof
+        .lost
+        .max(still_held(&t, &emptied, &mut listed, &here)?);
     let brought: HashSet<&str> = rows
         .values()
         .filter(|r| r.state != "early")
@@ -526,4 +561,29 @@ fn prove<'a>(
             .push((item.folder.clone(), item.uidvalidity, item.uid, item.size));
     }
     Ok(unfound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows of a folder that is gone at the source stay in the inventory. What they name is not there: taken
+    /// for listed, a mail `empty` moved out of it would not be asked for at the target.
+    #[test]
+    fn only_what_the_last_survey_saw_counts_as_listed() {
+        let store = Store::open(None, "test").unwrap();
+        prepare(store.db()).unwrap();
+        store
+            .db()
+            .execute_batch(
+                "INSERT INTO folders(name, uidvalidity) VALUES('INBOX', 7), ('Old', 3);
+                 INSERT INTO messages(id, folder, uid, size, seen) VALUES(1, 1, 1, 1, 0), (2, 2, 5, 1, 0);
+                 INSERT INTO absent(message) VALUES(2);",
+            )
+            .unwrap();
+        assert_eq!(
+            listed_now(&store).unwrap(),
+            HashSet::from([("INBOX".to_owned(), 7, 1)])
+        );
+    }
 }
