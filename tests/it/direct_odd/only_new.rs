@@ -386,6 +386,38 @@ fn carry_over(c: &Case, folder: &str, to: &str) {
     from.destroy(&[id], &state).unwrap().unwrap();
 }
 
+/// Two messages that are the same byte for byte with the same date, both seen at the source: when one leaves,
+/// the other is not taken for the one that moved, and gets a copy of its own. Once with the first copy still at
+/// the target, once with it deleted there.
+#[test]
+fn an_identical_message_seen_beside_the_other_is_not_taken_for_it() {
+    let Some(t) = given("an_identical_message_seen_beside_the_other_is_not_taken_for_it") else {
+        return;
+    };
+    for deleted in [false, true] {
+        let twin = some(1, "m").remove(0);
+        let mut other = twin.clone();
+        other.uid = 2;
+        let c = Case::new(&t, state(vec![folder("INBOX", &[], vec![twin, other])]), "");
+        c.must("one of the two", "run --limit 1", 0, 1, 0, None);
+        c.fake.state.lock().unwrap().folders[0].messages.remove(0);
+        if deleted {
+            owner(
+                &c,
+                &["SELECT \"rest\"", "STORE 1 +FLAGS (\\Deleted)", "EXPUNGE"],
+            );
+        }
+        let (there, twice) = if deleted { (1, 0) } else { (2, 1) };
+        c.must("the other one", "run", 0, there, twice, None);
+        if deleted {
+            // the first one went on both sides between two runs: nothing says that the owner meant it
+            c.must("verify", "verify", 3, there, twice, None);
+        } else {
+            c.must("verify", "verify", 0, there, twice, Some(1));
+        }
+    }
+}
+
 /// `empty` took everything, and the owner puts one back at the source: it is brought again, since each time a
 /// message leaves, the target has to hold a copy for it.
 #[test]

@@ -9,7 +9,7 @@
 
 use super::target::{Held, Target, digests, every_email, held, target};
 use super::transfer::Message;
-use super::{Key, LONGEST_WAIT, sql, utc};
+use super::{Key, LONGEST_WAIT, key, sql, utc};
 use crate::error::{Error, Result};
 use crate::inventory::Store;
 use crate::sorting::Item;
@@ -719,12 +719,38 @@ fn at_source(store: &Store, at: &Key) -> Result<bool> {
         .map_err(sql)
 }
 
+/// Whether some survey saw messages at both places: then the second is not the first one moved, however alike
+/// they are. `new` is there now, so the two were there at once if it was seen before `old` was seen last.
+fn beside(store: &Store, old: &Key, new: &Key) -> Result<bool> {
+    store
+        .db()
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sighted o, sighted n
+             WHERE o.folder = ?1 AND o.uidvalidity = ?2 AND o.uid = ?3
+                   AND n.folder = ?4 AND n.uidvalidity = ?5 AND n.uid = ?6 AND n.first <= o.last)",
+        )
+        .and_then(|mut st| {
+            st.query_row(
+                params![
+                    old.0,
+                    old.1 as i64,
+                    old.2 as i64,
+                    new.0,
+                    new.1 as i64,
+                    new.2 as i64
+                ],
+                |r| r.get(0),
+            )
+        })
+        .map_err(sql)
+}
+
 /// A message an earlier run brought and that the source now has under another place (the folder renumbered or
 /// renamed, the message filed elsewhere there) is not brought again: the arrival on record is taken over by it,
 /// with whatever became of the copy since. It needs the same content and arrival date, and
 /// - at Gmail the same `X-GM-MSGID`;
-/// - elsewhere a recorded place the source no longer has. While the source still has it, an identical one is a
-///   second message and needs a copy of its own.
+/// - elsewhere a recorded place the source no longer has, and that no survey saw beside the new one. Two that
+///   were there at once are two messages and need a copy each.
 ///
 /// One record serves one new place. What `empty` took from a source without Gmail's ids is not handed on: the
 /// owner has put it back, and the journal of `empty` asks for a copy for each time it left.
@@ -773,7 +799,10 @@ pub(super) fn taken_over(
     let mut found = None;
     for (at, state) in rows {
         let free = !earlier.listed.contains(&at)
-            && (!gm.is_empty() || !earlier.emptied.contains(&at) && !at_source(store, &at)?);
+            && (!gm.is_empty()
+                || !earlier.emptied.contains(&at)
+                    && !at_source(store, &at)?
+                    && !beside(store, &at, &key(&m.item))?);
         if free {
             found = Some((at, state));
             break;

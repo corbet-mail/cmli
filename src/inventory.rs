@@ -181,6 +181,15 @@ CREATE TABLE IF NOT EXISTS jmap(
 -- The sorter's decision for every message: which table row took it and where it goes.
 -- messages of the inventory that the source no longer had when it was last surveyed
 CREATE TABLE IF NOT EXISTS absent(message INTEGER PRIMARY KEY);
+-- the first and the last survey that saw a message at this place: whether two places were ever there at once
+CREATE TABLE IF NOT EXISTS sighted(
+  folder TEXT NOT NULL,
+  uidvalidity INTEGER NOT NULL,
+  uid INTEGER NOT NULL,
+  first INTEGER NOT NULL,
+  last INTEGER NOT NULL,
+  PRIMARY KEY(folder, uidvalidity, uid)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS outcomes(
   message INTEGER PRIMARY KEY,
   row INTEGER,
@@ -838,6 +847,25 @@ impl Store {
             }
         }
         tx.commit().map_err(sql)
+    }
+
+    /// Writes down, at the end of a survey, that it saw every message held now at its place.
+    pub fn sight(&self) -> Result<()> {
+        let survey = self
+            .meta("surveys")?
+            .and_then(|n| n.parse::<i64>().ok())
+            .unwrap_or(0)
+            + 1;
+        self.db
+            .execute(
+                "INSERT INTO sighted(folder, uidvalidity, uid, first, last)
+                 SELECT f.name, f.uidvalidity, m.uid, ?1, ?1 FROM messages m JOIN folders f ON f.id = m.folder
+                 WHERE m.id NOT IN (SELECT message FROM absent)
+                 ON CONFLICT(folder, uidvalidity, uid) DO UPDATE SET last = ?1",
+                [survey],
+            )
+            .map_err(sql)?;
+        self.set_meta("surveys", &survey.to_string())
     }
 
     /// Fills the display names of a message stored before they were kept.

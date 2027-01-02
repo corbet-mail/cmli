@@ -158,6 +158,7 @@ pub(crate) fn run_kept(job: &Job, opts: imap::Options) -> Result<Survey> {
         SourceKind::Jmap => survey_jmap(&job.source, &mut store)?,
     };
     store.finish_pass()?;
+    store.sight()?;
     survey.folders = folder_stats(&store, &visited, job.limits.max_message_size)?;
     if survey.enumeration == "all-mail" || survey.source == "takeout" || survey.source == "jmap" {
         survey.labels = label_counts(&store, &visited)?;
