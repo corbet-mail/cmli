@@ -37,7 +37,7 @@ pub struct Target {
 impl Target {
     pub fn connect(job: &Job, names: &[String]) -> Result<Target> {
         let t = job.target()?;
-        let password = t.password.resolve()?;
+        let password = job.target_password()?;
         // Every request goes to the address the job names, whatever name the server calls itself by.
         let login = Login::basic(&t.url, &t.user, Secret::new(password.expose())).keep_origin();
         let client = Client::connect(&login).map_err(target)?;

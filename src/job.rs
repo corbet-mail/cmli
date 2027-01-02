@@ -5,13 +5,27 @@
 //! A job names one source and one target account; the tool itself is the same for every input.
 
 use crate::error::{Error, Result};
-use crate::secret::SecretRef;
+use crate::secret::{Secret, SecretRef};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+/// The forms of the passwords sent; it never prints them.
+#[derive(Default)]
+struct Used(Mutex<Vec<String>>);
+
+impl std::fmt::Debug for Used {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Used(<redacted>)")
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Job {
+    /// The passwords sent so far, see `password`.
+    #[serde(skip)]
+    used: Used,
     pub source: Source,
     /// Needed by `run`, `verify` and `empty`; the survey and the report do without it.
     pub target: Option<Target>,
@@ -362,19 +376,55 @@ impl Job {
         Ok(())
     }
 
-    /// The `[target]` table, for the commands that write to or read from the target.
-    /// The forms in which the target's password could come back in a word of its server, to be blanked out.
-    /// None when there is no password to be had: then none was sent either.
-    pub(crate) fn target_forms(&self) -> Vec<String> {
-        self.target()
-            .ok()
-            .and_then(|t| {
-                let password = t.password.resolve().ok()?;
-                Some(password.forms(&t.user, None))
-            })
-            .unwrap_or_default()
+    /// Reads a password that a sign-in is about to send, and keeps every form it can come back in.
+    pub(crate) fn password(
+        &self,
+        secret: &SecretRef,
+        user: &str,
+        act_as: Option<&str>,
+    ) -> Result<Secret> {
+        let password = secret.resolve()?;
+        let mut forms = self.used.0.lock().unwrap_or_else(PoisonError::into_inner);
+        forms.extend(password.forms(user, act_as));
+        // longest first, as `redact` needs them
+        forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        forms.dedup();
+        Ok(password)
     }
 
+    /// The same for the source's password.
+    pub(crate) fn source_password(&self) -> Result<Secret> {
+        let s = &self.source;
+        let secret = s
+            .password
+            .as_ref()
+            .ok_or_else(|| Error::Config("source.password is required".into()))?;
+        let user = s.user.as_deref().unwrap_or_default();
+        self.password(secret, user, s.act_as.as_deref())
+    }
+
+    /// The same for the target's password.
+    pub(crate) fn target_password(&self) -> Result<Secret> {
+        let t = self.target()?;
+        self.password(&t.password, &t.user, None)
+    }
+
+    /// Every form of every password a sign-in of this job has sent. Not what the references say by now: a
+    /// secret's file may have been replaced or removed while the command ran.
+    pub(crate) fn used_forms(&self) -> Vec<String> {
+        self.used
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// A text that may hold words of a server, with the passwords that were sent blanked out.
+    pub fn redact(&self, text: String) -> String {
+        crate::secret::redact(text, &self.used_forms())
+    }
+
+    /// The `[target]` table, for the commands that write to or read from the target.
     pub fn target(&self) -> Result<&Target> {
         self.target.as_ref().ok_or_else(|| {
             Error::Config("this command needs a [target] table in the job file".into())

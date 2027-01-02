@@ -124,11 +124,7 @@ pub fn uid_set(uids: &[u64]) -> String {
 
 fn open(job: &Job, opts: imap::Options) -> Result<Connection> {
     let s = &job.source;
-    let password = s
-        .password
-        .as_ref()
-        .ok_or_else(|| Error::Config("source.password is required".into()))?
-        .resolve()?;
+    let password = job.source_password()?;
     let mut conn = Connection::connect(s.url.as_deref().unwrap_or_default(), opts)?;
     conn.login(
         s.user.as_deref().unwrap_or_default(),
@@ -566,7 +562,7 @@ pub fn run(
     out: &mut dyn Write,
 ) -> Result<Option<Done>> {
     // the word the target has for what went wrong can be anything it was sent
-    show_or_remove(job, mode, limit, confirm, opts, out).map_err(|e| e.without(&job.target_forms()))
+    show_or_remove(job, mode, limit, confirm, opts, out).map_err(|e| e.without(&job.used_forms()))
 }
 
 fn show_or_remove(
@@ -579,7 +575,7 @@ fn show_or_remove(
 ) -> Result<Option<Done>> {
     let now = receipt::now();
     let p = plan(job, mode, limit, opts.clone(), now)?;
-    let _ = write!(out, "{}", render(&p));
+    let _ = write!(out, "{}", job.redact(render(&p)));
     if p.total == 0 {
         let _ = writeln!(out, "nothing to remove");
         return Ok(Some(Done::default()));

@@ -434,11 +434,7 @@ fn take_too_large(
 /// Each is read whole and hashed, up to the size `hash_up_to`.
 pub fn list_imap(job: &Job, opts: imap::Options, hash_up_to: u64) -> Result<Vec<SourceMsg>> {
     let s = &job.source;
-    let password = s
-        .password
-        .as_ref()
-        .ok_or_else(|| Error::Config("source.password is required".into()))?
-        .resolve()?;
+    let password = job.source_password()?;
     let mut conn = Connection::connect(s.url.as_deref().unwrap_or_default(), opts)?;
     conn.login(
         s.user.as_deref().unwrap_or_default(),
@@ -517,7 +513,7 @@ pub fn list_imap(job: &Job, opts: imap::Options, hash_up_to: u64) -> Result<Vec<
 /// archive's: a message of another size cannot be, so only the others are hashed.
 pub fn read_target(job: &Job, archive: &Archive) -> Result<Vec<TargetItem>> {
     let target = job.target()?;
-    let password = target.password.resolve()?;
+    let password = job.target_password()?;
     let client = Client::connect(&target.url, &target.user, &password, &target.account)?;
     let mailboxes = client.mailboxes()?;
     let by_id: HashMap<&str, &TargetMailbox> =
@@ -607,6 +603,15 @@ fn by_folder(
 
 /// Verifies the job. On success an IMAP source gets a receipt; on any problem a stale receipt is removed.
 pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
+    let mut report = checked(job, opts).map_err(|e| e.without(&job.used_forms()))?;
+    // they name folders and say what a server answered
+    for problem in &mut report.problems {
+        *problem = job.redact(std::mem::take(problem));
+    }
+    Ok(report)
+}
+
+fn checked(job: &Job, opts: imap::Options) -> Result<Report> {
     if job.sorting.is_some() && job.source.kind != SourceKind::Jmap {
         return crate::direct::command::verify(job, opts);
     }

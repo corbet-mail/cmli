@@ -150,15 +150,19 @@ pub fn run_with(job: &Job, opts: imap::Options) -> Result<Survey> {
 /// The same, but a folder the source did not deliver whole is no error here: the survey says it in
 /// `undelivered`, and the caller must end with [`Survey::whole`].
 pub(crate) fn run_kept(job: &Job, opts: imap::Options) -> Result<Survey> {
+    read_source(job, opts).map_err(|e| e.without(&job.used_forms()))
+}
+
+fn read_source(job: &Job, opts: imap::Options) -> Result<Survey> {
     if let Some(path) = crate::journal::older_inventory(job)? {
         crate::inventory::set_aside(&path)?;
     }
     let mut store = Store::open(job.inventory.path.as_deref(), &identity(&job.source))?;
     let (mut survey, visited) = match job.source.kind {
-        SourceKind::Imap => survey_imap(&job.source, &mut store, opts)?,
+        SourceKind::Imap => survey_imap(job, &mut store, opts)?,
         SourceKind::Takeout => survey_takeout(&job.source, &mut store)?,
         SourceKind::Maildir => survey_maildir(&job.source, &mut store)?,
-        SourceKind::Jmap => survey_jmap(&job.source, &mut store)?,
+        SourceKind::Jmap => survey_jmap(job, &mut store)?,
     };
     store.finish_pass()?;
     store.sight()?;
@@ -367,19 +371,13 @@ fn written_by_owner(in_sent_folder: bool, labels: &[String]) -> bool {
     in_sent_folder || (has("Sent") && !has("Draft") && !has("Drafts"))
 }
 
-fn survey_imap(
-    source: &Source,
-    store: &mut Store,
-    opts: imap::Options,
-) -> Result<(Survey, Vec<i64>)> {
-    let (url, user, password) = (
+fn survey_imap(job: &Job, store: &mut Store, opts: imap::Options) -> Result<(Survey, Vec<i64>)> {
+    let source = &job.source;
+    let (url, user) = (
         source.url.as_deref().unwrap_or_default(),
         source.user.as_deref().unwrap_or_default(),
-        source.password.as_ref(),
     );
-    let password = password
-        .ok_or_else(|| Error::Config("source.password is required".into()))?
-        .resolve()?;
+    let password = job.source_password()?;
     let started = Instant::now();
     let mut conn = Connection::connect(url, opts)?;
     conn.login(user, source.act_as.as_deref(), &password)?;
@@ -778,8 +776,8 @@ fn survey_takeout(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64
     ))
 }
 
-fn survey_jmap(source: &Source, store: &mut Store) -> Result<(Survey, Vec<i64>)> {
-    let visited = account::survey(source, store)?;
+fn survey_jmap(job: &Job, store: &mut Store) -> Result<(Survey, Vec<i64>)> {
+    let visited = account::survey(job, store)?;
     let mut notes = vec![
         "a message in several folders is counted once in the folder table, under one of them; the labels table counts every folder it is in".to_owned(),
     ];

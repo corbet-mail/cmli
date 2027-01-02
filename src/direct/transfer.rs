@@ -445,11 +445,7 @@ pub(super) fn transfer(
     out: &mut dyn Write,
 ) -> Result<()> {
     let s = &job.source;
-    let password = s
-        .password
-        .as_ref()
-        .ok_or_else(|| Error::Config("source.password is required".into()))?
-        .resolve()?;
+    let password = job.source_password()?;
     let budget = Budget::new();
     let mut vanished: Vec<Key> = Vec::new();
     let (send, receive) = mpsc::channel::<Batch>();

@@ -206,3 +206,17 @@ fn what_a_jmap_server_says_of_a_refusal_shows_no_password() {
         assert!(shown.contains("no: Basic <redacted>"), "{shown}");
     }
 }
+
+#[test]
+fn an_account_name_that_holds_the_password_is_not_listed_with_it() {
+    let fake = fake_jmap::start(
+        &[format!("mine-{PASSWORD}")],
+        Box::new(|_| Ok(vec![json!(["error", {"type": "unknownMethod"}, "m"])])),
+    );
+    let said = Client::connect(&fake.url, "a", &password(), "other")
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(said.contains("no account named other"), "{said}");
+    hidden(&said);
+}

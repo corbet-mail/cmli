@@ -1561,7 +1561,7 @@ fn place_finishes_after_an_interruption_and_leaves_alone_what_changed_meanwhile(
     assert_eq!(contents(&server), before);
 
     // a change made with an old state is not carried out
-    let client = cmli::account::connect(&loaded.source).unwrap();
+    let client = cmli::account::connect(&loaded).unwrap();
     let ids = client.email_ids().unwrap();
     let (state, list) = client.emails_by_id(&ids[..1], &["mailboxIds"]).unwrap();
     let here: std::collections::BTreeSet<String> = list[0]["mailboxIds"]
@@ -1607,7 +1607,7 @@ fn an_email_that_leaves_between_two_pages_does_not_hide_another_one() {
     fill_account(&server);
     let dir = TempDir::new("real-paging");
     let job = cmli::job::Job::load(&account_job(&dir, &server, "version = 1\n", "")).unwrap();
-    let client = cmli::account::connect(&job.source).unwrap();
+    let client = cmli::account::connect(&job).unwrap();
     let all = client.email_ids().unwrap();
     assert_eq!(all.len(), 10);
 

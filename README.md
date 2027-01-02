@@ -709,8 +709,10 @@ rather than assumed. Try a new account with `--limit` first and look at it in th
   run with exit status 75; the run is resumed later and continues where it
   stopped.
 * Passwords travel in the environment of the child process, never on a command
-  line, and are never printed. A job file that cannot be parsed is reported by
-  line number and message only.
+  line, and are never printed: what a server or the engine says is searched for every password this command
+  has sent, as it went over the line, and that is blanked out, however short it is (a password of one or two
+  letters leaves a text hard to read). A job file that cannot be parsed is reported by line number and
+  message only.
 * An `imap://` source is upgraded with STARTTLS; with `allow_cleartext` it stays in the clear, exactly as the
   engine does, so a survey and a run reach the source the same way.
 * cmli keeps every message. It deletes nothing at the source unless `empty` is run, and nothing at the target

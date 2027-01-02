@@ -110,7 +110,7 @@ impl Check {
         copies: impl Iterator<Item = &'a Arrived>,
     ) -> Result<Check> {
         let t = job.target()?;
-        let password = t.password.resolve()?;
+        let password = job.target_password()?;
         let login = Login::basic(&t.url, &t.user, Secret::new(password.expose())).keep_origin();
         let client = Client::connect(&login).map_err(failed)?;
         let names: BTreeSet<&str> = copies.map(|c| c.account.as_str()).collect();

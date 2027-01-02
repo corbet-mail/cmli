@@ -101,11 +101,7 @@ pub(super) fn find_again(
         .collect();
     wanted.sort_by(|a, b| (&a.folder, a.uid).cmp(&(&b.folder, b.uid)));
     let s = &job.source;
-    let password = s
-        .password
-        .as_ref()
-        .ok_or_else(|| Error::Config("source.password is required".into()))?
-        .resolve()?;
+    let password = job.source_password()?;
     let mut conn = Connection::connect(s.url.as_deref().unwrap_or_default(), opts)?;
     conn.login(
         s.user.as_deref().unwrap_or_default(),

@@ -82,7 +82,7 @@ pub fn run(
     out: &mut dyn Write,
 ) -> Result<()> {
     // the word a server has for what went wrong can be anything it was sent
-    bring(job, dry_run, limit, opts, out).map_err(|e| e.without(&job.target_forms()))
+    bring(job, dry_run, limit, opts, out).map_err(|e| e.without(&job.used_forms()))
 }
 
 fn bring(
@@ -110,11 +110,12 @@ fn bring(
         );
     }
     for warning in warnings.iter().chain(&surveyed.hidden) {
-        let _ = writeln!(out, "note: {warning}");
+        // they name folders of the source
+        let _ = writeln!(out, "note: {}", job.redact(warning.clone()));
     }
     if dry_run {
         let planned = plan(job, &store, &work, limit)?;
-        let _ = write!(out, "{}", render(&planned));
+        let _ = write!(out, "{}", job.redact(render(&planned)));
         return surveyed.whole();
     }
     let mut summary = Summary::default();
@@ -122,7 +123,7 @@ fn bring(
     // also the folders this run made, when it did not get to its end
     let recorded = record_found(job, &mut store, &table);
     summary.line_ends = super::line_ends(&store, &work)?;
-    let _ = write!(out, "{}", report(&summary));
+    let _ = write!(out, "{}", job.redact(report(&summary)));
     done?;
     recorded?;
     surveyed.whole()?;
@@ -307,7 +308,7 @@ fn folders(
 }
 
 pub fn verify(job: &Job, opts: Options) -> Result<Report> {
-    check(job, opts).map_err(|e| e.without(&job.target_forms()))
+    check(job, opts).map_err(|e| e.without(&job.used_forms()))
 }
 
 fn check(job: &Job, opts: Options) -> Result<Report> {

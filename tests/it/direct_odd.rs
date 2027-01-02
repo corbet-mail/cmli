@@ -1908,6 +1908,20 @@ fn a_refusal_word_that_is_the_password_is_shown_nowhere() {
             Do::Pass
         });
     };
+    // The file that held the password is written anew while the command runs: what is blanked out is what was
+    // sent, not what the file holds by then.
+    let (word, file) = (password.clone(), c.dir.path().join("target.pw"));
+    let old = std::fs::read_to_string(&file).unwrap();
+    let replaced = file.clone();
+    c.on(move |_, body| {
+        if has(body, "\"methodCalls\"") {
+            std::fs::write(&replaced, "another").unwrap();
+            return Do::Reply(400, json!({"type": word, "status": 400}));
+        }
+        Do::Pass
+    });
+    hidden("run, the file replaced", 1, c.cmli("run"));
+    std::fs::write(&file, old).unwrap();
     fail(&c);
     hidden("run", 1, c.cmli("run"));
     // every message refused, each with that word

@@ -95,12 +95,7 @@ pub fn import_invocation(job: &Job, dry_run: bool) -> Result<Invocation> {
             args.push(required(&s.url, "source.url")?);
             push(&mut args, &["--auth-basic"]);
             args.push(required(&s.user, "source.user")?);
-            password = Some(
-                s.password
-                    .as_ref()
-                    .ok_or_else(|| Error::Config("source.password is required".into()))?
-                    .resolve()?,
-            );
+            password = Some(job.source_password()?);
             if let Some(act_as) = &s.act_as {
                 push(&mut args, &["--auth-as"]);
                 args.push(act_as.into());
@@ -180,7 +175,7 @@ pub fn export_invocation(job: &Job, dry_run: bool) -> Result<Invocation> {
         step: Step::Export,
         program: job.engine.program.clone(),
         args,
-        password: Some(t.password.resolve()?),
+        password: Some(job.target_password()?),
     })
 }
 
@@ -203,11 +198,11 @@ pub struct Outcome {
 
 const TAIL_LINES: usize = 12;
 
-/// Masks every secret in a line. A secret shorter than four characters is not masked: it would
-/// blank out unrelated text, and no real credential is that short.
+/// Masks every secret in a line, however short: a text that loses unrelated letters is better than one that
+/// shows a password.
 pub fn mask(line: &str, secrets: &[&str]) -> String {
     let mut out = line.to_owned();
-    for s in secrets.iter().filter(|s| s.len() >= 4) {
+    for s in secrets.iter().filter(|s| !s.is_empty()) {
         out = out.replace(s, "***");
     }
     out
@@ -366,6 +361,14 @@ pub struct RunReport {
 
 /// Runs the job: the import, then the export. Both are safe to repeat; a rerun converges.
 pub fn run(job: &Job, opts: &RunOptions, out: &mut dyn Write) -> Result<RunReport> {
+    let mut report = both_steps(job, opts, out).map_err(|e| e.without(&job.used_forms()))?;
+    for line in report.stays.iter_mut().chain(&mut report.notes) {
+        *line = job.redact(std::mem::take(line));
+    }
+    Ok(report)
+}
+
+fn both_steps(job: &Job, opts: &RunOptions, out: &mut dyn Write) -> Result<RunReport> {
     if job.source.kind == SourceKind::Jmap {
         return Err(Error::Config(
             "a jmap source is at the target already: there is nothing to copy (use `cmli place`)"
@@ -382,14 +385,7 @@ pub fn run(job: &Job, opts: &RunOptions, out: &mut dyn Write) -> Result<RunRepor
     let import = import_invocation(job, opts.dry_run)?;
     let export = export_invocation(job, opts.dry_run)?;
     // The engine signs in with them and may print what a server repeats of that.
-    let mut forms = Vec::new();
-    if let Some(p) = &import.password {
-        let s = &job.source;
-        forms.extend(p.forms(s.user.as_deref().unwrap_or_default(), s.act_as.as_deref()));
-    }
-    if let Some(p) = &export.password {
-        forms.extend(p.forms(&job.target()?.user, None));
-    }
+    let forms = job.used_forms();
     let secrets: Vec<&str> = forms.iter().map(String::as_str).collect();
     let mut report = RunReport::default();
     // The engine creates an empty archive file even for a dry run, so what counts is whether one was there before.
@@ -785,11 +781,9 @@ mod tests {
             mask("login failed for hunter22 (hunter22)", &["hunter22"]),
             "login failed for *** (***)"
         );
-        assert_eq!(
-            mask("abc", &["a"]),
-            "abc",
-            "a secret that short is not masked"
-        );
+        // however short: a password of one letter is a password
+        assert_eq!(mask("abc", &["a"]), "***bc");
+        assert_eq!(mask("abc", &[""]), "abc");
         assert_eq!(mask("nothing here", &["hunter22"]), "nothing here");
     }
 

@@ -916,6 +916,15 @@ pub fn record_found(store: &mut Store, table: &Table, source: &Client) -> Result
 pub fn run(
     job: &Job,
     confirm: Option<&str>,
+    opts: Options,
+    out: &mut dyn Write,
+) -> Result<Option<Done>> {
+    carry_out(job, confirm, opts, out).map_err(|e| e.without(&job.used_forms()))
+}
+
+fn carry_out(
+    job: &Job,
+    confirm: Option<&str>,
     mut opts: Options,
     out: &mut dyn Write,
 ) -> Result<Option<Done>> {
@@ -933,7 +942,7 @@ pub fn run(
     // what is new since the last time, then the table: nothing decided earlier is carried out
     survey::run(job)?;
     let mut store = Store::open_existing_rw(job.inventory_path()?)?;
-    let source = account::connect(&job.source)?;
+    let source = account::connect(job)?;
     record_found(&mut store, &table, &source)?;
     sorting::record(&mut store, &table, &job.sort_limits())?;
     engine::check_outcomes(&store, &table)?;
@@ -1477,6 +1486,16 @@ pub fn undo(
     job: &Job,
     journal: &Path,
     confirm: Option<&str>,
+    opts: Options,
+    out: &mut dyn Write,
+) -> Result<Option<Done>> {
+    carry_back(job, journal, confirm, opts, out).map_err(|e| e.without(&job.used_forms()))
+}
+
+fn carry_back(
+    job: &Job,
+    journal: &Path,
+    confirm: Option<&str>,
     mut opts: Options,
     out: &mut dyn Write,
 ) -> Result<Option<Done>> {
@@ -1531,7 +1550,7 @@ pub fn undo(
         )
     );
 
-    let source = account::connect(&job.source)?;
+    let source = account::connect(job)?;
     let names: Vec<&str> = transfers
         .values()
         .flat_map(|t| [t.intent.from.as_str(), t.intent.to.as_str()])

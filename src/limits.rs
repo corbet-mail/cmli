@@ -39,7 +39,7 @@ impl Limit {
 /// Reads the job's declared limit and asks the target's session for its own. Reads only.
 pub fn of(job: &Job) -> Result<Limit> {
     let target = job.target()?;
-    let password = target.password.resolve()?;
+    let password = job.target_password()?;
     let declared = job.limits.max_message_size;
     let base = target.url.trim_end_matches('/');
     let url = if base.matches('/').count() <= 2 {

@@ -230,9 +230,9 @@ impl Client {
     pub fn for_account(&self, account_name: &str) -> Result<Client> {
         let found = self.account(account_name).ok_or_else(|| {
             let names: Vec<&str> = self.accounts.iter().map(|a| a.name.as_str()).collect();
+            let listed = crate::secret::redact(names.join(", "), &self.secrets);
             target(format!(
-                "the session has no account named {account_name}; it lists: {}",
-                names.join(", ")
+                "the session has no account named {account_name}; it lists: {listed}"
             ))
         })?;
         let mut client = self.clone();

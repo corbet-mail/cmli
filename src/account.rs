@@ -13,7 +13,7 @@ use crate::dates;
 use crate::error::{Error, Result};
 use crate::inventory::{self, FolderInfo, Rec, Store};
 use crate::jmap::{Client, TargetMailbox};
-use crate::job::Source;
+use crate::job::Job;
 use crate::utf7;
 use rusqlite::params;
 use serde_json::Value;
@@ -33,12 +33,9 @@ fn sql(e: rusqlite::Error) -> Error {
 }
 
 /// Opens the account a job's `jmap` source names.
-pub fn connect(source: &Source) -> Result<Client> {
-    let password = source
-        .password
-        .as_ref()
-        .ok_or_else(|| Error::Config("source.password is required".into()))?
-        .resolve()?;
+pub fn connect(job: &Job) -> Result<Client> {
+    let source = &job.source;
+    let password = job.source_password()?;
     Client::connect(
         source.url.as_deref().unwrap_or_default(),
         source.user.as_deref().unwrap_or_default(),
@@ -217,8 +214,8 @@ pub const NO_FOLDER: &str = "(no folder)";
 ///
 /// The state is taken before the listing, and afterwards the server says what was made or changed since, until
 /// it names nothing: mail that arrives, or gets another id, while the listing runs is not missed.
-pub fn survey(source: &Source, store: &mut Store) -> Result<Vec<i64>> {
-    let client = connect(source)?;
+pub fn survey(job: &Job, store: &mut Store) -> Result<Vec<i64>> {
+    let client = connect(job)?;
     read_account(&client, store)
 }
 
