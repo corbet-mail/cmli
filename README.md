@@ -551,15 +551,14 @@ reads an IMAP source; Takeout and Maildir sources are not supported by it yet.
 
 ## What `verify` proves
 
-Three independent readings are compared. The source is listed again (headers and sizes; no bodies are
-downloaded). The archive is read and every stored message is hashed by cmli itself, not taken from the
-engine's bookkeeping. The target is asked for the SHA-256 of each message that could match (the server
+Three independent readings are compared. The source is listed again and its messages are read once more. The
+archive is read and every stored message is hashed by cmli itself, not taken from the engine's bookkeeping. The target is asked for the SHA-256 of each message that could match (the server
 computes it: JMAP Blob Management, RFC 9404; no message is downloaded).
 
 A source message counts as proven when
 
 * the archive holds a copy for exactly that folder, UIDVALIDITY and UID, with the size, the Message-ID and
-  the bytes the source gives now (every message is read from the source again), and
+  the bytes the source gives now, and
 * the target holds a message with the archived copy's SHA-256, in as many copies as the busiest single
   mailbox needs (two identical messages in one folder need two at the target).
 
@@ -599,7 +598,9 @@ changes at the target are theirs and no fault.
 * Every message any run of this job ever brought is asked for, also one the source no longer lists (because
   `empty` moved it to the trash, for instance). One that the target no longer holds blocks, and is named by
   number. Not so one that had arrived as sent and that a run found deleted at the target while the source still
-  had it. A copy given to one message does not count again for one that `empty` took.
+  had it. Only a copy outside trash and spam counts for it, in whichever of the job's accounts it lies now,
+  also when that is where the table had put it. A copy given to one message does not count again for one that
+  `empty` took, and what `empty` took is asked for by its content: the same Gmail id with other bytes is not it.
 * A message whose keywords at the source differ from what was carried over is an exception: run again.
 * The receipt is rebuilt whole by every check, or removed. It lists each source folder once, under one
   UIDVALIDITY, with the size the source states, and for Gmail the `X-GM-MSGID` of every message.

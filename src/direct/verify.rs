@@ -127,6 +127,9 @@ struct Listed {
     /// Where in the listing a blob id is.
     at: HashMap<String, usize>,
     sha: HashMap<String, String>,
+    /// Blob ids of the emails that lie outside trash and spam: only those account for a message that has left
+    /// the source, since the others go by themselves.
+    lasting: HashSet<String>,
     /// Blob ids that already stand for a source message, and for which: its Google id and its place.
     used: HashMap<String, (String, Key)>,
 }
@@ -136,11 +139,20 @@ impl Listed {
         let there = held(&t.client, a, &every_email(&t.client, a)?)?;
         let blobs: Vec<String> = there.iter().map(|h| h.blob.clone()).collect();
         let sha = digests(&t.client, a, &blobs)?;
+        let folders = mail::folders(&t.client, a).map_err(target)?;
+        let discard = disposable(&folders.list);
+        let lasting = there
+            .iter()
+            .filter(|h| !h.mailboxes.is_empty())
+            .filter(|h| h.mailboxes.iter().all(|m| !discard.contains(m.as_str())))
+            .map(|h| h.blob.clone())
+            .collect();
         let at = blobs.into_iter().zip(0..).collect();
         Ok(Listed {
             there,
             at,
             sha,
+            lasting,
             used: HashMap::new(),
         })
     }
@@ -226,27 +238,24 @@ fn still_held(
     }
     // In any account of the job: `place` may have moved one.
     let mut free: HashMap<&str, u64> = HashMap::new();
-    let mut with_id: HashSet<u64> = HashSet::new();
-    let mut at_place: HashSet<&Key> = HashSet::new();
-    for (name, account) in listed.iter() {
-        let a = t.client.account(name).map_err(target)?;
-        let folders = mail::folders(&t.client, &a).map_err(target)?;
-        let discard = disposable(&folders.list);
+    // What the copies that are given to a message stand for, each by its content: an id or a place says which
+    // message it is, not that these are the bytes the source was emptied of.
+    let mut with_id: HashSet<(u64, &str)> = HashSet::new();
+    let mut at_place: HashSet<(&Key, &str)> = HashSet::new();
+    for (_, account) in listed.iter() {
         for h in &account.there {
-            let lasts = !h.mailboxes.is_empty() && h.mailboxes.iter().all(|m| !discard.contains(m));
-            if !lasts {
+            let Some(sha) = account.sha.get(&h.blob) else {
+                continue;
+            };
+            if !account.lasting.contains(&h.blob) {
                 continue;
             }
             match account.used.get(&h.blob) {
                 Some((gm, at)) => {
-                    with_id.extend(gm.parse::<u64>().ok());
-                    at_place.insert(at);
+                    with_id.extend(gm.parse::<u64>().ok().map(|gm| (gm, sha.as_str())));
+                    at_place.insert((at, sha));
                 }
-                None => {
-                    if let Some(sha) = account.sha.get(&h.blob) {
-                        *free.entry(sha).or_default() += 1;
-                    }
-                }
+                None => *free.entry(sha).or_default() += 1,
             }
         }
     }
@@ -254,8 +263,10 @@ fn still_held(
     for r in emptied {
         let place = (r.folder.clone(), r.uidvalidity, r.uid);
         // at Gmail it may be back under another place: the same message, and the same copy
-        if !r.gm.is_some_and(|id| with_id.contains(&id))
-            && !at_place.contains(&place)
+        if !r
+            .gm
+            .is_some_and(|id| with_id.contains(&(id, r.sha256.as_str())))
+            && !at_place.contains(&(&place, r.sha256.as_str()))
             && here.get(&place) != Some(&false)
         {
             *wanted.entry(&r.sha256).or_default() += 1;
@@ -379,6 +390,13 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
         }
         proof.missing += items.len() as u64;
     }
+    // What has left the source may lie in any account of the job: `place` carries mail to accounts that no
+    // listed message needs.
+    if !old.is_empty() || !emptied.is_empty() {
+        for (name, a) in t.names.iter().zip(&t.accounts) {
+            listing(&t, &mut listed, name, a)?;
+        }
+    }
     // Those the source lists no longer, after the ones it does: a copy there is one message's only.
     let mut unfound: Vec<&Row> = Vec::new();
     for (name, earlier) in old {
@@ -389,10 +407,13 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
         let named = t.names.iter().any(|n| n == name);
         let account = listing(&t, &mut listed, name, &a)?;
         for row in earlier {
-            if account.claim_blob(row).is_some() {
+            if account.lasting.contains(&row.blob) && account.claim_blob(row).is_some() {
                 continue;
             }
-            let other = account.there.iter().find(|h| account.free(h, row));
+            let other = account
+                .there
+                .iter()
+                .find(|h| account.lasting.contains(&h.blob) && account.free(h, row));
             match other.map(|h| h.blob.clone()).filter(|_| named) {
                 Some(blob) => account.give(blob, row),
                 None => unfound.push(row),
@@ -405,7 +426,7 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
             let blob = account
                 .there
                 .iter()
-                .find(|h| account.free(h, row))?
+                .find(|h| account.lasting.contains(&h.blob) && account.free(h, row))?
                 .blob
                 .clone();
             account.give(blob, row);

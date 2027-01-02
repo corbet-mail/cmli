@@ -356,12 +356,31 @@ fn one_the_table_now_sends_to_another_account_is_checked_where_it_lies() {
     c.must("verify after the move", "verify", 0, 3, 0, Some(3));
 }
 
-/// Copies the one arrival of a source folder into another account and removes it where it was.
+/// `place` moved the copy into an account that no message the source lists needs any more.
+#[test]
+fn a_copy_moved_to_an_account_no_listed_message_needs_is_still_found() {
+    let Some(t) = given("a_copy_moved_to_an_account_no_listed_message_needs_is_still_found") else {
+        return;
+    };
+    let table = "version = 1\nunmatched = \"new@example.test\"\n[[row]]\nname = \"shop\"\nto = \"shops@example.test\"\nwhen = { folder = [\"Kept\"] }\n";
+    let accounts = "[[sorting.account]]\naccount = \"new@example.test\"\naddresses = [\"new@example.test\"]\n[[sorting.account]]\naccount = \"shops@example.test\"\naddresses = [\"shops@example.test\"]\n";
+    let folders = vec![
+        folder("INBOX", &[], some(3, "m")),
+        folder("Kept", &[], vec![]),
+    ];
+    let c = Case::with(&t, state(folders), "", table, accounts);
+    c.must("first", "run", 0, 3, 0, None);
+    carry_over(&c, "INBOX", "shops@example.test");
+    c.fake.state.lock().unwrap().folders[0].messages.remove(0);
+    c.must("verify", "verify", 0, 3, 0, Some(2));
+}
+
+/// Copies the first arrival of a source folder into another account and removes it where it was.
 fn carry_over(c: &Case, folder: &str, to: &str) {
     let db = rusqlite::Connection::open(c.dir.path().join("inventory.sqlite")).unwrap();
     let id: String = db
         .query_row(
-            "SELECT email FROM arrived WHERE folder = ?1",
+            "SELECT email FROM arrived WHERE folder = ?1 ORDER BY uid",
             [folder],
             |r| r.get(0),
         )

@@ -613,6 +613,62 @@ fn destroy_copy_of(case: &Case, uid: u32) {
     client.destroy(&[id], &state).unwrap().unwrap();
 }
 
+#[test]
+fn a_copy_in_the_targets_trash_accounts_for_nothing_that_left_the_source() {
+    let Some(tools) = stalwart::server_tools("receipt_trashed") else {
+        return;
+    };
+    let case = Case::new(&tools, gmail_account(), "");
+    case.done("run");
+    case.done("verify");
+    // the owner removes the bank's message at the source and throws its copy away at the target
+    case.source(|state| {
+        all_mail(state).remove(4);
+    });
+    case.server
+        .move_first(&case.server.new_account(), "bank", "Deleted Items");
+    case.refused("1 messages brought earlier are no longer at the target");
+}
+
+/// Google's id says which message it is, not what arrived: other bytes under the same id are not the copy that
+/// the message left the source for.
+#[test]
+fn a_google_id_with_other_bytes_does_not_account_for_what_empty_took() {
+    let Some(tools) = stalwart::server_tools("receipt_id_other_bytes") else {
+        return;
+    };
+    let mut state = gmail_account();
+    all_mail(&mut state).retain(|m| m.uid == 5);
+    let case = Case::new(&tools, state, "");
+    case.done("run");
+    case.done("verify");
+    let (status, said) = empty(&case);
+    assert_eq!(status, 0, "{said}");
+    // it is back under a new uid, and the server delivers less of it now than the size it lists
+    case.source(|state| {
+        let trash = state
+            .folders
+            .iter_mut()
+            .find(|f| f.name == "[Gmail]/Trash")
+            .unwrap();
+        let at = trash
+            .messages
+            .iter()
+            .position(|m| m.gm_msgid == 9_000_005)
+            .unwrap();
+        let mut back = trash.messages.remove(at);
+        let whole = back.raw.len();
+        (back.uid, back.size_listed) = (40, Some(whole as u64));
+        back.raw.truncate(whole - 7);
+        all_mail(state).push(back);
+    });
+    // and neither the inventory nor the copy that was proven is there any more
+    destroy_copy_of(&case, 5);
+    std::fs::remove_file(case.dir.path().join("inventory.sqlite")).unwrap();
+    case.done("run");
+    case.refused("1 messages brought earlier are no longer at the target");
+}
+
 /// Of two identical messages one left through `empty`, was put back and left again. With its copy it is accounted
 /// for, under its new uid too. Without it, the copy that is left is the other one's: it does not count for the
 /// first a second time, so the other one stays.
