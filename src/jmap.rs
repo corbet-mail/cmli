@@ -123,6 +123,8 @@ pub struct AccountInfo {
 #[derive(Clone)]
 pub struct Client {
     agent: ureq::Agent,
+    /// The password in every form a server may repeat it in.
+    secrets: Vec<String>,
     accounts: Vec<AccountInfo>,
     pub patience: Patience,
     auth: String,
@@ -215,6 +217,7 @@ impl Client {
             accounts,
             patience,
             auth,
+            secrets: password.forms(user, None),
             api_url,
             account_id: String::new(),
             has_blob: caps.get(BLOB).is_some(),
@@ -239,6 +242,11 @@ impl Client {
 
     pub fn account(&self, name: &str) -> Option<&AccountInfo> {
         self.accounts.iter().find(|a| a.name == name)
+    }
+
+    /// A word of the server's that goes into an error or a report. It has seen the login and may repeat it.
+    fn said(&self, word: &Value, or: &str) -> String {
+        crate::secret::redact(word.as_str().unwrap_or(or).to_owned(), &self.secrets)
     }
 
     /// One request with a list of method calls; returns the responses in order, errors among them.
@@ -353,11 +361,7 @@ impl Client {
                             stale = true;
                         }
                     }
-                    kind => {
-                        *slot = Some(Copied::Refused(
-                            kind.unwrap_or("no reason given").to_owned(),
-                        ))
-                    }
+                    _ => *slot = Some(Copied::Refused(self.said(&why["type"], "no reason given"))),
                 }
             }
             let patience = if put_off { &self.patience } else { &forgetting };
@@ -386,7 +390,7 @@ impl Client {
                 }
                 return Err(target(format!(
                     "the server refused a JMAP call: {}",
-                    r[0][1]["type"].as_str().unwrap_or("error")
+                    self.said(&r[0][1]["type"], "error")
                 )));
             }
             let destroyed: Vec<String> = r[0][1]["destroyed"]
@@ -419,8 +423,8 @@ impl Client {
             if r[0] == "error" {
                 return Err(target(format!(
                     "the server refused a JMAP call: {} {}",
-                    r[1]["type"].as_str().unwrap_or("error"),
-                    r[1]["description"].as_str().unwrap_or("")
+                    self.said(&r[1]["type"], "error"),
+                    self.said(&r[1]["description"], "")
                 )));
             }
         }
@@ -449,8 +453,8 @@ impl Client {
                 let why = &r[0][1]["notCreated"]["new"];
                 target(format!(
                     "the folder `{name}` could not be created: {} {}",
-                    why["type"].as_str().unwrap_or("no reason given"),
-                    why["description"].as_str().unwrap_or("")
+                    self.said(&why["type"], "no reason given"),
+                    self.said(&why["description"], "")
                 ))
             })
     }
@@ -482,17 +486,14 @@ impl Client {
             }
             return Err(target(format!(
                 "the server refused a JMAP call: {}",
-                r[0][1]["type"].as_str().unwrap_or("error")
+                self.said(&r[0][1]["type"], "error")
             )));
         }
         let of = |name: &str| r[0][1][name].as_object().into_iter().flatten();
         Ok(Some(Updated {
             changed: of("updated").map(|(id, _)| id.clone()).collect(),
             refused: of("notUpdated")
-                .map(|(id, why)| {
-                    let why = why["type"].as_str().unwrap_or("no reason given");
-                    (id.clone(), why.to_owned())
-                })
+                .map(|(id, why)| (id.clone(), self.said(&why["type"], "no reason given")))
                 .collect(),
         }))
     }
@@ -657,7 +658,7 @@ impl Client {
             }
             return Err(target(format!(
                 "the server refused a JMAP call: {}",
-                r[0][1]["type"].as_str().unwrap_or("error")
+                self.said(&r[0][1]["type"], "error")
             )));
         }
         let ids = |name: &str| -> Vec<String> {
@@ -709,7 +710,7 @@ impl Client {
                 }
                 return Err(target(format!(
                     "the server refused a JMAP call: {}",
-                    r[0][1]["type"].as_str().unwrap_or("error")
+                    self.said(&r[0][1]["type"], "error")
                 )));
             }
             let ids: Vec<String> = r[0][1]["ids"]

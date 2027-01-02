@@ -391,6 +391,9 @@ pub struct Connection {
     next_tag: u32,
     pub caps: BTreeSet<String>,
     opts: Options,
+    /// The password in every form it went over the line. The server has seen them and may repeat them in any
+    /// answer for as long as the connection lives, so no error leaves without being cleared of them.
+    secrets: Vec<String>,
 }
 
 impl Connection {
@@ -416,6 +419,7 @@ impl Connection {
             next_tag: 1,
             caps: BTreeSet::new(),
             opts,
+            secrets: Vec::new(),
         };
         match wire::read_response(&mut conn.r).map_err(src)? {
             Response::Condition {
@@ -487,35 +491,13 @@ impl Connection {
 
     /// Signs in. `act_as` is the SASL authorization identity of a master-user login.
     pub fn login(&mut self, user: &str, act_as: Option<&str>, password: &Secret) -> Result<()> {
-        // The password as it goes over the line, when that is another text.
-        let mut sent = String::new();
-        let answer = self
-            .sign_in(user, act_as, password, &mut sent)
-            .and_then(|()| self.refresh_capabilities());
-        // The text is the server's, whichever way it comes, and a server may repeat what it was sent.
-        let clean = |mut said: String| {
-            for secret in [password.expose(), sent.as_str()] {
-                if !secret.is_empty() {
-                    said = said.replace(secret, "<redacted>");
-                }
-            }
-            said
-        };
-        match answer {
-            Ok(()) => Ok(()),
-            Err(Error::Source(said)) => Err(Error::Source(clean(said))),
-            Err(Error::Wall(said)) => Err(Error::Wall(clean(said))),
-            Err(e) => Err(e),
-        }
+        self.secrets = password.forms(user, act_as);
+        self.sign_in(user, act_as, password)
+            .and_then(|()| self.refresh_capabilities())
+            .map_err(|e| e.without(&self.secrets))
     }
 
-    fn sign_in(
-        &mut self,
-        user: &str,
-        act_as: Option<&str>,
-        password: &Secret,
-        sent: &mut String,
-    ) -> Result<()> {
+    fn sign_in(&mut self, user: &str, act_as: Option<&str>, password: &Secret) -> Result<()> {
         let plain = self.caps.contains("AUTH=PLAIN");
         let reply = if plain || act_as.is_some() {
             if !plain {
@@ -530,7 +512,6 @@ impl Connection {
             blob.push(0);
             blob.extend_from_slice(password.expose().as_bytes());
             let encoded = base64::engine::general_purpose::STANDARD.encode(&blob);
-            sent.clone_from(&encoded);
             if self.caps.contains("SASL-IR") {
                 self.run(&format!("AUTHENTICATE PLAIN {encoded}"), None)?
             } else {
@@ -546,7 +527,6 @@ impl Connection {
                     "the user name or password holds a control character".into(),
                 ));
             };
-            sent.clone_from(&p);
             self.run(&format!("LOGIN {u} {p}"), None)?
         };
         if reply.status != Status::Ok {
@@ -559,7 +539,7 @@ impl Connection {
     }
 
     /// One command, one attempt. `continuation` answers a `+` request (SASL without an initial response).
-    pub fn run(&mut self, command: &str, continuation: Option<&str>) -> Result<Reply> {
+    fn run(&mut self, command: &str, continuation: Option<&str>) -> Result<Reply> {
         let tag = format!("c{}", self.next_tag);
         self.next_tag += 1;
         self.counters.commands.fetch_add(1, Ordering::Relaxed);
@@ -633,6 +613,10 @@ impl Connection {
     /// A command that must succeed. A moment's refusal is waited out with growing pauses; a lasting one
     /// ends the run for later; anything else is an error.
     pub fn run_ok(&mut self, command: &str) -> Result<Reply> {
+        self.settle(command).map_err(|e| e.without(&self.secrets))
+    }
+
+    fn settle(&mut self, command: &str) -> Result<Reply> {
         let mut wait = self.opts.retry_base;
         for attempt in 0..=self.opts.retry_attempts {
             let reply = self.run(command, None)?;

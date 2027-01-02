@@ -214,3 +214,29 @@ fn the_command_runs_the_job_and_does_not_pass_on_its_own_credentials() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("import: done; export: done"));
 }
+
+#[test]
+fn what_the_engine_prints_of_the_sign_in_is_masked_in_every_form() {
+    let dir = TempDir::new("echo");
+    // `\0admin%person\0pw` and `admin%person:pw`, as a server would repeat them to the engine.
+    let forms = [
+        "AGFkbWluJXBlcnNvbgB0YXJnZXQtc2VjcmV0LXZhbHVl",
+        "YWRtaW4lcGVyc29uOnRhcmdldC1zZWNyZXQtdmFsdWU=",
+        "dGFyZ2V0LXNlY3JldC12YWx1ZQ==",
+    ];
+    let program = stand_in(
+        &dir,
+        &format!(
+            "case $1 in export) echo 'not welcome: {}' >&2; exit 2;; esac",
+            forms.join(" ")
+        ),
+    );
+    let mut out = Vec::new();
+    let err = engine::run(&job(&dir, &program), &RunOptions::default(), &mut out)
+        .unwrap_err()
+        .to_string();
+    let shown = String::from_utf8(out).unwrap();
+    for text in [&err, &shown] {
+        assert!(text.contains("not welcome: *** *** ***"), "{text}");
+    }
+}

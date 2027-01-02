@@ -24,6 +24,7 @@ mod inventory;
 mod kills;
 #[cfg(unix)]
 mod real;
+mod redact;
 #[cfg(unix)]
 mod repairs;
 mod scale;

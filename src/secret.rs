@@ -5,6 +5,7 @@
 //! and never leave it except to the one connection or child process that needs them.
 
 use crate::error::{Error, Result};
+use base64::Engine as _;
 use serde::{Deserialize, Deserializer};
 use std::fmt;
 use std::path::PathBuf;
@@ -90,6 +91,35 @@ impl Secret {
     pub fn expose(&self) -> &str {
         &self.0
     }
+
+    /// Every text that gives the password away, as one of our sign-ins puts it on the line: plain, escaped as
+    /// in an IMAP quoted string, and in base64, alone, with the user and the one acted as (SASL PLAIN) and
+    /// after `user:` (HTTP Basic). A server may repeat any of them. Longest first, so that blanking them out
+    /// in this order leaves no half of one whose other half was a shorter one.
+    pub fn forms(&self, user: &str, act_as: Option<&str>) -> Vec<String> {
+        let b64 = |text: String| base64::engine::general_purpose::STANDARD.encode(text);
+        let password = &self.0;
+        let mut forms = vec![
+            password.clone(),
+            password.replace('\\', "\\\\").replace('"', "\\\""),
+            b64(password.clone()),
+            b64(format!("\0{user}\0{password}")),
+            b64(format!("{user}:{password}")),
+        ];
+        if let Some(act_as) = act_as {
+            forms.push(b64(format!("{act_as}\0{user}\0{password}")));
+        }
+        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        forms
+    }
+}
+
+/// `text` with each of these forms of a secret blanked out.
+pub fn redact(mut text: String, forms: &[String]) -> String {
+    for form in forms.iter().filter(|f| !f.is_empty()) {
+        text = text.replace(form.as_str(), "<redacted>");
+    }
+    text
 }
 
 impl fmt::Debug for Secret {
@@ -143,6 +173,13 @@ mod tests {
         );
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_form_that_holds_another_is_blanked_out_whole() {
+        // With `\0user\0` before it, six bytes, the base64 of the password is the tail of the SASL PLAIN one.
+        let forms = Secret("pw".into()).forms("user", None);
+        assert_eq!(redact("AHVzZXIAcHc=".into(), &forms), "<redacted>");
     }
 
     #[test]

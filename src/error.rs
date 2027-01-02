@@ -51,9 +51,21 @@ impl Error {
         }
     }
 
+    /// The same error with each of these forms of a secret blanked out.
+    pub fn without(mut self, forms: &[String]) -> Error {
+        let text = self.text();
+        *text = crate::secret::redact(std::mem::take(text), forms);
+        self
+    }
+
     /// The same error with something more to say.
     pub fn and(mut self, more: &str) -> Error {
-        match &mut self {
+        self.text().push_str(more);
+        self
+    }
+
+    fn text(&mut self) -> &mut String {
+        match self {
             Error::Config(t)
             | Error::Io(t)
             | Error::Source(t)
@@ -61,9 +73,8 @@ impl Error {
             | Error::Engine(t)
             | Error::Wall(t)
             | Error::Mismatch(t)
-            | Error::Refused(t) => t.push_str(more),
+            | Error::Refused(t) => t,
         }
-        self
     }
 }
 

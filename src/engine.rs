@@ -381,10 +381,16 @@ pub fn run(job: &Job, opts: &RunOptions, out: &mut dyn Write) -> Result<RunRepor
     // Both secrets are read before anything starts, so a missing one fails now and not after hours.
     let import = import_invocation(job, opts.dry_run)?;
     let export = export_invocation(job, opts.dry_run)?;
-    let secrets: Vec<&str> = [&import, &export]
-        .iter()
-        .filter_map(|i| i.password.as_ref().map(|p| p.expose()))
-        .collect();
+    // The engine signs in with them and may print what a server repeats of that.
+    let mut forms = Vec::new();
+    if let Some(p) = &import.password {
+        let s = &job.source;
+        forms.extend(p.forms(s.user.as_deref().unwrap_or_default(), s.act_as.as_deref()));
+    }
+    if let Some(p) = &export.password {
+        forms.extend(p.forms(&job.target()?.user, None));
+    }
+    let secrets: Vec<&str> = forms.iter().map(String::as_str).collect();
     let mut report = RunReport::default();
     // The engine creates an empty archive file even for a dry run, so what counts is whether one was there before.
     let archive_existed = job.archive()?.path.exists();
