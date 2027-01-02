@@ -861,7 +861,8 @@ fn a_size_that_is_no_number_describes_no_message() {
                 "* 1 FETCH (UID 1 RFC822.SIZE NIL)\r\n\
                  * 2 FETCH (UID 2 RFC822.SIZE many)\r\n\
                  * 3 FETCH (UID 3 RFC822.SIZE)\r\n\
-                 * 4 FETCH (UID 4 RFC822.SIZE 0)\r\n"
+                 * 4 FETCH (UID 4 RFC822.SIZE 0)\r\n\
+                 * 5 FETCH (UID 5 RFC822.SIZE 123 RFC822.SIZE NIL)\r\n"
             } else {
                 ""
             };
@@ -872,7 +873,7 @@ fn a_size_that_is_no_number_describes_no_message() {
     });
     let mut conn = Connection::connect(&url, quick()).unwrap();
     let told: Vec<u64> = conn
-        .uid_identities("1:4")
+        .uid_identities("1:5")
         .unwrap()
         .iter()
         .map(|m| m.uid)

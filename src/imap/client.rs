@@ -358,6 +358,8 @@ pub struct Selected {
 pub struct Msg {
     pub uid: u64,
     pub size: u64,
+    /// How often `RFC822.SIZE` was said, and whether every time was a number: see [`Msg::sized`].
+    sizes: (u32, bool),
     pub flags: Vec<String>,
     pub internal_date: Option<String>,
     pub message_id: Option<String>,
@@ -377,7 +379,13 @@ impl Msg {
     /// Whether the server describes the message itself here, and does not only tell new flags of it, which it
     /// may do unasked in any answer.
     pub fn described(&self) -> bool {
-        self.size > 0 || self.internal_date.is_some()
+        // one whose size is garbled is not described: it is asked for again
+        (self.sizes.0 == 0 || self.sized()) && (self.size > 0 || self.internal_date.is_some())
+    }
+
+    /// The server said a size, once, and it is a number.
+    pub fn sized(&self) -> bool {
+        self.sizes == (1, true)
     }
 
     pub fn seen(&self) -> bool {
@@ -961,19 +969,11 @@ impl Connection {
             .iter()
             .filter(|d| d.len() == 3 && d[1].is_atom("FETCH"))
             .filter_map(|d| d[2].list())
+            .map(parse_fetch)
             // Told by a size being said, not by which: a message can have no bytes, and no date was asked for
             // here. Dropped, it would count as gone and a whole unchanged portion would be refused. One that is
-            // no number is not said: read as 0 it would match a message of no bytes.
-            .filter(|items| {
-                items.chunks(2).any(|p| {
-                    matches!(p, [key, value] if key
-                        .atom()
-                        .is_some_and(|k| k.eq_ignore_ascii_case("RFC822.SIZE"))
-                        && value.number().is_some())
-                })
-            })
-            .map(parse_fetch)
-            .filter(|m| m.uid > 0)
+            // garbled is not said: read as 0 it would match a message of no bytes.
+            .filter(|m| m.uid > 0 && m.sized())
             .collect())
     }
 
@@ -994,7 +994,13 @@ fn parse_fetch(items: &[Value]) -> Msg {
         let upper = key.to_ascii_uppercase();
         match upper.as_str() {
             "UID" => msg.uid = value.number().unwrap_or(0),
-            "RFC822.SIZE" => msg.size = value.number().unwrap_or(0),
+            "RFC822.SIZE" => {
+                msg.sizes = (
+                    msg.sizes.0 + 1,
+                    value.number().is_some() && (msg.sizes.0 == 0 || msg.sizes.1),
+                );
+                msg.size = value.number().unwrap_or(0);
+            }
             "FLAGS" => {
                 msg.flags = value
                     .list()
@@ -1019,6 +1025,9 @@ fn parse_fetch(items: &[Value]) -> Msg {
             }
             _ => {}
         }
+    }
+    if !msg.sized() {
+        msg.size = 0;
     }
     msg
 }
@@ -1181,5 +1190,33 @@ mod uid_set_tests {
         assert_eq!(uid_set(&[]), "");
         assert_eq!(uid_set(&[7]), "7");
         assert_eq!(uid_set(&[1, 2, 3, 7, 9, 10]), "1:3,7,9:10");
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    /// A size that is said twice, or is no number, is not known: taking the last word for it reads as 0, and a
+    /// receipt entry of no bytes would match.
+    #[test]
+    fn a_size_counts_only_when_it_is_said_once_and_is_a_number() {
+        let said = |values: &[&str]| {
+            let mut items = vec![Value::Atom("UID".into()), Value::Atom("7".into())];
+            for v in values {
+                items.push(Value::Atom("RFC822.SIZE".into()));
+                items.push(match *v {
+                    "NIL" => Value::Nil,
+                    v => Value::Atom(v.into()),
+                });
+            }
+            let msg = parse_fetch(&items);
+            (msg.size, msg.sized(), msg.described())
+        };
+        assert_eq!(said(&["123"]), (123, true, true));
+        assert_eq!(said(&["0"]), (0, true, false));
+        for bad in [&["123", "NIL"][..], &["123", "123"], &["NIL"], &["many"]] {
+            assert_eq!(said(bad), (0, false, false), "{bad:?}");
+        }
     }
 }
