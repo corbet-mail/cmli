@@ -30,7 +30,7 @@ mod verify;
 use carry::carry;
 pub use plan::{AccountPlan, Plan, plan};
 use plan::{largest_taken, plan_for, wanted_of};
-use resume::{Earlier, missing, resume, snapshot, tidy};
+use resume::{Earlier, find_again, missing, resume, snapshot, tidy};
 use target::{Target, folders, target_key};
 use transfer::transfer;
 pub use verify::{Proof, verify};
@@ -104,25 +104,9 @@ CREATE TABLE IF NOT EXISTS wrong_sent(
 CREATE TABLE IF NOT EXISTS before(account TEXT NOT NULL, blob TEXT NOT NULL, PRIMARY KEY(account, blob));
 ";
 
-/// Makes the tables, and gives those of an earlier version what they lack.
+/// Makes the tables.
 pub fn prepare(db: &rusqlite::Connection) -> Result<()> {
-    db.execute_batch(SCHEMA).map_err(sql)?;
-    for column in ["gm", "why", "crlf"] {
-        let there: bool = db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('arrived') WHERE name = ?1)",
-                [column],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
-        if !there {
-            db.execute_batch(&format!(
-                "ALTER TABLE arrived ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
-            ))
-            .map_err(sql)?;
-        }
-    }
-    Ok(())
+    db.execute_batch(SCHEMA).map_err(sql)
 }
 
 /// What names a message at the source: folder, `UIDVALIDITY` and uid. Inventory ids are reused.
@@ -407,6 +391,16 @@ pub fn run(
         listed,
     };
     summary.flags_carried = carry(store, &t, work)?;
+    // Until one run without a limit has finished: what the older inventory had on record is looked for first.
+    let remade = job
+        .inventory
+        .path
+        .as_deref()
+        .is_some_and(crate::inventory::has_older_beside)
+        && store.meta("found")?.is_none();
+    if remade {
+        summary.adopted += find_again(store, job, &t, work, source.clone())?;
+    }
     let finished = handled(store)?;
     let mut todo: Vec<&Item> = work
         .messages
@@ -478,35 +472,15 @@ pub fn run(
     check(store, &t, work, &todo, summary)?;
     summary.kept = tidy(store, &t)?;
     summary.short = short(store, work)?;
+    if remade && limit.is_none() {
+        store.set_meta("found", "1")?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_ledger_of_an_earlier_version_is_taken_over() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch(
-            "CREATE TABLE arrived(folder TEXT NOT NULL, uidvalidity INTEGER NOT NULL, uid INTEGER NOT NULL,
-               state TEXT NOT NULL, sha256 TEXT NOT NULL DEFAULT '', account TEXT NOT NULL DEFAULT '',
-               target TEXT NOT NULL DEFAULT '', mailbox TEXT NOT NULL DEFAULT '', since TEXT NOT NULL DEFAULT '',
-               email TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, blob TEXT NOT NULL DEFAULT '',
-               flags TEXT NOT NULL DEFAULT '', received INTEGER NOT NULL DEFAULT 0,
-               PRIMARY KEY(folder, uidvalidity, uid));
-             INSERT INTO arrived(folder, uidvalidity, uid, state, sha256) VALUES('INBOX', 1, 2, 'done', 'x');",
-        )
-        .unwrap();
-        prepare(&db).unwrap();
-        prepare(&db).unwrap();
-        let row: (String, String, String) = db
-            .query_row("SELECT state, gm, why FROM arrived", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .unwrap();
-        assert_eq!(row, ("done".into(), String::new(), String::new()));
-    }
 
     #[test]
     fn only_five_keywords_are_carried_and_dates_are_written_in_utc() {

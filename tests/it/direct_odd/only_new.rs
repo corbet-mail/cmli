@@ -356,6 +356,69 @@ fn one_the_table_now_sends_to_another_account_is_checked_where_it_lies() {
     c.must("verify after the move", "verify", 0, 3, 0, Some(3));
 }
 
+/// An older form is never read: what it says of the mail may be wrong. `run` keeps it beside a new one and
+/// takes what lies at the target for what was imported, so nothing is there twice.
+#[test]
+fn an_inventory_of_an_older_form_is_refused_and_made_anew_beside_the_old_one() {
+    let Some(t) =
+        given("an_inventory_of_an_older_form_is_refused_and_made_anew_beside_the_old_one")
+    else {
+        return;
+    };
+    let c = six(&t);
+    c.must("first", "run", 0, 6, 0, None);
+    c.must("verify", "verify", 0, 6, 0, Some(6));
+    older_form(&c);
+    for command in ["verify", "empty --mode trash"] {
+        let (code, said) = c.cmli(command);
+        assert!(
+            code == 1 && said.contains("older form"),
+            "{command}: {code} {said}"
+        );
+    }
+    let kept = c.dir.path().join("inventory.sqlite.form1");
+    assert!(!kept.exists());
+    c.says("run", &["6 found at the target"]);
+    assert_eq!(c.count(), (6, 0), "nothing was imported again");
+    assert!(kept.exists());
+    c.must("verify the new one", "verify", 0, 6, 0, Some(6));
+}
+
+/// What `empty` took by an older form cannot be had from the target.
+#[test]
+fn an_older_inventory_by_which_empty_took_mail_is_refused_outright() {
+    let Some(t) = given("an_older_inventory_by_which_empty_took_mail_is_refused_outright") else {
+        return;
+    };
+    let c = six(&t);
+    c.must("first", "run", 0, 6, 0, None);
+    c.must("verify", "verify", 0, 6, 0, Some(6));
+    let (_, plan) = c.cmli("empty --mode delete");
+    let phrase = plan.split("--confirm \"").nth(1).unwrap();
+    let phrase = phrase.split('"').next().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cmli"))
+        .args(["empty", "--mode", "delete", "--confirm", phrase, "--job"])
+        .arg(&c.job)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    older_form(&c);
+    for command in ["run", "verify", "empty --mode trash"] {
+        let (code, said) = c.cmli(command);
+        assert!(
+            code == 1 && said.contains("not made anew"),
+            "{command}: {code} {said}"
+        );
+    }
+    assert!(!c.dir.path().join("inventory.sqlite.form1").exists());
+}
+
+/// As a tool before this one left it.
+fn older_form(c: &Case) {
+    let db = rusqlite::Connection::open(c.dir.path().join("inventory.sqlite")).unwrap();
+    db.execute_batch("PRAGMA user_version = 1").unwrap();
+}
+
 /// `place` moved the copy into an account that no message the source lists needs any more.
 #[test]
 fn a_copy_moved_to_an_account_no_listed_message_needs_is_still_found() {

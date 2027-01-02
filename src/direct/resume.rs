@@ -7,12 +7,14 @@
 //! An arrived message is found by its content, copies are counted, and each arrived email stands for one
 //! source message only. What was brought once is not brought again, whatever became of it at the target.
 
-use super::target::{Held, Target, digests, every_email, held, target};
+use super::target::{Held, Target, digests, every_email, held, target, target_key};
 use super::transfer::Message;
 use super::{Key, LONGEST_WAIT, key, sql, utc};
 use crate::error::{Error, Result};
+use crate::imap::{Connection, Options};
 use crate::inventory::Store;
-use crate::sorting::Item;
+use crate::job::Job;
+use crate::sorting::{Item, Work};
 use cmll::{AccountId, Set, Value, mail};
 use rusqlite::{OptionalExtension as _, params};
 use serde_json::Map;
@@ -45,6 +47,151 @@ impl Open {
         let size = h.size == self.size || self.crlf.starts_with(&format!("{}:", h.size));
         size && h.received == utc(self.received)
     }
+}
+
+/// A source message as it was read to look for it at the target.
+struct Sought<'a> {
+    item: &'a Item,
+    sha: String,
+    size: u64,
+    /// `size:SHA-256` with its line ends rewritten.
+    crlf: String,
+}
+
+/// An older inventory lies beside this one: what it recorded is at the target and not on record here. Each
+/// message not on record is read, and a copy of these bytes and this arrival date that stands for no message
+/// yet is taken for it, in its own account first. What was deleted or changed at the target since cannot be told
+/// from what never arrived: it is brought again.
+pub(super) fn find_again(
+    store: &mut Store,
+    job: &Job,
+    t: &Target,
+    work: &Work,
+    opts: Options,
+) -> Result<u64> {
+    let recorded = super::keys(store, "true")?;
+    let taken: HashSet<(String, String)> = {
+        let mut st = store
+            .db()
+            .prepare("SELECT account, blob FROM arrived")
+            .map_err(sql)?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(sql)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(sql)?
+    };
+    let mut there: Vec<(usize, Held, String)> = Vec::new();
+    for (i, a) in t.accounts.iter().enumerate() {
+        let all = held(&t.client, a, &every_email(&t.client, a)?)?;
+        let blobs: Vec<String> = all.iter().map(|h| h.blob.clone()).collect();
+        let shas = digests(&t.client, a, &blobs)?;
+        for h in all {
+            if let Some(sha) = shas.get(&h.blob)
+                && !taken.contains(&(t.names[i].clone(), h.blob.clone()))
+            {
+                there.push((i, h, sha.clone()));
+            }
+        }
+    }
+
+    let mut wanted: Vec<&Item> = work
+        .messages
+        .iter()
+        .filter(|i| i.received.is_some() && !recorded.contains(&key(i)))
+        .collect();
+    wanted.sort_by(|a, b| (&a.folder, a.uid).cmp(&(&b.folder, b.uid)));
+    let s = &job.source;
+    let password = s
+        .password
+        .as_ref()
+        .ok_or_else(|| Error::Config("source.password is required".into()))?
+        .resolve()?;
+    let mut conn = Connection::connect(s.url.as_deref().unwrap_or_default(), opts)?;
+    conn.login(
+        s.user.as_deref().unwrap_or_default(),
+        s.act_as.as_deref(),
+        &password,
+    )?;
+    let mut sought: Vec<Sought> = Vec::new();
+    for folder in wanted.chunk_by(|a, b| a.folder == b.folder) {
+        // a folder renumbered since the survey is left to the transfer, which stops on it
+        if conn.examine(&folder[0].folder)?.uidvalidity != folder[0].uidvalidity {
+            continue;
+        }
+        let items: HashMap<u64, &Item> = folder.iter().map(|i| (i.uid, *i)).collect();
+        let sizes: Vec<(u64, u64)> = folder.iter().map(|i| (i.uid, i.size)).collect();
+        conn.bodies_of(&sizes, &mut |m| {
+            if let (Some(raw), Some(item)) = (m.body, items.get(&m.uid)) {
+                sought.push(Sought {
+                    item,
+                    sha: crate::stage::sha256(&raw),
+                    size: raw.len() as u64,
+                    crlf: crate::lines::rewritten(&raw)
+                        .map_or_else(String::new, |(n, sha)| format!("{n}:{}", super::hex(&sha))),
+                });
+            }
+            Ok(())
+        })?;
+    }
+    conn.logout();
+
+    let mut used = vec![false; there.len()];
+    let mut found = vec![false; sought.len()];
+    let mut n = 0;
+    // The very bytes for all of them first, then the form a server that rewrites line ends holds.
+    for rewritten in [false, true] {
+        for (s, done) in sought.iter().zip(&mut found) {
+            let sha = if rewritten {
+                s.crlf.split_once(':').map(|c| c.1)
+            } else {
+                Some(s.sha.as_str())
+            };
+            let received = utc(s.item.received.unwrap_or(0));
+            let at = (0..there.len())
+                .filter(|&i| !used[i] && Some(there[i].2.as_str()) == sha)
+                .filter(|&i| there[i].1.received == received)
+                .min_by_key(|&i| there[i].0 != s.item.account);
+            let Some(at) = at.filter(|_| !*done) else {
+                continue;
+            };
+            (used[at], *done) = (true, true);
+            n += 1;
+            let (account, h, _) = &there[at];
+            let (state, why) = if rewritten {
+                ("bad", crate::lines::REASON)
+            } else {
+                ("done", "")
+            };
+            store
+                .db()
+                .execute(
+                    "INSERT OR IGNORE INTO arrived(folder, uidvalidity, uid, state, sha256, account, target, mailbox,
+                                                   email, size, blob, flags, received, gm, why, crlf)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                            COALESCE((SELECT gm_msgid FROM messages WHERE id = ?14), ''), ?15, ?16)",
+                    params![
+                        s.item.folder,
+                        s.item.uidvalidity as i64,
+                        s.item.uid as i64,
+                        state,
+                        s.sha,
+                        t.names[*account],
+                        target_key(work, s.item)?,
+                        h.mailboxes.iter().next().map_or("", String::as_str),
+                        h.email,
+                        s.size as i64,
+                        h.blob,
+                        super::carried(&s.item.flags),
+                        s.item.received.unwrap_or(0),
+                        s.item.message,
+                        why,
+                        s.crlf,
+                    ],
+                )
+                .map_err(sql)?;
+        }
+    }
+    Ok(n)
 }
 
 /// Adopts what arrived of the open rows and forgets the rest, which is then imported again.

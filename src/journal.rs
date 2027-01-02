@@ -93,6 +93,41 @@ pub(crate) fn marked(db: &rusqlite::Connection) -> Result<bool> {
     .map_err(|e| Error::Io(format!("the inventory: {e}")))
 }
 
+/// The job's inventory, when an older form of this tool wrote it. One by which `empty` has taken mail is refused
+/// outright: what it knew of that mail cannot be had from the target.
+pub(crate) fn older_inventory(job: &Job) -> Result<Option<PathBuf>> {
+    let Some(path) = &job.inventory.path else {
+        return Ok(None);
+    };
+    if crate::inventory::older_form(path)?.is_none() {
+        return Ok(None);
+    }
+    if job.sorting.is_some() {
+        let db = rusqlite::Connection::open(path)
+            .map_err(|e| Error::Io(format!("the inventory: {e}")))?;
+        if marked(&db)? || job.receipt_path().is_ok() && !records(job)?.is_empty() {
+            return Err(Error::Refused(format!(
+                "the inventory at {} was written by an older form of this tool, and empty has taken mail \
+                 since: it is not made anew, and nothing is done with it",
+                path.display()
+            )));
+        }
+    }
+    Ok(Some(path.clone()))
+}
+
+/// What a command that only reads says of an inventory of an older form.
+pub(crate) fn refuse_older_inventory(job: &Job) -> Result<()> {
+    match older_inventory(job)? {
+        None => Ok(()),
+        Some(path) => Err(Error::Refused(format!(
+            "the inventory at {} was written by an older form of this tool: `cmli run` keeps it beside a new \
+             one and takes what lies at the target for what was imported",
+            path.display()
+        ))),
+    }
+}
+
 /// Every message `empty` ever announced or took from this job's source, once each. `verify` asks the target
 /// for all of them, whatever the inventory knows. No journal gives an empty list.
 pub fn records(job: &Job) -> Result<Vec<Record>> {

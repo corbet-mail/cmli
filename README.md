@@ -345,12 +345,11 @@ complete to its end. A message, and one attachment of a `.pst` file, is held in 
 The survey reads, for every message, the size, the flags, the date the mail arrived and a fixed set of header
 lines: `Message-ID`, `In-Reply-To`, `Date`, `From`, `To`, `Cc`, `Bcc`, `Delivered-To`, `X-Original-To`,
 `Envelope-To`, `List-Id`, `List-Unsubscribe`, `Precedence`, `Auto-Submitted` and `Subject`. Gmail adds its conversation id
-and its labels. The body of a message is never asked for. Over IMAP the headers are fetched with `BODY.PEEK`,
+and its labels. A survey never asks for the body of a message. Over IMAP the headers are fetched with `BODY.PEEK`,
 in chunks of 500 messages, one connection, and every chunk is stored before the next is asked for.
 
 The subject is kept decoded (RFC 2047 encoded words, folded lines joined), at most 500 characters. Subjects are
-private: they stay in the inventory and never appear in a log, a report or an error text. An inventory made before
-subjects were kept is read over once by the next survey; until then a table that uses `subject` is refused.
+private: they stay in the inventory and never appear in a log, a report or an error text.
 
 What is stored is the sender, the recipients with their plus parts split off, their display names, the
 subjects, the dates, the sizes, the labels, whether the message names a list, an unsubscribe link, bulk mailing or an automatic sender, and the
@@ -364,6 +363,12 @@ The file holds the addresses of the owner's correspondents: it is private data a
   for again, since they change at the source; a server that numbers its changes (CONDSTORE) is asked for
   the changed ones only. Gmail's are read whole, with its labels.
 * An inventory file belongs to one source. A job that names another account or tree is refused.
+* The file has a form, and one written by an older form of this tool is never read: what it says of mail that
+  arrived or left may be wrong. `survey` and `run` keep it beside the new one (`.form1`) and make a new one;
+  `verify` and `empty` refuse it until then. The next `run` of a sorted job first reads every message it has no
+  record of and takes a copy at the target with the same bytes and arrival date for it, so nothing is there
+  twice. What was deleted or changed at the target since cannot be told from what never arrived, and is brought
+  again. Where `empty` has already taken mail by an older inventory, nothing is done with it at all.
 * `report --job job.toml` (or `report --store file`) prints the tables from the file alone; `--top N` sets
   the length of the top tables (200 by default) and `--json` prints the same as data.
 * The survey prints what the run cost the source: bytes read, commands sent, seconds.

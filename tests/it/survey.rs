@@ -639,3 +639,35 @@ fn gmail_without_all_mail_is_refused_and_hidden_spam_and_trash_are_named() {
         assert!(s.notes.iter().any(|n| n.contains(&line)), "{:?}", s.notes);
     }
 }
+
+/// What the folder lists and does not describe was there all the same: a message seen beside another is not
+/// that one moved.
+#[test]
+fn a_message_that_is_listed_and_not_described_is_noted_as_seen() {
+    let dir = TempDir::new("undescribed");
+    let raw = |id: &str| message(id, id, "body");
+    let fake = Fake::start(State {
+        user: "user".into(),
+        password: "pw".into(),
+        fetch_never: Some(2),
+        folders: vec![folder(
+            "INBOX",
+            &[],
+            vec![msg(1, &[], raw("a@x")), msg(2, &[], raw("b@x"))],
+        )],
+        ..State::default()
+    });
+    let path = dir.path().join("inventory.sqlite");
+    let mut job = imap_job(&dir, &fake.url(), "", "");
+    job.inventory.path = Some(path.clone());
+    survey::run_with(&job, quick()).unwrap_err();
+    let seen: Vec<i64> = rusqlite::Connection::open(&path)
+        .unwrap()
+        .prepare("SELECT uid FROM sighted ORDER BY uid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(seen, [1, 2]);
+}

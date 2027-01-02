@@ -15,9 +15,11 @@ use crate::error::{Error, Result};
 use crate::headers;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: i64 = 1;
+/// The form of the file. One written by an older form is never read: what it says of mail that arrived or
+/// left may be wrong, and it is set aside and made anew.
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(
@@ -351,6 +353,57 @@ pub struct FolderState {
 /// sent to the target and moved there, and a row lost would file a message twice.
 const DURABLE: &str = "PRAGMA synchronous = FULL; PRAGMA foreign_keys = OFF;";
 
+/// The form of the file at `path`, when it is older than the one written here.
+pub(crate) fn older_form(path: &Path) -> Result<Option<i64>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let db = Connection::open(path).map_err(sql)?;
+    let version: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(sql)?;
+    Ok((1..SCHEMA_VERSION).contains(&version).then_some(version))
+}
+
+/// Where a file of an older form is kept.
+fn kept_as(path: &Path, version: i64) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".form{version}"));
+    name.into()
+}
+
+/// Whether the file at `path` was made anew beside an older one.
+pub(crate) fn has_older_beside(path: &Path) -> bool {
+    (1..SCHEMA_VERSION).any(|v| kept_as(path, v).exists())
+}
+
+/// Keeps a file of an older form beside the place of the new one.
+pub(crate) fn set_aside(path: &Path) -> Result<()> {
+    let Some(version) = older_form(path)? else {
+        return Ok(());
+    };
+    let kept = kept_as(path, version);
+    if kept.exists() {
+        return Err(Error::Refused(format!(
+            "{} is there already: move it away",
+            kept.display()
+        )));
+    }
+    let db = Connection::open(path).map_err(sql)?;
+    // what lies in the write-ahead log goes into the file, or it would be left behind
+    let mode: String = db
+        .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+        .map_err(sql)?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(Error::Refused(
+            "the inventory is in use by another program".into(),
+        ));
+    }
+    drop(db);
+    std::fs::rename(path, kept)?;
+    Ok(())
+}
+
 pub struct Store {
     db: Connection,
     in_memory: bool,
@@ -627,7 +680,20 @@ impl Store {
         for id in gone {
             self.forget(id)?;
         }
-        Ok(())
+        // also what is listed and was not described: it is there, beside the others
+        self.db
+            .execute_batch("CREATE TEMP TABLE IF NOT EXISTS listed(folder INTEGER, uid INTEGER)")
+            .map_err(sql)?;
+        let tx = self.db.transaction().map_err(sql)?;
+        {
+            let mut add = tx
+                .prepare("INSERT INTO listed(folder, uid) VALUES(?1, ?2)")
+                .map_err(sql)?;
+            for uid in present {
+                add.execute(params![folder, *uid as i64]).map_err(sql)?;
+            }
+        }
+        tx.commit().map_err(sql)
     }
 
     /// Notes up to which change number the folder's flags are now read.
@@ -849,7 +915,8 @@ impl Store {
         tx.commit().map_err(sql)
     }
 
-    /// Writes down, at the end of a survey, that it saw every message held now at its place.
+    /// Writes down, at the end of a survey, that it saw every message held now at its place, and every uid a
+    /// folder listed.
     pub fn sight(&self) -> Result<()> {
         let survey = self
             .meta("surveys")?
@@ -857,10 +924,17 @@ impl Store {
             .unwrap_or(0)
             + 1;
         self.db
+            .execute_batch("CREATE TEMP TABLE IF NOT EXISTS listed(folder INTEGER, uid INTEGER)")
+            .map_err(sql)?;
+        // (`WHERE true` is what lets SQLite read the `ON CONFLICT` after a `SELECT`)
+        self.db
             .execute(
                 "INSERT INTO sighted(folder, uidvalidity, uid, first, last)
-                 SELECT f.name, f.uidvalidity, m.uid, ?1, ?1 FROM messages m JOIN folders f ON f.id = m.folder
-                 WHERE m.id NOT IN (SELECT message FROM absent)
+                 SELECT name, uidvalidity, uid, ?1, ?1 FROM (
+                     SELECT f.name, f.uidvalidity, m.uid FROM messages m JOIN folders f ON f.id = m.folder
+                     WHERE m.id NOT IN (SELECT message FROM absent)
+                     UNION SELECT f.name, f.uidvalidity, l.uid FROM listed l JOIN folders f ON f.id = l.folder)
+                 WHERE true
                  ON CONFLICT(folder, uidvalidity, uid) DO UPDATE SET last = ?1",
                 [survey],
             )

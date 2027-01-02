@@ -147,6 +147,9 @@ fn load_receipt(job: &Job, now: u64) -> Result<Receipt> {
     let target = job.target()?;
     // A damaged or foreign journal stops everything.
     Journal::of(job)?.known()?;
+    if job.sorting.is_some() {
+        crate::journal::refuse_older_inventory(job)?;
+    }
     let r = Receipt::read(&job.receipt_path()?)?;
     if r.source != Place::source(&job.source)
         || r.target.url != target.url

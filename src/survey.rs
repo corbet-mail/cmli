@@ -150,6 +150,9 @@ pub fn run_with(job: &Job, opts: imap::Options) -> Result<Survey> {
 /// The same, but a folder the source did not deliver whole is no error here: the survey says it in
 /// `undelivered`, and the caller must end with [`Survey::whole`].
 pub(crate) fn run_kept(job: &Job, opts: imap::Options) -> Result<Survey> {
+    if let Some(path) = crate::journal::older_inventory(job)? {
+        crate::inventory::set_aside(&path)?;
+    }
     let mut store = Store::open(job.inventory.path.as_deref(), &identity(&job.source))?;
     let (mut survey, visited) = match job.source.kind {
         SourceKind::Imap => survey_imap(&job.source, &mut store, opts)?,

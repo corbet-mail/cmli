@@ -169,7 +169,7 @@ fn render(p: &Plan) -> String {
 fn report(r: &Summary) -> String {
     use std::fmt::Write;
     let mut s = format!(
-        "arrived: {} ({} in this run, {} found from an interrupted one)\n",
+        "arrived: {} ({} in this run, {} found at the target already)\n",
         r.arrived, r.imported, r.adopted
     );
     for (n, label) in [
@@ -314,6 +314,7 @@ fn check(job: &Job, opts: Options) -> Result<Report> {
     let path = job.receipt_path()?;
     // An older receipt does not outlive a check that does not succeed.
     Receipt::discard(&path)?;
+    crate::journal::refuse_older_inventory(job)?;
     // taken before anything is read: what is edited while verify runs must not count as checked
     let fingerprint = job.fingerprint()?;
     let (store, _, work, _, _) = sorted(job, opts, false)?;
