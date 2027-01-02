@@ -558,10 +558,15 @@ computes it: JMAP Blob Management, RFC 9404; no message is downloaded).
 
 A source message counts as proven when
 
-* the archive holds a copy for exactly that folder, UIDVALIDITY and UID, with the same size and the same
-  Message-ID as the source listing, and
+* the archive holds a copy for exactly that folder, UIDVALIDITY and UID, with the size, the Message-ID and
+  the bytes the source gives now (every message is read from the source again), and
 * the target holds a message with the archived copy's SHA-256, in as many copies as the busiest single
   mailbox needs (two identical messages in one folder need two at the target).
+
+One copy at the target proves one source message. Where the target holds one email for two identical messages
+in two folders, one of the two is proven; the other is counted on a line of its own, is not in the receipt and
+stays at the source. A copy that proved a message `empty` has since taken stays that message's: one that is
+missing now stops the receipt.
 
 A copy that lies in the target's trash or junk, or below them, proves nothing, since it goes by itself. A
 message that the source itself holds in trash or junk is then counted and left out of the receipt; any other
@@ -578,9 +583,8 @@ an IMAP source gets a receipt: the proven UIDs of each folder with their sizes, 
 ids (`X-GM-MSGID`). A Takeout or Maildir source
 is verified by Message-ID and count and gets no receipt, because it is never emptied.
 
-Not covered: the bytes of the source messages are not downloaded a second time, so the link between source
-and archive rests on size, Message-ID and the engine's own read. `target.tls_pin` is for the engine only;
-verification needs a target with an ordinary certificate.
+`verify` reads every message of an IMAP source once more, which counts against a provider's daily limit.
+`target.tls_pin` is for the engine only; verification needs a target with an ordinary certificate.
 
 ### After a sorted run
 

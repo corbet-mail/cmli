@@ -11,6 +11,7 @@ use base64::Engine as _;
 use cmli::engine::{self, RunOptions};
 use cmli::imap::Options;
 use cmli::job::Job;
+use cmli::journal::{Journal, Record, State as Step};
 use cmli::receipt::Receipt;
 use cmli::verify;
 use rusqlite::{Connection, params};
@@ -320,6 +321,13 @@ fn a_mail_without_message_id_is_compared_by_its_content() {
         ("", plain("", "ours"), 1, true),
         ("", plain("", "else"), 0, true),
         (nothing, plain(nothing, "else"), 0, true),
+        // the same Message-ID and size, and another body
+        (
+            "Message-ID: <m@example.org>\r\n",
+            plain("Message-ID: <m@example.org>\r\n", "else"),
+            0,
+            true,
+        ),
         // brought only when asked for by its uid
         (nothing, plain("Message-ID: <<>>\r\n", "el"), 0, false),
     ] {
@@ -343,4 +351,77 @@ fn a_mail_without_message_id_is_compared_by_its_content() {
         assert_eq!(report.verified, proven, "{:?}", report.problems);
         assert_eq!(report.differs_from_archive, 1 - proven);
     }
+}
+
+/// INBOX holds `at_source` of two messages that are the same byte for byte, the archive both, the target
+/// `at_target` emails of them.
+fn twins(at_source: &[u64], at_target: usize) -> (Case, Job) {
+    let mut c = case();
+    c.messages = vec![message("t@x", "t", "body"); 2];
+    c.fake.state.lock().unwrap().folders[0].messages = at_source
+        .iter()
+        .map(|uid| msg(*uid, &[], c.messages[0].clone()))
+        .collect();
+    archive(&c.dir.path().join("archive.sqlite"), &c.messages);
+    let target = jmap(100_000, c.messages[..at_target].to_vec());
+    let job = job(&c, &target, None, "true");
+    (c, job)
+}
+
+/// `empty` took uid 1: the copy that proved it is still its own.
+fn took_the_first(c: &Case, job: &Job) {
+    let record = Record {
+        gm: None,
+        folder: "INBOX".into(),
+        uidvalidity: 1000,
+        uid: 1,
+        sha256: Sha256::digest(&c.messages[0])
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        size: c.messages[0].len() as u64,
+        server: job.target().unwrap().url.clone(),
+        account: "person".into(),
+    };
+    let journal = Journal::of(job).unwrap();
+    journal.record(Step::Moved, &[record]).unwrap();
+}
+
+fn checked(job: &Job) -> verify::Report {
+    let opts = Options {
+        allow_cleartext: true,
+        retry_base: Duration::from_millis(1),
+        ..Options::default()
+    };
+    verify::run(job, opts).unwrap()
+}
+
+#[test]
+fn each_of_two_identical_messages_is_proven_by_a_copy_of_its_own() {
+    let (_c, job) = twins(&[1, 2], 2);
+    assert!(checked(&job).ok());
+    let receipt = Receipt::read(&job.receipt_path().unwrap()).unwrap();
+    let copies = &receipt.folders[0].arrived;
+    assert_ne!(copies[&1].blob, copies[&2].blob);
+}
+
+#[test]
+fn the_copy_of_a_message_that_empty_took_proves_no_other() {
+    let (c, job) = twins(&[2], 1);
+    took_the_first(&c, &job);
+    let report = checked(&job);
+    assert!(report.ok(), "{report:?}");
+    assert_eq!((report.verified, report.excepted), (0, 1));
+    assert!(verify::render(&report).contains("1: the copy at the target of these bytes"));
+    let receipt = Receipt::read(&job.receipt_path().unwrap()).unwrap();
+    assert!(receipt.folders.is_empty(), "{:?}", receipt.folders);
+}
+
+#[test]
+fn a_message_that_empty_took_and_the_target_no_longer_holds_stops_the_receipt() {
+    let (c, job) = twins(&[], 0);
+    took_the_first(&c, &job);
+    let report = checked(&job);
+    assert!(!report.ok() && report.lost == 1, "{report:?}");
+    assert!(!job.receipt_path().unwrap().exists());
 }

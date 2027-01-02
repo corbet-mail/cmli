@@ -932,6 +932,27 @@ impl Connection {
         Ok(())
     }
 
+    /// [`Connection::bodies`] of many messages, each `(uid, size)`, in portions of a bounded number of bytes: a
+    /// whole answer is held in memory.
+    pub fn bodies_of(
+        &mut self,
+        wanted: &[(u64, u64)],
+        each: &mut dyn FnMut(Msg) -> Result<()>,
+    ) -> Result<()> {
+        let mut rest = wanted;
+        while !rest.is_empty() {
+            let (mut n, mut bytes) = (0, 0);
+            while n < rest.len().min(100) && (n == 0 || bytes + rest[n].1 <= 16 << 20) {
+                bytes += rest[n].1;
+                n += 1;
+            }
+            let uids: Vec<u64> = rest[..n].iter().map(|w| w.0).collect();
+            self.bodies(&uid_set(&uids), each)?;
+            rest = &rest[n..];
+        }
+        Ok(())
+    }
+
     /// Marks messages `\Deleted` by uid. Only the uids given are touched.
     pub fn uid_store_deleted(&mut self, uids: &str) -> Result<()> {
         self.run_ok(&format!("UID STORE {uids} +FLAGS.SILENT (\\Deleted)"))

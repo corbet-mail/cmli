@@ -93,8 +93,6 @@ pub struct Plan {
 
 const DEFAULT_MAX_AGE_HOURS: u64 = 24;
 const CHUNK: usize = 500;
-/// Bodies are asked for in portions of at most this many bytes: a whole answer is held in memory.
-const BODY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The messages that stay although they were next, by folder.
 type Stayed = BTreeMap<String, Vec<u64>>;
@@ -423,24 +421,15 @@ fn same_messages(conn: &mut Connection, f: &FolderPlan, uids: &[u64], plan: &Pla
 fn proven_bytes(conn: &mut Connection, wanted: &[(u64, u64, &str)]) -> Result<Vec<u64>> {
     let sha: HashMap<u64, &str> = wanted.iter().map(|(uid, _, sha)| (*uid, *sha)).collect();
     let mut same = HashSet::new();
-    let mut start = 0;
-    while start < wanted.len() {
-        let (mut end, mut bytes) = (start, 0);
-        while end < wanted.len() && (end == start || bytes + wanted[end].1 <= BODY_BYTES) {
-            bytes += wanted[end].1;
-            end += 1;
+    let asked: Vec<(u64, u64)> = wanted.iter().map(|w| (w.0, w.1)).collect();
+    conn.bodies_of(&asked, &mut |m| {
+        if let (Some(raw), Some(sha)) = (m.body, sha.get(&m.uid))
+            && crate::stage::sha256(&raw) == *sha
+        {
+            same.insert(m.uid);
         }
-        let uids: Vec<u64> = wanted[start..end].iter().map(|w| w.0).collect();
-        conn.bodies(&uid_set(&uids), &mut |m| {
-            if let (Some(raw), Some(sha)) = (m.body, sha.get(&m.uid))
-                && crate::stage::sha256(&raw) == *sha
-            {
-                same.insert(m.uid);
-            }
-            Ok(())
-        })?;
-        start = end;
-    }
+        Ok(())
+    })?;
     Ok(wanted
         .iter()
         .map(|w| w.0)

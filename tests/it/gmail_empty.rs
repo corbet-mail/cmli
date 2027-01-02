@@ -111,6 +111,15 @@ fn case(mutate_state: impl FnOnce(&mut State), mutate_receipt: impl FnOnce(&mut 
     }
 }
 
+/// One more entry of a receipt like this one, with copies of its own: none may stand for two messages.
+fn also(folder: &receipt::Folder) -> receipt::Folder {
+    let mut other = folder.clone();
+    for copy in other.arrived.values_mut() {
+        copy.blob.push_str("-2");
+    }
+    other
+}
+
 /// Plans, then carries the plan out.
 fn carry_out(c: &Case, limit: Option<usize>) -> Result<u64, Error> {
     let p = empty::plan(&c.job, Mode::Trash, limit, quick(), receipt::now())?;
@@ -388,7 +397,7 @@ fn what_is_in_the_trash_or_outside_all_mail_is_not_moved() {
             s.folders[3].messages.push(FakeMsg { uid: 2, ..m });
         },
         |r| {
-            let mut other = r.folders[0].clone();
+            let mut other = also(&r.folders[0]);
             other.name = "Receipts".into();
             r.folders.push(other);
         },
@@ -439,7 +448,7 @@ fn everything_that_cannot_be_relied_on_is_refused_before_any_change() {
         case(
             |_| {},
             |r| {
-                let mut old = r.folders[0].clone();
+                let mut old = also(&r.folders[0]);
                 old.uidvalidity = 999;
                 r.folders.insert(0, old);
                 r.folders[1].messages.clear();

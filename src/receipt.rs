@@ -125,6 +125,18 @@ impl Receipt {
                 r.version
             )));
         }
+        // Two messages on one copy: the second would leave the source on a copy that stands for the first.
+        let mut named = std::collections::HashSet::new();
+        if r.folders
+            .iter()
+            .flat_map(|f| f.arrived.values())
+            .any(|a| !named.insert((&a.account, &a.blob)))
+        {
+            return Err(Error::Refused(format!(
+                "the receipt at {} names one copy at the target for two messages: run verify again",
+                path.display()
+            )));
+        }
         Ok(r)
     }
 

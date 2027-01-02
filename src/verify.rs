@@ -3,17 +3,18 @@
 
 //! Verification: is every message the import should have brought at the target, byte for byte?
 //!
-//! Three independent readings are compared. The source is listed again (headers and sizes, no
-//! bodies). The archive is read and every stored message hashed here, not trusted from the engine's
-//! bookkeeping. The target is asked for the SHA-256 of every candidate message. A source message is
-//! proven only when its archived copy has the source's size and Message-ID and the target holds a
-//! message with the archived copy's hash.
+//! Three independent readings are compared. The source is listed and every message it holds is read again.
+//! The archive is read and every stored message hashed here, not trusted from the engine's bookkeeping. The
+//! target is asked for the SHA-256 of every candidate message. A source message is proven only when its
+//! archived copy has its bytes and the target holds a message with that hash which proves no other: one
+//! copy, one source message.
 
 use crate::archive::{Archive, Email, ImapKey};
 use crate::error::{Error, Result};
 use crate::imap::{self, Connection};
 use crate::jmap::{Client, TargetMailbox};
 use crate::job::{Job, SourceKind};
+use crate::journal;
 use crate::limits;
 use crate::receipt::{self, Receipt};
 use crate::survey;
@@ -33,7 +34,7 @@ pub struct SourceMsg {
     pub deleted: bool,
     /// Gmail's `X-GM-MSGID`.
     pub gm_msgid: Option<u64>,
-    /// The hash of the whole message, read only where there is no Message-ID to tell it by.
+    /// The hash of the whole message.
     pub sha256: Option<[u8; 32]>,
 }
 
@@ -166,13 +167,32 @@ fn target_path(all: &HashMap<&str, &TargetMailbox>, id: &str) -> String {
     parts.join("/")
 }
 
-/// The core comparison: pure, so that it is tested without a server. Returns the report and the
-/// proven `(folder, uidvalidity, uid, size)` list.
+/// A source message that is proven, and the copy at the target that proves it and no other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proven {
+    pub folder: String,
+    pub uidvalidity: u64,
+    pub uid: u64,
+    pub size: u64,
+    pub blob: String,
+    pub sha256: [u8; 32],
+}
+
+fn hex(sha: &[u8; 32]) -> String {
+    sha.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+const SHARED: &str =
+    "the copy at the target of these bytes stands for another message: they stay at the source";
+
+/// The core comparison: pure, so that it is tested without a server. Returns the report and the proven
+/// messages. `emptied` is what `empty` took from the source earlier.
 pub fn compare(
     source: &[SourceMsg],
     archive: &Archive,
     target: &[TargetItem],
-) -> (Report, Vec<(String, u64, u64, u64)>) {
+    emptied: &[journal::Record],
+) -> (Report, Vec<Proven>) {
     let mut report = Report {
         archive_emails: archive.emails.len() as u64,
         target_emails: target.len() as u64,
@@ -254,15 +274,51 @@ pub fn compare(
             *slot.entry(k).or_default() += 1;
         }
     }
-    let mut have: HashMap<[u8; 32], usize> = HashMap::new();
-    let mut by_digest: HashMap<[u8; 32], Vec<&TargetItem>> = HashMap::new();
+    // The copies that last and are not given out yet.
+    let mut free: HashMap<[u8; 32], Vec<&TargetItem>> = HashMap::new();
     let mut binned: HashMap<[u8; 32], usize> = HashMap::new();
     for t in target.iter().filter(|t| !t.lasting) {
         *binned.entry(t.sha256).or_default() += 1;
     }
+    let mut blobs = HashSet::new();
     for t in target.iter().filter(|t| t.lasting) {
-        *have.entry(t.sha256).or_default() += 1;
-        by_digest.entry(t.sha256).or_default().push(t);
+        if blobs.insert(t.blob.as_str()) {
+            free.entry(t.sha256).or_default().push(t);
+        }
+    }
+    let have: HashMap<[u8; 32], usize> = free.iter().map(|(k, v)| (*k, v.len())).collect();
+    // What `empty` took keeps its copy, before any other is given one. Not so a message that is still where it
+    // was taken from (the move was not done), or is back under another place with its Gmail id: it is proven
+    // below, and that copy is the one.
+    let places: HashSet<(&str, u64, u64)> = source
+        .iter()
+        .filter(|m| !m.deleted)
+        .map(|m| (m.folder.as_str(), m.uidvalidity, m.uid))
+        .collect();
+    let back: HashSet<(u64, String)> = mapped
+        .iter()
+        .filter_map(|(m, local)| Some((m.gm_msgid?, hex(&archive.emails[local].sha256))))
+        .collect();
+    for r in emptied {
+        if places.contains(&(r.folder.as_str(), r.uidvalidity, r.uid))
+            || r.gm
+                .is_some_and(|gm| back.contains(&(gm, r.sha256.clone())))
+        {
+            continue;
+        }
+        let owed = free
+            .iter_mut()
+            .find(|(sha, copies)| hex(sha) == r.sha256 && !copies.is_empty());
+        if owed.and_then(|(_, copies)| copies.pop()).is_none() {
+            report.lost += 1;
+            note(
+                &mut report,
+                format!(
+                    "{} uid {}: taken from the source earlier and no longer at the target",
+                    r.folder, r.uid
+                ),
+            );
+        }
     }
     let refused: HashSet<i64> = archive.refused.iter().map(|r| r.local_id).collect();
 
@@ -309,15 +365,26 @@ pub fn compare(
             }
             continue;
         }
-        if !keys.is_empty()
-            && !by_digest[&e.sha256]
-                .iter()
-                .any(|t| keys.is_subset(&t.mailboxes))
-        {
+        let copies = free.entry(e.sha256).or_default();
+        let placed = copies.iter().position(|t| keys.is_subset(&t.mailboxes));
+        let Some(at) = placed.or((!copies.is_empty()).then_some(0)) else {
+            *report.stays.entry(SHARED.to_owned()).or_default() += 1;
+            report.excepted += 1;
+            continue;
+        };
+        let t = copies.remove(at);
+        if !keys.is_empty() && placed.is_none() {
             report.placement_differs += 1;
         }
         report.verified += 1;
-        proven.push((m.folder.clone(), m.uidvalidity, m.uid, m.size));
+        proven.push(Proven {
+            folder: m.folder.clone(),
+            uidvalidity: m.uidvalidity,
+            uid: m.uid,
+            size: m.size,
+            blob: t.blob.clone(),
+            sha256: t.sha256,
+        });
     }
     (report, proven)
 }
@@ -364,7 +431,7 @@ fn take_too_large(
 }
 
 /// Lists the source's messages the import reads, with their folder identity.
-/// A message without a Message-ID is read whole and hashed, up to the size `hash_up_to`.
+/// Each is read whole and hashed, up to the size `hash_up_to`.
 pub fn list_imap(job: &Job, opts: imap::Options, hash_up_to: u64) -> Result<Vec<SourceMsg>> {
     let s = &job.source;
     let password = s
@@ -418,25 +485,23 @@ pub fn list_imap(job: &Job, opts: imap::Options, hash_up_to: u64) -> Result<Vec<
                     imap::client::uid_set(&missing)
                 )));
             }
-            let mut nameless: HashMap<u64, &mut SourceMsg> = out[from..]
+            let mut unread: HashMap<u64, &mut SourceMsg> = out[from..]
                 .iter_mut()
-                .filter(|m| m.message_id.is_none() && !m.deleted && m.size <= hash_up_to)
+                .filter(|m| !m.deleted && m.size <= hash_up_to)
                 .map(|m| (m.uid, m))
                 .collect();
-            let uids: BTreeSet<u64> = nameless.keys().copied().collect();
-            for few in uids.into_iter().collect::<Vec<_>>().chunks(20) {
-                conn.bodies(&imap::client::uid_set(few), &mut |got| {
-                    if let (Some(m), Some(body)) = (nameless.get_mut(&got.uid), &got.body) {
-                        m.sha256 = Some(Sha256::digest(body).into());
-                    }
-                    Ok(())
-                })?;
-            }
+            let mut wanted: Vec<(u64, u64)> = unread.values().map(|m| (m.uid, m.size)).collect();
+            wanted.sort_unstable();
+            conn.bodies_of(&wanted, &mut |got| {
+                if let (Some(m), Some(body)) = (unread.get_mut(&got.uid), &got.body) {
+                    m.sha256 = Some(Sha256::digest(body).into());
+                }
+                Ok(())
+            })?;
             // Not delivered means not known, and what is not known does not count as the same.
-            if let Some(m) = nameless.values().find(|m| m.sha256.is_none()) {
+            if let Some(m) = unread.values().find(|m| m.sha256.is_none()) {
                 return Err(Error::Source(format!(
-                    "the source did not deliver the message uid {} of the folder {}, which has no Message-ID \
-                     to compare it by: no receipt",
+                    "the source did not deliver the message uid {} of the folder {}: no receipt",
                     m.uid,
                     crate::utf7::decode(&p.folder.name)
                 )));
@@ -501,62 +566,43 @@ pub fn receipt_path(job: &Job) -> Result<std::path::PathBuf> {
 
 /// The proven messages as the receipt lists them: by source folder and UIDVALIDITY.
 fn by_folder(
-    proven: Vec<(String, u64, u64, u64)>,
+    proven: Vec<Proven>,
     gm: &HashMap<(String, u64), u64>,
+    account: &str,
 ) -> Vec<receipt::Folder> {
-    let mut grouped: BTreeMap<(String, u64), Vec<(u64, u64)>> = BTreeMap::new();
-    for (f, v, uid, size) in proven {
-        grouped.entry((f, v)).or_default().push((uid, size));
+    let mut grouped: BTreeMap<(String, u64), Vec<Proven>> = BTreeMap::new();
+    for p in proven {
+        grouped
+            .entry((p.folder.clone(), p.uidvalidity))
+            .or_default()
+            .push(p);
     }
     grouped
         .into_iter()
-        .map(|((name, uidvalidity), mut messages)| {
-            messages.sort_unstable();
-            let gm_msgids = messages
-                .iter()
-                .filter_map(|(uid, _)| Some((*uid, *gm.get(&(name.clone(), *uid))?)))
-                .collect();
+        .map(|((name, uidvalidity), mut proven)| {
+            proven.sort_unstable_by_key(|p| p.uid);
             receipt::Folder {
+                messages: proven.iter().map(|p| (p.uid, p.size)).collect(),
+                gm_msgids: proven
+                    .iter()
+                    .filter_map(|p| Some((p.uid, *gm.get(&(name.clone(), p.uid))?)))
+                    .collect(),
+                arrived: proven
+                    .into_iter()
+                    .map(|p| {
+                        let copy = receipt::Arrived {
+                            account: account.to_owned(),
+                            blob: p.blob,
+                            sha256: hex(&p.sha256),
+                        };
+                        (p.uid, copy)
+                    })
+                    .collect(),
                 name,
                 uidvalidity,
-                messages,
-                gm_msgids,
-                arrived: BTreeMap::new(),
             }
         })
         .collect()
-}
-
-/// Says for each listed message which email of the target proves it: one with its content, outside trash
-/// and junk if there is one.
-fn name_copies(
-    folders: &mut [receipt::Folder],
-    archive: &Archive,
-    target: &[TargetItem],
-    account: &str,
-) {
-    let by_digest: HashMap<[u8; 32], &TargetItem> = target
-        .iter()
-        .filter(|t| t.lasting)
-        .map(|t| (t.sha256, t))
-        .collect();
-    for f in folders {
-        for (uid, _) in &f.messages {
-            let local = archive.imap.get(&(f.name.clone(), f.uidvalidity, *uid));
-            let Some(t) = local
-                .and_then(|l| archive.emails.get(l))
-                .and_then(|e| by_digest.get(&e.sha256))
-            else {
-                continue;
-            };
-            let copy = receipt::Arrived {
-                account: account.to_owned(),
-                blob: t.blob.clone(),
-                sha256: t.sha256.iter().map(|b| format!("{b:02x}")).collect(),
-            };
-            f.arrived.insert(*uid, copy);
-        }
-    }
 }
 
 /// Verifies the job. On success an IMAP source gets a receipt; on any problem a stale receipt is removed.
@@ -593,12 +639,12 @@ pub fn run(job: &Job, opts: imap::Options) -> Result<Report> {
                 .iter()
                 .filter_map(|m| Some(((m.folder.clone(), m.uid), m.gm_msgid?)))
                 .collect();
-            let (r, proven) = compare(&source, &archive, &target);
+            let emptied = journal::records(job)?;
+            let (r, proven) = compare(&source, &archive, &target, &emptied);
             report = r;
             report.source = "imap".into();
             report.too_large = too_large;
-            folders = by_folder(proven, &gm);
-            name_copies(&mut folders, &archive, &target, &job.target()?.account);
+            folders = by_folder(proven, &gm, &job.target()?.account);
         }
         SourceKind::Takeout | SourceKind::Maildir => {
             report = verify_local(job, &archive, limit)?;
@@ -754,6 +800,10 @@ pub fn render(r: &Report) -> String {
     // A sorted run says in one place why each message stays.
     if r.listed > 0 {
         s.push_str(&stays(r.listed, r.verified, &r.stays));
+    } else {
+        for (why, n) in &r.stays {
+            let _ = writeln!(s, "  {n}: {why}");
+        }
     }
     // what `stays` names is not said a second time
     let other = |n| if r.listed > 0 { 0 } else { n };
@@ -920,6 +970,7 @@ mod tests {
             &s,
             &a,
             &[item(1, &[INBOX]), item(2, &[RECEIPTS]), item(9, &[INBOX])],
+            &[],
         );
         assert!(r.ok(), "{r:?}");
         assert_eq!((r.expected, r.verified, r.placement_differs), (2, 2, 0));
@@ -931,18 +982,33 @@ mod tests {
     fn a_copy_with_rewritten_line_ends_is_no_proof_and_is_named() {
         let mut a = archive(&[(1, 10, 1, Some("a"), &[1])], &[("INBOX", 7, 1, 1)]);
         a.emails.get_mut(&1).unwrap().rewritten = Some((12, sha(2)));
-        let (r, proven) = compare(&[src("INBOX", 1, 10, Some("a"))], &a, &[item(2, &[INBOX])]);
+        let (r, proven) = compare(
+            &[src("INBOX", 1, 10, Some("a"))],
+            &a,
+            &[item(2, &[INBOX])],
+            &[],
+        );
         assert!(!r.ok() && proven.is_empty());
         assert_eq!((r.not_at_target, r.line_ends), (1, 1));
         assert!(render(&r).contains("the server changes its line ends"));
-        let (r, _) = compare(&[src("INBOX", 1, 10, Some("a"))], &a, &[item(3, &[INBOX])]);
+        let (r, _) = compare(
+            &[src("INBOX", 1, 10, Some("a"))],
+            &a,
+            &[item(3, &[INBOX])],
+            &[],
+        );
         assert_eq!((r.not_at_target, r.line_ends), (1, 0));
     }
 
     #[test]
     fn a_message_the_target_lacks_is_not_proven() {
         let a = archive(&[(1, 10, 1, Some("a"), &[1])], &[("INBOX", 7, 1, 1)]);
-        let (r, proven) = compare(&[src("INBOX", 1, 10, Some("a"))], &a, &[item(2, &[INBOX])]);
+        let (r, proven) = compare(
+            &[src("INBOX", 1, 10, Some("a"))],
+            &a,
+            &[item(2, &[INBOX])],
+            &[],
+        );
         assert!(!r.ok());
         assert_eq!((r.not_at_target, r.verified), (1, 0));
         assert!(proven.is_empty());
@@ -952,15 +1018,15 @@ mod tests {
     fn a_message_the_archive_lacks_or_holds_differently_is_not_proven() {
         let a = archive(&[(1, 10, 1, Some("a"), &[1])], &[("INBOX", 7, 1, 1)]);
         let t = [item(1, &[INBOX])];
-        let (r, _) = compare(&[src("INBOX", 2, 10, Some("a"))], &a, &t);
+        let (r, _) = compare(&[src("INBOX", 2, 10, Some("a"))], &a, &t, &[]);
         assert_eq!(r.not_in_archive, 1);
-        let (r, _) = compare(&[src("INBOX", 1, 11, Some("a"))], &a, &t);
+        let (r, _) = compare(&[src("INBOX", 1, 11, Some("a"))], &a, &t, &[]);
         assert_eq!(r.differs_from_archive, 1, "another size");
-        let (r, _) = compare(&[src("INBOX", 1, 10, Some("other"))], &a, &t);
+        let (r, _) = compare(&[src("INBOX", 1, 10, Some("other"))], &a, &t, &[]);
         assert_eq!(r.differs_from_archive, 1, "another Message-ID");
         let mut other_validity = src("INBOX", 1, 10, Some("a"));
         other_validity.uidvalidity = 8;
-        let (r, _) = compare(&[other_validity], &a, &t);
+        let (r, _) = compare(&[other_validity], &a, &t, &[]);
         assert_eq!(
             r.not_in_archive, 1,
             "the folder was renumbered: the UID means another message"
@@ -972,7 +1038,7 @@ mod tests {
         let a = archive(&[], &[]);
         let mut gone = src("INBOX", 1, 10, None);
         gone.deleted = true;
-        let (r, _) = compare(&[gone], &a, &[]);
+        let (r, _) = compare(&[gone], &a, &[], &[]);
         assert!(r.ok(), "{r:?}");
         assert_eq!((r.expected, r.ignored_deleted), (0, 1));
     }
@@ -987,17 +1053,22 @@ mod tests {
             src("INBOX", 1, 10, Some("a")),
             src("INBOX", 2, 10, Some("a")),
         ];
-        let (r, _) = compare(&s, &a, &[item(1, &[INBOX])]);
+        let (r, _) = compare(&s, &a, &[item(1, &[INBOX])], &[]);
         assert_eq!(
             r.not_at_target, 2,
             "one copy at the target cannot stand for two"
         );
-        let (r, _) = compare(&s, &a, &[item(1, &[INBOX]), item(1, &[INBOX])]);
+        let second = TargetItem {
+            blob: "b1b".into(),
+            ..item(1, &[INBOX])
+        };
+        let (r, proven) = compare(&s, &a, &[item(1, &[INBOX]), second], &[]);
         assert!(r.ok(), "{r:?}");
+        assert_ne!(proven[0].blob, proven[1].blob);
     }
 
     #[test]
-    fn one_message_in_two_mailboxes_may_be_one_message_at_the_target() {
+    fn one_message_in_two_mailboxes_proves_one_of_the_two_source_messages() {
         let a = archive(
             &[(1, 10, 1, Some("a"), &[1]), (2, 10, 1, Some("a"), &[2])],
             &[("INBOX", 7, 1, 1), ("Receipts", 7, 5, 2)],
@@ -1006,8 +1077,9 @@ mod tests {
             src("INBOX", 1, 10, Some("a")),
             src("Receipts", 5, 10, Some("a")),
         ];
-        let (r, _) = compare(&s, &a, &[item(1, &[INBOX, RECEIPTS])]);
+        let (r, proven) = compare(&s, &a, &[item(1, &[INBOX, RECEIPTS])], &[]);
         assert!(r.ok(), "{r:?}");
+        assert_eq!((r.verified, r.excepted, proven.len()), (1, 1, 1));
         assert_eq!(r.placement_differs, 0);
     }
 
@@ -1018,6 +1090,7 @@ mod tests {
             &[src("Receipts", 1, 10, Some("a"))],
             &a,
             &[item(1, &[INBOX])],
+            &[],
         );
         assert!(r.ok(), "{r:?}");
         assert_eq!((r.verified, r.placement_differs), (1, 1));
@@ -1031,7 +1104,7 @@ mod tests {
             local_id: 1,
             reason: "overSize".into(),
         });
-        let (r, _) = compare(&[src("INBOX", 1, 30_000_000, None)], &a, &[]);
+        let (r, _) = compare(&[src("INBOX", 1, 30_000_000, None)], &a, &[], &[]);
         assert_eq!((r.refused_by_target, r.not_at_target), (1, 0));
         assert!(r.problems[0].contains("overSize"), "{:?}", r.problems);
     }
@@ -1040,7 +1113,12 @@ mod tests {
     fn a_copy_in_the_trash_or_junk_is_no_proof() {
         let a = archive(&[(1, 10, 1, Some("a"), &[1])], &[("INBOX", 7, 1, 1)]);
         for bin in ["role:trash", "role:junk"] {
-            let (r, proven) = compare(&[src("INBOX", 1, 10, Some("a"))], &a, &[item(1, &[bin])]);
+            let (r, proven) = compare(
+                &[src("INBOX", 1, 10, Some("a"))],
+                &a,
+                &[item(1, &[bin])],
+                &[],
+            );
             assert!(!r.ok() && proven.is_empty(), "{r:?}");
         }
     }
@@ -1048,7 +1126,7 @@ mod tests {
     #[test]
     fn the_report_names_its_problems_in_words() {
         let a = archive(&[], &[]);
-        let (r, _) = compare(&[src("INBOX", 1, 10, None)], &a, &[]);
+        let (r, _) = compare(&[src("INBOX", 1, 10, None)], &a, &[], &[]);
         let text = render(&r);
         assert!(
             text.contains("not in the archive") && text.contains("NOT verified"),

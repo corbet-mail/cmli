@@ -738,6 +738,25 @@ fn other_messages_under_the_same_uids_are_not_removed() {
     }
 }
 
+/// Two messages on one copy: removing both would leave one copy for the two.
+#[test]
+fn a_receipt_that_names_one_copy_twice_is_refused_when_it_is_read() {
+    let c = case(
+        |_| {},
+        |r| {
+            let first = r.folders[0].arrived[&1].clone();
+            r.folders[0].arrived.insert(2, first);
+        },
+    );
+    let err = empty::plan(&c.job, Mode::Trash, None, quick(), receipt::now())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("one copy at the target for two messages"),
+        "{err}"
+    );
+}
+
 /// Another mailbox, or a server that changed, can hold other mail of the same size under the same folder and uid.
 /// Only the bytes, asked for right before they would leave, show it.
 #[test]
