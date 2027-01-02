@@ -70,6 +70,9 @@ impl Proof {
 }
 
 struct Row {
+    /// Where the source has or had it, and Google's id for it (empty elsewhere): which message this is.
+    at: Key,
+    gm: String,
     state: String,
     account: String,
     sha: String,
@@ -86,17 +89,20 @@ fn rows(store: &Store) -> Result<HashMap<Key, Row>> {
     let mut st = store
         .db()
         .prepare(
-            "SELECT folder, uidvalidity, uid, state, account, sha256, blob, flags, size, why, received FROM arrived WHERE state != 'open'",
+            "SELECT folder, uidvalidity, uid, state, account, sha256, blob, flags, size, why, received, gm FROM arrived WHERE state != 'open'",
         )
         .map_err(sql)?;
     st.query_map([], |r| {
+        let at: Key = (
+            r.get(0)?,
+            r.get::<_, i64>(1)? as u64,
+            r.get::<_, i64>(2)? as u64,
+        );
         Ok((
-            (
-                r.get(0)?,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, i64>(2)? as u64,
-            ),
+            at.clone(),
             Row {
+                at,
+                gm: r.get(11)?,
                 state: r.get(3)?,
                 account: r.get(4)?,
                 sha: r.get(5)?,
@@ -119,8 +125,8 @@ struct Listed {
     /// Where in the listing a blob id is.
     at: HashMap<String, usize>,
     sha: HashMap<String, String>,
-    /// Blob ids that already stand for a source message.
-    used: HashSet<String>,
+    /// Blob ids that already stand for a source message, and for which: its Google id and its place.
+    used: HashMap<String, (String, Key)>,
 }
 
 impl Listed {
@@ -133,7 +139,7 @@ impl Listed {
             there,
             at,
             sha,
-            used: HashSet::new(),
+            used: HashMap::new(),
         })
     }
 
@@ -142,7 +148,7 @@ impl Listed {
     fn free(&self, h: &Held, row: &Row) -> bool {
         self.sha.get(&h.blob).is_some_and(|s| *s == row.sha)
             && h.received == utc(row.received)
-            && !self.used.contains(&h.blob)
+            && !self.used.contains_key(&h.blob)
     }
 
     /// Claims the email of this blob id, if its content is still the one brought.
@@ -151,8 +157,12 @@ impl Listed {
         if !self.free(&self.there[i], row) {
             return None;
         }
-        self.used.insert(row.blob.clone());
+        self.give(row.blob.clone(), row);
         Some(i)
+    }
+
+    fn give(&mut self, blob: String, row: &Row) {
+        self.used.insert(blob, (row.gm.clone(), row.at.clone()));
     }
 }
 
@@ -173,34 +183,51 @@ fn listing<'a>(
     Ok(&mut listed[i].1)
 }
 
-/// Every message the journal names must still be at the target, in a folder that lasts, and as many copies of a
-/// content as the journal names messages with it.
+/// Every message the journal names must still be at the target, in a folder that lasts: in the copy given to it,
+/// or in one of the same content that is given to no message, each of those for one of them.
 /// Returns how many are not.
 fn still_held(t: &Target, emptied: &[Record], listed: &mut Vec<(String, Listed)>) -> Result<u64> {
-    let mut wanted: HashMap<&str, u64> = HashMap::new();
-    for r in emptied {
-        *wanted.entry(&r.sha256).or_default() += 1;
-    }
     for r in emptied {
         let a = t.client.account(&r.account).map_err(target)?;
         listing(t, listed, &r.account, &a)?;
     }
     // In any account of the job: `place` may have moved one.
-    let mut there: HashMap<&str, u64> = HashMap::new();
+    let mut free: HashMap<&str, u64> = HashMap::new();
+    let mut with_id: HashSet<u64> = HashSet::new();
+    let mut at_place: HashSet<&Key> = HashSet::new();
     for (name, account) in listed.iter() {
         let a = t.client.account(name).map_err(target)?;
         let folders = mail::folders(&t.client, &a).map_err(target)?;
         let discard = disposable(&folders.list);
         for h in &account.there {
             let lasts = !h.mailboxes.is_empty() && h.mailboxes.iter().all(|m| !discard.contains(m));
-            if let Some(sha) = account.sha.get(&h.blob).filter(|_| lasts) {
-                *there.entry(sha).or_default() += 1;
+            if !lasts {
+                continue;
             }
+            match account.used.get(&h.blob) {
+                Some((gm, at)) => {
+                    with_id.extend(gm.parse::<u64>().ok());
+                    at_place.insert(at);
+                }
+                None => {
+                    if let Some(sha) = account.sha.get(&h.blob) {
+                        *free.entry(sha).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut wanted: HashMap<&str, u64> = HashMap::new();
+    for r in emptied {
+        let place = (r.folder.clone(), r.uidvalidity, r.uid);
+        // at Gmail it may be back under another place: the same message, and the same copy
+        if !r.gm.is_some_and(|id| with_id.contains(&id)) && !at_place.contains(&place) {
+            *wanted.entry(&r.sha256).or_default() += 1;
         }
     }
     Ok(wanted
         .iter()
-        .map(|(sha, n)| n.saturating_sub(there.get(sha).copied().unwrap_or(0)))
+        .map(|(sha, n)| n.saturating_sub(free.get(sha).copied().unwrap_or(0)))
         .sum())
 }
 
@@ -323,16 +350,13 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
         let named = t.names.iter().any(|n| n == name);
         let account = listing(&t, &mut listed, name, &a)?;
         for row in earlier {
-            let found = account.claim_blob(row).is_some()
-                || named
-                    && account
-                        .there
-                        .iter()
-                        .find(|h| account.free(h, row))
-                        .map(|h| h.blob.clone())
-                        .is_some_and(|blob| account.used.insert(blob));
-            if !found {
-                unfound.push(row);
+            if account.claim_blob(row).is_some() {
+                continue;
+            }
+            let other = account.there.iter().find(|h| account.free(h, row));
+            match other.map(|h| h.blob.clone()).filter(|_| named) {
+                Some(blob) => account.give(blob, row),
+                None => unfound.push(row),
             }
         }
     }
@@ -345,7 +369,8 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
                 .find(|h| account.free(h, row))?
                 .blob
                 .clone();
-            Some(account.used.insert(blob))
+            account.give(blob, row);
+            Some(())
         });
         proof.lost += u64::from(found.is_none());
     }
@@ -359,7 +384,7 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
         proof.surplus += account
             .there
             .iter()
-            .filter(|h| !account.used.contains(&h.blob))
+            .filter(|h| !account.used.contains_key(&h.blob))
             .filter(|h| {
                 account
                     .sha
@@ -443,7 +468,7 @@ fn prove<'a>(
                 })
             });
         if let Some(i) = one {
-            account.used.insert(account.there[i].blob.clone());
+            account.give(account.there[i].blob.clone(), row);
         }
         found.push((item, row, one));
     }

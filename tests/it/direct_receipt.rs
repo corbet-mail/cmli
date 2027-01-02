@@ -431,11 +431,16 @@ fn a_service_that_has_a_folder_at_the_target_keeps_it() {
 
 /// The real `empty`: the plan, then the same with the phrase it asks for.
 fn empty(case: &Case) -> (i32, String) {
+    empty_with(case, &[])
+}
+
+fn empty_with(case: &Case, more: &[&str]) -> (i32, String) {
     let run = |confirm: Option<&str>| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cmli"));
         command
             .args(["empty", "--mode", "trash", "--job"])
-            .arg(&case.job);
+            .arg(&case.job)
+            .args(more);
         if let Some(phrase) = confirm {
             command.args(["--confirm", phrase]);
         }
@@ -588,6 +593,88 @@ fn two_identical_messages_and_one_copy_never_both_leave_the_source() {
     assert!(case.listed().is_empty());
     let (_, said) = empty(&case);
     assert_eq!(twins(&case), 1, "{said}");
+}
+
+/// Destroys the email that the record of one source message names.
+fn destroy_copy_of(case: &Case, uid: u32) {
+    let db = rusqlite::Connection::open(case.dir.path().join("inventory.sqlite")).unwrap();
+    let id: String = db
+        .query_row("SELECT email FROM arrived WHERE uid = ?1", [uid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let new = case.server.new_account();
+    let secret = cmli::secret::SecretRef::File(case.dir.write("destroy.pw", &new.password))
+        .resolve()
+        .unwrap();
+    let url = case.server.http_url();
+    let client = cmli::jmap::Client::connect(&url, &new.user, &secret, &new.user).unwrap();
+    let state = client.email_state().unwrap();
+    client.destroy(&[id], &state).unwrap().unwrap();
+}
+
+/// Of two identical messages one left through `empty`, was put back and left again. With its copy it is accounted
+/// for, under its new uid too. Without it, the copy that is left is the other one's: it does not count for the
+/// first a second time, so the other one stays.
+#[test]
+fn one_copy_never_stands_for_the_one_that_left_and_the_one_that_stayed() {
+    let Some(tools) = stalwart::server_tools("receipt_one_copy_twice") else {
+        return;
+    };
+    for destroyed in [false, true] {
+        left_put_back_and_left_again(&tools, destroyed);
+    }
+}
+
+fn left_put_back_and_left_again(tools: &Tools, destroyed: bool) {
+    let mut state = gmail_account();
+    all_mail(&mut state).retain(|m| m.uid == 5);
+    let first = all_mail(&mut state)[0].clone();
+    let mut twin = first.clone();
+    (twin.uid, twin.gm_msgid) = (40, 9_000_040);
+    all_mail(&mut state).push(twin);
+    let case = Case::new(tools, state, "");
+    case.done("run");
+    case.done("verify");
+    assert_eq!((case.at_target(), case.listed().len()), (2, 2));
+    let (status, said) = empty_with(&case, &["--limit", "1"]);
+    assert_eq!(status, 0, "{said}");
+    let uids = |case: &Case| -> Vec<u64> {
+        case.fake
+            .folder(ALL)
+            .messages
+            .iter()
+            .map(|m| m.uid)
+            .collect()
+    };
+    assert_eq!(uids(&case), [40], "{said}");
+
+    // put back
+    case.source(|s| {
+        let mut again = first;
+        again.uid = 50;
+        all_mail(s).push(again);
+    });
+    if destroyed {
+        destroy_copy_of(&case, 5);
+    }
+    case.done("run");
+    if !destroyed {
+        case.done("verify");
+        assert_eq!(case.listed().len(), 2);
+    }
+    case.source(|s| all_mail(s).retain(|m| m.uid != 50));
+    assert_eq!(case.at_target(), 2 - usize::from(destroyed));
+
+    if !destroyed {
+        case.done("verify");
+        assert_eq!(case.listed().len(), 1);
+        return;
+    }
+    case.refused("1 messages brought earlier are no longer at the target");
+    let (status, said) = empty(&case);
+    assert_ne!(status, 0, "{said}");
+    assert_eq!(uids(&case), [40], "{said}");
 }
 
 /// The inventory and the journal together lost, or put back from before mail left: `empty` asks the target for
