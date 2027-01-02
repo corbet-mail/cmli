@@ -186,21 +186,23 @@ fn listing<'a>(
 }
 
 /// Every place the source lists now, also of mail that no run brings any more: left by the table, in review,
-/// flagged `\Deleted` or in a folder the job leaves out.
-fn listed_now(store: &Store) -> Result<HashSet<Key>> {
+/// flagged `\Deleted` or in a folder the job leaves out. With it, whether it is flagged `\Deleted`.
+fn listed_now(store: &Store) -> Result<HashMap<Key, bool>> {
     store
         .db()
         .prepare(
-            "SELECT f.name, f.uidvalidity, m.uid FROM messages m JOIN folders f ON f.id = m.folder
+            "SELECT f.name, f.uidvalidity, m.uid, instr(' ' || lower(m.flags) || ' ', ' \\deleted ') > 0
+             FROM messages m JOIN folders f ON f.id = m.folder
              WHERE m.id NOT IN (SELECT message FROM absent)",
         )
         .map_err(sql)?
         .query_map([], |r| {
-            Ok((
+            let place = (
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)? as u64,
                 r.get::<_, i64>(2)? as u64,
-            ))
+            );
+            Ok((place, r.get(3)?))
         })
         .map_err(sql)?
         .collect::<std::result::Result<_, _>>()
@@ -210,12 +212,13 @@ fn listed_now(store: &Store) -> Result<HashSet<Key>> {
 /// Every message the journal names must still be at the target, in a folder that lasts: in the copy given to it,
 /// or in one of the same content that is given to no message, each of those for one of them.
 /// Returns how many are not. A record is written before the move: one whose place the source still lists never
-/// left, so nothing is asked of the target for it.
+/// left, so nothing is asked of the target for it. Unless it is flagged `\Deleted` there: that may be the mark
+/// `empty` sets before it removes (the owner's looks the same), and then the mail is on its way out.
 fn still_held(
     t: &Target,
     emptied: &[Record],
     listed: &mut Vec<(String, Listed)>,
-    here: &HashSet<Key>,
+    here: &HashMap<Key, bool>,
 ) -> Result<u64> {
     for r in emptied {
         let a = t.client.account(&r.account).map_err(target)?;
@@ -253,7 +256,7 @@ fn still_held(
         // at Gmail it may be back under another place: the same message, and the same copy
         if !r.gm.is_some_and(|id| with_id.contains(&id))
             && !at_place.contains(&place)
-            && !here.contains(&place)
+            && here.get(&place) != Some(&false)
         {
             *wanted.entry(&r.sha256).or_default() += 1;
         }
@@ -409,7 +412,7 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
             Some(())
         });
         // what the source still lists stays there: nothing is gone with it
-        proof.lost += u64::from(found.is_none() && !here.contains(&row.at));
+        proof.lost += u64::from(found.is_none() && !here.contains_key(&row.at));
     }
     proof.lost = proof
         .lost
@@ -578,12 +581,16 @@ mod tests {
             .execute_batch(
                 "INSERT INTO folders(name, uidvalidity) VALUES('INBOX', 7), ('Old', 3);
                  INSERT INTO messages(id, folder, uid, size, seen) VALUES(1, 1, 1, 1, 0), (2, 2, 5, 1, 0);
+                 INSERT INTO messages(id, folder, uid, size, seen, flags) VALUES(3, 1, 2, 1, 1, '\\Seen \\Deleted');
                  INSERT INTO absent(message) VALUES(2);",
             )
             .unwrap();
         assert_eq!(
             listed_now(&store).unwrap(),
-            HashSet::from([("INBOX".to_owned(), 7, 1)])
+            HashMap::from([
+                (("INBOX".to_owned(), 7, 1), false),
+                (("INBOX".to_owned(), 7, 2), true),
+            ])
         );
     }
 }

@@ -999,7 +999,6 @@ fn a_mail_that_never_left_does_not_stop_the_receipt_after_empty_broke_off() {
         });
         let (status, said) = empty(&case);
         assert_ne!(status, 0, "{said}");
-        // the owner deletes the copy of a mail of that portion
         let mut uid = 0;
         case.source(|s| {
             (s.cut_after_move, s.cut_before_move) = (None, None);
@@ -1007,28 +1006,65 @@ fn a_mail_that_never_left_does_not_stop_the_receipt_after_empty_broke_off() {
             let set = cut.split(' ').next_back().unwrap();
             uid = set.split([',', ':']).next().unwrap().parse().unwrap();
         });
-        destroy_copy_of(&case, uid);
-        if marked {
-            // as a server without MOVE leaves it between marking and removing
+        let mark = |on: bool| {
             case.source(|s| {
                 for m in all_mail(s) {
                     if m.uid == u64::from(uid) {
-                        m.flags.push("\\Deleted".into());
+                        m.flags.retain(|f| f != "\\Deleted");
+                        if on {
+                            m.flags.push("\\Deleted".into());
+                        }
                     }
                 }
             });
-        }
+        };
         let what = format!("moved {moved}, marked {marked}");
+        if marked {
+            // as a server without MOVE leaves it between marking and removing; with its copy there, nothing is
+            // missing
+            mark(true);
+            let (status, said) = case.cmli("verify");
+            assert_eq!(status, 0, "{what}, copy there: {said}");
+        }
+        // the owner deletes the copy of that mail of the portion
+        destroy_copy_of(&case, uid);
         case.cmli("run");
         let (status, said) = case.cmli("verify");
-        if moved {
+        // `empty` announced it and its mark may be `empty`'s: it is on its way out, so the copy is asked for
+        if moved || marked {
             assert_eq!(status, 3, "{what}: {said}");
             assert!(said.contains("no longer at the target"), "{what}: {said}");
             assert!(case.receipt().is_none(), "{what}: {said}");
-        } else {
-            assert_eq!(status, 0, "{what}: {said}");
-            // all but the canary, which has left, and the one without a copy, which stays
-            assert_eq!(case.listed().len(), all - 2, "{what}: {said}");
+            if moved {
+                continue;
+            }
+            mark(false);
         }
+        let (status, said) = case.cmli("verify");
+        assert_eq!(status, 0, "{what}: {said}");
+        // all but the canary, which has left, and the one without a copy, which stays
+        assert_eq!(case.listed().len(), all - 2, "{what}: {said}");
     }
+}
+
+/// The owner's own `\Deleted` mark on a mail `empty` never announced: that mail stays at the source, and that its
+/// copy is gone from the target holds nothing else up.
+#[test]
+fn a_mail_the_owner_marked_deleted_does_not_stop_the_receipt() {
+    let Some(tools) = stalwart::server_tools("receipt_owner_marked") else {
+        return;
+    };
+    let case = Case::new(&tools, gmail_account(), "");
+    case.done("run");
+    case.done("verify");
+    let all = case.listed().len();
+    let mut uid = 0;
+    case.source(|s| {
+        let m = &mut all_mail(s)[0];
+        m.flags.push("\\Deleted".into());
+        uid = u32::try_from(m.uid).unwrap();
+    });
+    destroy_copy_of(&case, uid);
+    case.done("verify");
+    assert_eq!(case.listed().len(), all - 1);
 }

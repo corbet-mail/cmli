@@ -506,7 +506,9 @@ from folders opened read-only.
 * `run` brings only what no earlier run has brought. A message that was read back at the target as it was sent,
   and is deleted there since, stays deleted, also when the trash has emptied itself: `run` counts it, `verify`
   names it as not at the target, and it stays at the source. Once a run has seen that, deleting it at the source
-  too does not hold up the receipt. One moved at the target, into the trash too, is where the owner put it.
+  too does not hold up the receipt. Nor does a mail that a broken-off `empty` had announced and that is still at
+  the source, except one marked `\Deleted` there: that may be `empty`'s own mark, which cannot be told from yours,
+  so its copy is asked for and there is no receipt until the copy is back or the mark is taken off the mail. One moved at the target, into the trash too, is where the owner put it.
 * Only such a message is ever taken for deleted. One that was never read back as it was sent, because the run was
   cut off first or because it arrived otherwise, and that is no longer in its account, is brought again, whoever
   took it: rather twice than never.
