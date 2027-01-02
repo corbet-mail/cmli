@@ -618,3 +618,172 @@ fn an_account_the_job_names_no_more_is_not_taken_for_deleted() {
     assert_eq!(c.count(), (6, 0), "{said}");
     assert_eq!(c.rows(), ["done 6"]);
 }
+
+/// The target was asked to take a message and nobody saw it arrive as sent, and now the source does not have it
+/// either. Nothing says that it is anywhere: it is not forgotten, and no receipt is given. A later try that the
+/// target refuses settles nothing.
+#[test]
+fn an_arrival_never_proven_whose_source_is_gone_stops_the_receipt() {
+    let Some(t) = given("an_arrival_never_proven_whose_source_is_gone_stops_the_receipt") else {
+        return;
+    };
+    let lacking = [
+        "never asked for, then refused",
+        "never asked for, then not made",
+    ];
+    for what in ["never read back", "read back otherwise"]
+        .into_iter()
+        .chain(lacking)
+    {
+        let c = six(&t);
+        let seen = Arc::new(AtomicBool::new(false));
+        c.on(move |_, body| {
+            if lacking.contains(&what) {
+                if has(body, "\"Email/import\"") {
+                    return Do::Reply(400, json!({}));
+                }
+            } else if what == "never read back" {
+                if seen.load(Ordering::SeqCst) {
+                    return Do::Reply(400, json!({}));
+                }
+                seen.fetch_or(has(body, "\"Email/import\""), Ordering::SeqCst);
+            } else if has(body, "digest:sha-256") && !seen.swap(true, Ordering::SeqCst) {
+                return Do::Edit(Box::new(|v| {
+                    for e in v["methodResponses"][0][1]["list"].as_array_mut().unwrap() {
+                        e["digest:sha-256"] = json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+                    }
+                }));
+            }
+            Do::Pass
+        });
+        let (_, said) = c.cmli("run");
+        c.off();
+        let gone = if lacking.contains(&what) {
+            c.on(move |head, body| {
+                if what == lacking[0] && head.contains("/upload/") {
+                    return Do::Reply(413, json!({"type": "about:blank", "status": 413}));
+                }
+                if what == lacking[1] && has(body, "\"Email/import\"") {
+                    let mut q: Value = serde_json::from_slice(body).unwrap();
+                    for (_, e) in q["methodCalls"][0][1]["emails"].as_object_mut().unwrap() {
+                        e["mailboxIds"] = json!({"nowhere": true});
+                    }
+                    return Do::Send(q);
+                }
+                Do::Pass
+            });
+            c.cmli("run");
+            c.off();
+            "<m1@".to_owned()
+        } else {
+            // one of them goes at the target
+            let before = ids(&c);
+            owner(
+                &c,
+                &["SELECT \"rest\"", "STORE 1 +FLAGS (\\Deleted)", "EXPUNGE"],
+            );
+            format!("<{}@", before.difference(&ids(&c)).next().expect(&said))
+        };
+        // and at the source
+        c.fake.state.lock().unwrap().folders[0]
+            .messages
+            .retain(|m| !has(&m.raw, &gone));
+        for again in ["verify", "run, then verify"] {
+            if again != "verify" {
+                c.must(what, "run", 0, 5, 0, None);
+            }
+            let (code, said) = c.cmli("verify");
+            assert_eq!(code, 3, "{what}, {again}: {said}");
+            assert!(said.contains("never proven"), "{what}, {again}: {said}");
+            assert_eq!(c.receipt(), None, "{what}, {again}");
+        }
+    }
+}
+
+/// A message that moved at the source before a later try took it is the same one: its open row goes with it, and
+/// does not hold up the receipt once the message has arrived.
+#[test]
+fn an_unproven_arrival_goes_with_its_message_to_a_new_place() {
+    let Some(t) = given("an_unproven_arrival_goes_with_its_message_to_a_new_place") else {
+        return;
+    };
+    let c = six(&t);
+    c.on(|_, body| {
+        if has(body, "\"Email/import\"") {
+            Do::Reply(400, json!({}))
+        } else {
+            Do::Pass
+        }
+    });
+    c.cmli("run");
+    c.off();
+    c.fake.state.lock().unwrap().folders[0].messages[0].uid = 40;
+    c.must("one moved at the source", "run", 0, 6, 0, None);
+    c.must("one moved at the source", "verify", 0, 6, 0, Some(6));
+}
+
+/// The list of what is new can name another message of the same date and size and leave ours out. Whether the
+/// one looked for was found is decided by its bytes, and before anything is imported again the whole account is
+/// looked at. Nor is another message taken for ours with rewritten line ends before then.
+#[test]
+fn a_lost_answer_is_not_settled_by_the_number_of_candidates() {
+    let Some(t) = given("a_lost_answer_is_not_settled_by_the_number_of_candidates") else {
+        return;
+    };
+    let as_long = |raw: &[u8]| {
+        let mut other = raw.to_vec();
+        let at = other.windows(2).position(|w| w == b"m1").unwrap();
+        other[at] = b'z';
+        other
+    };
+    let mut cases = vec![("another of the same size", some(1, "m"))];
+    // a server that rewrites line ends holds no message with bare ones as it was sent
+    if !t.rewrites_line_ends() {
+        let bare = msg(1, &["\\Seen"], plain("m1", "a@example.org", "one\ntwo"));
+        cases.push(("the same with other line ends", vec![bare]));
+    }
+    for (what, source) in cases {
+        let raw = source[0].raw.clone();
+        let other = if what == "another of the same size" {
+            as_long(&raw)
+        } else {
+            let text = String::from_utf8(raw).unwrap();
+            text.replace("one\ntwo", "one\r\ntwo").into_bytes()
+        };
+        let c = Case::new(&t, state(vec![folder("INBOX", &[], source)]), "");
+        let lost = Arc::new(AtomicBool::new(false));
+        c.on(move |_, body| {
+            if lost.load(Ordering::SeqCst) {
+                return Do::Reply(400, json!({}));
+            }
+            if has(body, "\"Email/import\"") {
+                lost.store(true, Ordering::SeqCst);
+                return Do::Lose;
+            }
+            Do::Pass
+        });
+        c.must(what, "run", 1, 1, 0, None);
+        c.server.append(
+            &c.server.new_account(),
+            "INBOX",
+            "",
+            "18-Mar-2024 12:00:00 +0000",
+            &other,
+        );
+        // the list of what is new names the other one and not ours, which was made before it
+        c.on(|_, body| {
+            if !has(body, "Email/changes") {
+                return Do::Pass;
+            }
+            Do::Edit(Box::new(|v| {
+                let made = v["methodResponses"][0][1]["created"]
+                    .as_array_mut()
+                    .unwrap();
+                made.drain(..made.len().saturating_sub(1));
+            }))
+        });
+        // the two with other line ends share their Message-ID, by which the count goes
+        let twice = usize::from(what != "another of the same size");
+        c.must(what, "run", 0, 2, twice, None);
+    }
+}

@@ -367,6 +367,15 @@ fn as_report(p: &Proof, work: &Work) -> Report {
         set_aside: work.set_aside,
         ..Report::default()
     };
+    if p.unproven > 0 {
+        note(
+            &mut r,
+            format!(
+                "{} messages were never proven to have arrived and the source no longer lists them",
+                p.unproven
+            ),
+        );
+    }
     if p.lost > 0 {
         note(
             &mut r,

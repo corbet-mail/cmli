@@ -166,8 +166,11 @@ fn refusal(store: &Store, m: &Message, account: &str, why: &str) -> Result<()> {
     store
         .db()
         .execute(
-            "INSERT OR REPLACE INTO arrived(folder, uidvalidity, uid, state, account, why)
-             VALUES(?1, ?2, ?3, 'refused', ?4, ?5)",
+            // an open row stays open: a refusal does not prove what an earlier try may have brought
+            "INSERT INTO arrived(folder, uidvalidity, uid, state, account, why)
+             VALUES(?1, ?2, ?3, 'refused', ?4, ?5)
+             ON CONFLICT(folder, uidvalidity, uid) DO UPDATE SET state = 'refused', account = ?4, why = ?5
+             WHERE state != 'open'",
             params![
                 m.item.folder,
                 m.item.uidvalidity as i64,
@@ -238,9 +241,12 @@ pub(super) fn import(
     for (m, blob) in messages.iter().zip(&blobs) {
         let mailbox = &mailboxes[&m.target];
         tx.execute(
-            "INSERT OR REPLACE INTO arrived(folder, uidvalidity, uid, state, sha256, account, target, mailbox, since, size, flags, received, gm, crlf)
+            // `why = 'again'`: an earlier try was never proven, so a refusal of this one must not settle it
+            "INSERT OR REPLACE INTO arrived(folder, uidvalidity, uid, state, sha256, account, target, mailbox, since, size, flags, received, gm, crlf, why)
              VALUES(?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                    COALESCE((SELECT gm_msgid FROM messages WHERE id = ?12), ''), ?13)",
+                    COALESCE((SELECT gm_msgid FROM messages WHERE id = ?12), ''), ?13,
+                    CASE WHEN EXISTS(SELECT 1 FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3
+                                     AND state = 'open') THEN 'again' ELSE '' END)",
             params![
                 m.item.folder,
                 m.item.uidvalidity as i64,
@@ -337,8 +343,15 @@ pub(super) fn import(
                 .map_or("no reason given", |r| r.kind.as_str());
             let why = crate::secret::redact(why.to_owned(), &t.forms);
             tx.execute(
-                "UPDATE arrived SET state = 'refused', why = ?4 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
-                params![m.item.folder, m.item.uidvalidity as i64, m.item.uid as i64, why],
+                "UPDATE arrived SET state = CASE why WHEN 'again' THEN 'open' ELSE 'refused' END,
+                        why = CASE why WHEN 'again' THEN why ELSE ?4 END
+                 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                params![
+                    m.item.folder,
+                    m.item.uidvalidity as i64,
+                    m.item.uid as i64,
+                    why
+                ],
             )
             .map_err(sql)?;
             if why == "overQuota" {

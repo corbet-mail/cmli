@@ -43,6 +43,8 @@ pub struct Proof {
     pub too_large: u64,
     /// The largest message the target takes.
     pub target_limit: u64,
+    /// Messages whose arrival was never proven and that the source no longer lists.
+    pub unproven: u64,
     /// Brought by an earlier run, gone from the source since, and no longer at the target.
     pub lost: u64,
     /// Further copies of messages brought, beyond the one each stands for: nothing is missing through them.
@@ -61,7 +63,7 @@ impl Proof {
     /// Whether a receipt may be given: what was brought and has left the source is still there. Every
     /// message the source lists and that is not proven is an exception in `stays`, never in the receipt.
     pub fn ok(&self) -> bool {
-        self.lost == 0
+        self.lost == 0 && self.unproven == 0
     }
 
     fn stay(&mut self, why: &str, n: u64) {
@@ -304,6 +306,11 @@ pub fn verify(job: &Job, store: &Store, work: &Work) -> Result<Proof> {
     };
     let now: HashSet<Key> = work.messages.iter().map(key).collect();
     let here = listed_now(store)?;
+    // The target was asked to take these and they were never seen there as sent; the source has them no more.
+    proof.unproven = super::keys(store, "state IN ('open', 'bad', 'early')")?
+        .iter()
+        .filter(|at| !here.contains_key(at))
+        .count() as u64;
     // Every message brought that the source no longer lists: `empty` or the owner took it from there. One that a
     // run found deleted at the target while the source still had it (`lost`) is not among them: that was the
     // owner's own deletion, `empty` never takes such a message, and asking for it would refuse every receipt

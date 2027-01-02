@@ -1630,11 +1630,11 @@ fn a_wrong_copy_the_owner_touched_is_kept_and_named() {
     assert!(said.contains("somebody filed or marked it"), "{said}");
 }
 
-/// A kill between the record of a wrong copy and the forgetting of its arrival cannot leave the one without
+/// A kill between the record of a wrong copy and the reopening of its arrival cannot leave the one without
 /// the other, and a row that an earlier version left so is brought again.
 #[test]
-fn the_record_of_a_wrong_copy_and_the_forgetting_are_one() {
-    let Some(t) = given("the_record_of_a_wrong_copy_and_the_forgetting_are_one") else {
+fn the_record_of_a_wrong_copy_and_the_reopening_are_one() {
+    let Some(t) = given("the_record_of_a_wrong_copy_and_the_reopening_are_one") else {
         return;
     };
     let c = one_wrongly_dated(&t);
@@ -1645,7 +1645,10 @@ fn the_record_of_a_wrong_copy_and_the_forgetting_are_one() {
             .execute_batch(text)
             .unwrap();
     };
-    sql("CREATE TRIGGER cut BEFORE DELETE ON arrived BEGIN SELECT RAISE(ABORT, 'cut'); END;");
+    sql(
+        "CREATE TRIGGER cut BEFORE UPDATE OF state ON arrived WHEN NEW.state = 'open'
+         BEGIN SELECT RAISE(ABORT, 'cut'); END;",
+    );
     let (code, said) = c.cmli("run");
     assert_ne!(code, 0, "{said}");
     let records: i64 = rusqlite::Connection::open(&inventory)
@@ -1720,6 +1723,13 @@ fn no_date_and_a_date_before_1970() {
             "1: arrived before 1970 at the source",
         ],
     );
+    // it was never proven: the source losing it now is not nothing
+    c.fake.state.lock().unwrap().folders[0]
+        .messages
+        .retain(|m| !has(&m.raw, "<m3@"));
+    let (code, said) = c.cmli("verify");
+    assert_eq!(code, 3, "{said}");
+    assert!(said.contains("never proven"), "{said}");
 }
 
 /// `--limit` brings the oldest so many, the same ones every time; a run without it brings the rest.

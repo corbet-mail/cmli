@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS arrived(
   folder TEXT NOT NULL,
   uidvalidity INTEGER NOT NULL,
   uid INTEGER NOT NULL,
-  -- open (about to be imported), done (proven), bad (arrived otherwise than sent), lost (brought, and since
+  -- open (to be imported and not seen there yet), done (proven), bad (arrived otherwise than sent), lost (brought, and since
   -- gone from the target: the person's doing, so it is not brought again), gone (not delivered by the source),
   -- refused (the target would not take it: asked again by the next run), early (dated before 1970, which the
   -- target did not keep)

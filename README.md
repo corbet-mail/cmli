@@ -504,8 +504,13 @@ from folders opened read-only.
   while the folders are being read can be seen in both places and is then brought a second time.
 * The same command goes on where it was stopped, at any step. An upload or import whose answer was lost is
   looked up by content, date and size among what the account names as changed, after ten seconds without a
-  change there. Only an import the server carries out later than that arrives a second time: nothing is lost,
-  and `verify` counts it as a further copy. A provider's limit at the source ends the run with status 75.
+  change there, and in the whole account before anything is sent again. Only an import the server carries out
+  later than that arrives a second time: nothing is lost, and `verify` counts it as a further copy. A
+  provider's limit at the source ends the run with status 75.
+* A message that the target was asked to take stays open in the record until it has been read back there as it
+  was sent, whatever else happens to it: not found, refused on the next try, thrown away. Should the source
+  lose it while it is open, `verify` names it and gives no receipt, since nothing says that it is anywhere. The
+  same holds for one that arrived otherwise than it was sent (line ends included) or with another date.
 * Keywords are taken when the body is read. A later change of read, answered, flagged, draft or forwarded at
   the source is carried over by the next run as a difference, so the owner's own changes at the target stay.
 * `run` brings only what no earlier run has brought. A message that was read back at the target as it was sent,

@@ -194,7 +194,8 @@ pub(super) fn find_again(
     Ok(n)
 }
 
-/// Adopts what arrived of the open rows and forgets the rest, which is then imported again.
+/// Adopts what arrived of the open rows. The rest is imported again, and its row stays open until that has
+/// succeeded: should the source lose the message first, `verify` has to know that it was never seen here.
 pub(super) fn resume(store: &mut Store, t: &Target) -> Result<u64> {
     let open: Vec<Open> = {
         let mut st = store
@@ -252,7 +253,7 @@ fn resume_account(store: &mut Store, t: &Target, name: &str, rows: &[&Open]) -> 
             .collect::<std::result::Result<_, _>>()
             .map_err(sql)?
     };
-    let mut adopt: Vec<(&Open, Option<Held>)> = Vec::new();
+    let mut adopt: Vec<(&Open, Held)> = Vec::new();
 
     // With the answer received, the blob id says which email it is.
     let (mut known, lost): (Vec<&Open>, Vec<&Open>) =
@@ -262,9 +263,12 @@ fn resume_account(store: &mut Store, t: &Target, name: &str, rows: &[&Open]) -> 
         let mut by_blob: HashMap<String, Held> =
             all.into_iter().map(|h| (h.blob.clone(), h)).collect();
         for o in known.drain(..) {
-            let found = by_blob.remove(&o.blob);
             taken.insert(o.blob.clone());
-            adopt.push((o, found));
+            // Also when the server had answered that it made the email: nobody has read it back, so nobody
+            // knows that it ever arrived. Brought once more rather than never.
+            if let Some(h) = by_blob.remove(&o.blob) {
+                adopt.push((o, h));
+            }
         }
     }
 
@@ -273,83 +277,68 @@ fn resume_account(store: &mut Store, t: &Target, name: &str, rows: &[&Open]) -> 
     for o in lost {
         since.entry(&o.since).or_default().push(o);
     }
-    for (state, rows) in since {
-        let mut rested = false;
-        let mut candidates: Vec<Held> = loop {
-            let made = made_since(t, &a, state)?;
-            let candidates: Vec<Held> = held(&t.client, &a, &made)?
+    // What is found is decided by the bytes: as many candidates as messages says nothing about whose they are.
+    // Whatever is not found is waited for, and before it is imported again the whole account is looked at: the
+    // server may still be at work, and its list of what is new does not have to name every email.
+    for (state, mut left) in since {
+        for look in 0..3 {
+            if look == 1 {
+                // The server may still be at work on the import whose answer nobody waits for any more.
+                at_rest(t, &a)?;
+            }
+            let ids = if look == 2 {
+                every_email(&t.client, &a)?
+            } else {
+                made_since(t, &a, state)?
+            };
+            let mut candidates: Vec<Held> = held(&t.client, &a, &ids)?
                 .into_iter()
-                .filter(|h| !taken.contains(&h.blob) && rows.iter().any(|o| o.could_be(h)))
+                .filter(|h| !taken.contains(&h.blob) && left.iter().any(|o| o.could_be(h)))
                 .collect();
-            if candidates.len() >= rows.len() {
-                break candidates;
+            let blobs: Vec<String> = candidates.iter().map(|h| h.blob.clone()).collect();
+            let found = digests(&t.client, &a, &blobs)?;
+            // Those that are there as sent come first, so that none of them is taken for the rewritten form of
+            // another: a rewritten one is only taken once everything has been looked at.
+            let forms: &[bool] = if look == 2 { &[false, true] } else { &[false] };
+            for &rewritten in forms {
+                left.retain(|o| {
+                    // Its own date too: with the date of another of these messages it is somebody else's.
+                    let fits = |h: &Held| {
+                        o.could_be(h)
+                            && found.get(&h.blob).is_some_and(|sha| {
+                                if rewritten {
+                                    o.crlf == format!("{}:{sha}", h.size)
+                                } else {
+                                    h.size == o.size && *sha == o.sha
+                                }
+                            })
+                    };
+                    let i = candidates
+                        .iter()
+                        .position(|h| fits(h) && h.mailboxes.contains(&o.mailbox))
+                        .or_else(|| candidates.iter().position(fits));
+                    let Some(i) = i else { return true };
+                    let h = candidates.swap_remove(i);
+                    taken.insert(h.blob.clone());
+                    adopt.push((*o, h));
+                    false
+                });
             }
-            // Before anything is imported again, the whole account is looked at: the server's list of what is
-            // new does not have to name every email.
-            if rested {
-                break held(&t.client, &a, &every_email(&t.client, &a)?)?
-                    .into_iter()
-                    .filter(|h| !taken.contains(&h.blob) && rows.iter().any(|o| o.could_be(h)))
-                    .collect();
+            if left.is_empty() {
+                break;
             }
-            // The server may still be at work on the import whose answer nobody waits for any more.
-            at_rest(t, &a)?;
-            rested = true;
-        };
-        let blobs: Vec<String> = candidates.iter().map(|h| h.blob.clone()).collect();
-        let found = digests(&t.client, &a, &blobs)?;
-        // Those that are there as sent come first, so that none of them is taken for the rewritten form of
-        // another.
-        let mut left = rows;
-        for rewritten in [false, true] {
-            left.retain(|o| {
-                // Its own date too: with the date of another of these messages it is somebody else's.
-                let fits = |h: &Held| {
-                    o.could_be(h)
-                        && found.get(&h.blob).is_some_and(|sha| {
-                            if rewritten {
-                                o.crlf == format!("{}:{sha}", h.size)
-                            } else {
-                                h.size == o.size && *sha == o.sha
-                            }
-                        })
-                };
-                let i = candidates
-                    .iter()
-                    .position(|h| fits(h) && h.mailboxes.contains(&o.mailbox))
-                    .or_else(|| candidates.iter().position(fits));
-                let Some(i) = i else { return true };
-                let h = candidates.swap_remove(i);
-                taken.insert(h.blob.clone());
-                adopt.push((*o, Some(h)));
-                false
-            });
         }
-        adopt.extend(left.into_iter().map(|o| (o, None)));
     }
 
     let tx = store.db_mut().transaction().map_err(sql)?;
     let mut adopted = 0;
-    for (o, found) in adopt {
-        match found {
-            Some(h) => {
-                tx.execute(
-                    "UPDATE arrived SET state = 'bad', email = ?4, blob = ?5 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
-                    params![o.folder, o.uidvalidity, o.uid, h.email, h.blob],
-                )
-                .map_err(sql)?;
-                adopted += 1;
-            }
-            // Nothing like it there. Also when the server had answered that it made the email: nobody has read it
-            // back, so nobody knows that it ever arrived. Brought once more rather than never.
-            None => {
-                tx.execute(
-                    "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
-                    params![o.folder, o.uidvalidity, o.uid],
-                )
-                .map_err(sql)?;
-            }
-        }
+    for (o, h) in adopt {
+        tx.execute(
+            "UPDATE arrived SET state = 'bad', why = '', email = ?4, blob = ?5 WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+            params![o.folder, o.uidvalidity, o.uid, h.email, h.blob],
+        )
+        .map_err(sql)?;
+        adopted += 1;
     }
     tx.commit().map_err(sql)?;
     Ok(adopted)
@@ -400,7 +389,7 @@ struct Arrival {
 ///   proven (see `tidy`). Should that one be wrong too, it stays not proven and `verify` names it. One that
 ///   somebody has thrown into the trash is left there.
 /// - One that is not there any more is brought again, whoever took it: it never arrived as it was sent, and
-///   only a proven one is ever taken for deleted.
+///   only a proven one is ever taken for deleted. Its row is open again until that has succeeded.
 fn look_again(store: &mut Store, t: &Target) -> Result<()> {
     for (name, a) in t.names.iter().zip(&t.accounts) {
         let rows: Vec<Arrival> = {
@@ -449,13 +438,7 @@ fn look_again(store: &mut Store, t: &Target) -> Result<()> {
             let at = params![row.key.0, row.key.1 as i64, row.key.2 as i64];
             let proven = match there.get(&row.blob) {
                 None => {
-                    store
-                        .db()
-                        .execute(
-                            "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
-                            at,
-                        )
-                        .map_err(sql)?;
+                    store.db().execute(REOPEN, at).map_err(sql)?;
                     continue;
                 }
                 Some(h) if found.get(&row.blob) != Some(&row.sha) => {
@@ -499,8 +482,12 @@ fn look_again(store: &mut Store, t: &Target) -> Result<()> {
     Ok(())
 }
 
-/// Records our wrongly dated copy and what it was sent with, and forgets the arrival so that the message is
-/// brought once more: all in one, since a record without the forgetting would leave the row unproven for good.
+/// An arrival that was never proven and is to be brought once more.
+const REOPEN: &str = "UPDATE arrived SET state = 'open', why = 'again'
+                      WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3";
+
+/// Records our wrongly dated copy and what it was sent with, and opens the arrival again so that the message is
+/// brought once more: all in one, since a record without that would leave the row as it is for good.
 fn set_aside(store: &mut Store, account: &str, row: &Arrival) -> Result<()> {
     let at = params![row.key.0, row.key.1 as i64, row.key.2 as i64];
     let tx = store.db_mut().transaction().map_err(sql)?;
@@ -534,11 +521,7 @@ fn set_aside(store: &mut Store, account: &str, row: &Arrival) -> Result<()> {
             at,
         )
         .map_err(sql)?;
-        tx.execute(
-            "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
-            at,
-        )
-        .map_err(sql)?;
+        tx.execute(REOPEN, at).map_err(sql)?;
     }
     tx.commit().map_err(sql)
 }
@@ -890,6 +873,32 @@ pub(super) enum Prior {
     Early,
 }
 
+/// Writes what is on record for one place of the source under another.
+fn rekey(store: &Store, old: &Key, new: &Key) -> Result<()> {
+    let place = params![
+        old.0,
+        old.1 as i64,
+        old.2 as i64,
+        new.0,
+        new.1 as i64,
+        new.2 as i64
+    ];
+    // `OR REPLACE`: the new place may carry the note of an earlier try (refused, not delivered).
+    for table in ["arrived", "wrongs", "wrong_sent"] {
+        store
+            .db()
+            .execute(
+                &format!(
+                    "UPDATE OR REPLACE {table} SET folder = ?4, uidvalidity = ?5, uid = ?6
+                     WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3"
+                ),
+                place,
+            )
+            .map_err(sql)?;
+    }
+    Ok(())
+}
+
 /// Whether the source had this place when it was last surveyed.
 fn at_source(store: &Store, at: &Key) -> Result<bool> {
     store
@@ -959,8 +968,8 @@ pub(super) fn taken_over(
         .db()
         .prepare_cached(
             "SELECT folder, uidvalidity, uid, state FROM arrived
-             WHERE state IN ('done', 'lost', 'bad', 'early') AND sha256 = ?1 AND gm = ?3 AND received = ?5
-             ORDER BY state != 'done', account != ?2, target != ?4, uid",
+             WHERE state IN ('done', 'lost', 'bad', 'early', 'open') AND sha256 = ?1 AND gm = ?3 AND received = ?5
+             ORDER BY state = 'open', state != 'done', account != ?2, target != ?4, uid",
         )
         .map_err(sql)?;
     let rows: Vec<(Key, String)> = st
@@ -995,7 +1004,12 @@ pub(super) fn taken_over(
     let Some((old, state)) = found else {
         return Ok(None);
     };
+    // One that was never proven is brought again, and its row stands for this place until that has succeeded.
     let was = match state.as_str() {
+        "open" => {
+            rekey(store, &old, &key(&m.item))?;
+            return Ok(None);
+        }
         "bad" => Prior::Bad,
         "early" => Prior::Early,
         "done" if !earlier.vanished.contains(&old) => Prior::Arrived,
@@ -1006,27 +1020,7 @@ pub(super) fn taken_over(
     } else {
         &state
     };
-    let place = params![
-        old.0,
-        old.1 as i64,
-        old.2 as i64,
-        m.item.folder,
-        m.item.uidvalidity as i64,
-        m.item.uid as i64
-    ];
-    // `OR REPLACE`: the new place may carry the note of an earlier try (refused, not delivered).
-    for table in ["arrived", "wrongs", "wrong_sent"] {
-        store
-            .db()
-            .execute(
-                &format!(
-                    "UPDATE OR REPLACE {table} SET folder = ?4, uidvalidity = ?5, uid = ?6
-                     WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3"
-                ),
-                place,
-            )
-            .map_err(sql)?;
-    }
+    rekey(store, &old, &key(&m.item))?;
     store
         .db()
         .execute(
