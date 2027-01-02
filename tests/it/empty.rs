@@ -3,7 +3,7 @@
 
 //! The emptying command, against the fake IMAP source only: it never runs against anything real in a test.
 
-use crate::fake_imap::{Fake, State, folder, msg};
+use crate::fake_imap::{Fake, Odd, State, folder, msg};
 use crate::held::Held;
 use crate::support::{TempDir, message};
 use cmli::empty::{self, Mode};
@@ -738,6 +738,96 @@ fn other_messages_under_the_same_uids_are_not_removed() {
     }
 }
 
+/// Another mailbox, or a server that changed, can hold other mail of the same size under the same folder and uid.
+/// Only the bytes, asked for right before they would leave, show it.
+#[test]
+fn a_message_leaves_only_when_the_source_still_gives_the_proven_bytes() {
+    type Spoil = fn(&mut State);
+    let spoils: [(&str, Spoil); 4] = [
+        ("other bytes", |s| {
+            let raw = &mut s.folders[0].messages[1].raw;
+            let at = raw.len() - 3;
+            raw[at] ^= 1;
+        }),
+        ("cut", |s| {
+            let m = &mut s.folders[0].messages[1];
+            m.size_listed = Some(m.raw.len() as u64);
+            m.raw.truncate(m.raw.len() - 3);
+        }),
+        ("no body", |s| {
+            s.odd.insert(2, Odd::Nil);
+        }),
+        ("not answered", |s| {
+            s.odd.insert(2, Odd::Omit);
+        }),
+    ];
+    for (what, spoil) in spoils {
+        for mode in [Mode::Trash, Mode::Delete] {
+            let c = case(|s| s.offer_move = true, |_| {});
+            let phrase = plan_phrase(&c, mode);
+            spoil(&mut c.fake.state.lock().unwrap());
+            let err = empty::run(&c.job, mode, None, Some(&phrase), quick(), &mut Vec::new())
+                .unwrap_err();
+            assert!(matches!(err, Error::Mismatch(_)), "{what}: {err}");
+            assert!(err.to_string().contains("INBOX uid 2."), "{what}: {err}");
+            assert_eq!(uids(&c, "INBOX"), [2, 4], "{what}");
+            assert_eq!(uids(&c, "Receipts"), Vec::<u64>::new(), "{what}");
+            let taken = cmli::journal::records(&c.job).unwrap();
+            assert!(
+                !taken.iter().any(|r| r.folder == "INBOX" && r.uid == 2),
+                "{what}"
+            );
+        }
+    }
+}
+
+/// The one message that leaves first, and is looked for afterwards, is the first that does leave.
+#[test]
+fn a_first_message_that_stays_does_not_let_the_rest_leave_at_once() {
+    let c = case(|s| s.offer_move = true, |_| {});
+    let phrase = plan_phrase(&c, Mode::Trash);
+    c.fake.state.lock().unwrap().odd.insert(1, Odd::Nil);
+    // Receipts holds a uid 1 too; it stays with it
+    let err = empty::run(
+        &c.job,
+        Mode::Trash,
+        None,
+        Some(&phrase),
+        quick(),
+        &mut Vec::new(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("INBOX uid 1; Receipts uid 1."), "{err}");
+    assert_eq!(
+        c.fake.state.lock().unwrap().changes,
+        ["MOVE INBOX 2", "MOVE INBOX 3"]
+    );
+}
+
+/// A phrase stands for the very messages the plan showed, not for a number of them.
+#[test]
+fn the_phrase_of_one_portion_does_not_confirm_another_of_the_same_size() {
+    let c = case(|s| s.offer_move = true, |_| {});
+    let shown = empty::plan(&c.job, Mode::Trash, Some(1), quick(), receipt::now())
+        .unwrap()
+        .phrase;
+    // the owner removes the one that was shown: the next takes its place, as many as before
+    c.fake.state.lock().unwrap().folders[0].messages.remove(0);
+    let err = empty::run(
+        &c.job,
+        Mode::Trash,
+        Some(1),
+        Some(&shown),
+        quick(),
+        &mut Vec::new(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("does not match"), "{err}");
+    assert_eq!(uids(&c, "INBOX"), [2, 3, 4]);
+}
+
 /// Whatever the answer was, the folder that is left is named; a pause the target asks for stays a pause.
 #[test]
 fn a_folder_that_cannot_be_removed_again_is_named_and_nothing_leaves() {
@@ -826,8 +916,17 @@ fn a_pause_is_kept_when_the_source_failed_first() {
 fn a_message_of_no_bytes_is_the_one_of_the_plan() {
     let c = case(
         |s| s.folders[0].messages[1].raw.clear(),
-        |r| r.folders[0].messages[1].1 = 0,
+        |r| {
+            r.folders[0].messages[1].1 = 0;
+            r.folders[0].arrived.get_mut(&2).unwrap().sha256 =
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into();
+        },
     );
+    for (id, raw) in &mut c.held.state().emails {
+        if id == "INBOX-2" {
+            raw.clear();
+        }
+    }
     let phrase = plan_phrase(&c, Mode::Delete);
     let done = empty::run(
         &c.job,

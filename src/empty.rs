@@ -9,13 +9,14 @@
 //! * the way the mail leaves (moved to the Trash folder, or deleted) is chosen on every call, with no default;
 //! * nothing happens without a receipt that is recent, belongs to this job, and whose folders still
 //!   have the UIDVALIDITY it recorded (a changed UIDVALIDITY means the UIDs name other messages);
-//! * only the exact UIDs of the receipt are touched, and only those whose size is still the one proven;
+//! * only the exact UIDs of the receipt are touched;
+//! * right before a message leaves, its body is read from the source again: it goes only when these very
+//!   bytes are the proven ones and lie at the target as a copy that lasts; otherwise it stays and is named;
 //! * a call without the confirmation phrase only shows the plan and the phrase, and changes nothing;
 //! * messages are removed with `UID MOVE`, or with `UID STORE` and `UID EXPUNGE`, on exact UIDs; a plain
 //!   `EXPUNGE`, which would also remove what somebody else flagged, is never sent;
 //! * before anything leaves, the target gets a folder with a name nobody has, and the source must not show it:
 //!   that is how one mailbox under two names is told;
-//! * before each portion the target is asked again for the copy that proves each of its messages;
 //! * what is taken is written down beside the receipt (see [`crate::journal`]);
 //! * with a limit, only the next that many messages that can still be moved are taken; the phrase names it;
 //! * Gmail has labels instead of folders and is handled by itself (see [`gmail`]).
@@ -28,7 +29,7 @@ use crate::imap::{self, Connection, Folder, Role};
 use crate::job::{Job, SourceKind};
 use crate::journal::{Journal, Record, State};
 use crate::receipt::{self, Arrived, Place, Receipt};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +93,11 @@ pub struct Plan {
 
 const DEFAULT_MAX_AGE_HOURS: u64 = 24;
 const CHUNK: usize = 500;
+/// Bodies are asked for in portions of at most this many bytes: a whole answer is held in memory.
+const BODY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The messages that stay although they were next, by folder.
+type Stayed = BTreeMap<String, Vec<u64>>;
 
 /// Why `--mode delete` is refused on Gmail.
 pub const GMAIL_NEVER_DELETES: &str = "At Gmail nothing is ever removed for good by us: use --mode trash. \
@@ -279,13 +285,42 @@ fn plan_on(
         None => job.source.user.clone().unwrap_or_default(),
     };
     plan.phrase = format!(
-        "{} {} messages from {}{first} (receipt {})",
+        "{} {} messages from {}{first} (receipt {}, plan {})",
         mode.words(),
         plan.total,
         who,
-        receipt.created
+        receipt.created,
+        digest(&plan)
     );
     Ok(plan)
+}
+
+/// What the phrase stands for: the very messages, in the order they would leave, and the copy that proves
+/// each. Without it the phrase read for one portion also confirms another of the same size.
+fn digest(plan: &Plan) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let mut add = |folder: &str, uidvalidity: u64, uid: u64, a: &Arrived| {
+        let _ = writeln!(
+            s,
+            "{folder:?} {uidvalidity} {uid} {:?} {:?} {}",
+            a.account, a.blob, a.sha256
+        );
+    };
+    match &plan.gmail {
+        Some(work) => work.each(add),
+        None => {
+            for f in &plan.folders {
+                for uid in &f.uids {
+                    let (_, a) = &plan.listed[&(f.name.clone(), *uid)];
+                    add(&f.name, f.uidvalidity, *uid, a);
+                }
+            }
+        }
+    }
+    let mut digest = crate::stage::sha256(s.as_bytes());
+    digest.truncate(16);
+    digest
 }
 
 fn plan_folders(
@@ -380,6 +415,52 @@ fn same_messages(conn: &mut Connection, f: &FolderPlan, uids: &[u64], plan: &Pla
             f.name
         ))),
     }
+}
+
+/// The uids whose bytes the source gives right now are the proven ones, of `(uid, size, sha256)`, in their
+/// order. A listing tells the size only, and other mail of that size can lie under the same folder and uid. A
+/// body that is missing, cut or different proves nothing.
+fn proven_bytes(conn: &mut Connection, wanted: &[(u64, u64, &str)]) -> Result<Vec<u64>> {
+    let sha: HashMap<u64, &str> = wanted.iter().map(|(uid, _, sha)| (*uid, *sha)).collect();
+    let mut same = HashSet::new();
+    let mut start = 0;
+    while start < wanted.len() {
+        let (mut end, mut bytes) = (start, 0);
+        while end < wanted.len() && (end == start || bytes + wanted[end].1 <= BODY_BYTES) {
+            bytes += wanted[end].1;
+            end += 1;
+        }
+        let uids: Vec<u64> = wanted[start..end].iter().map(|w| w.0).collect();
+        conn.bodies(&uid_set(&uids), &mut |m| {
+            if let (Some(raw), Some(sha)) = (m.body, sha.get(&m.uid))
+                && crate::stage::sha256(&raw) == *sha
+            {
+                same.insert(m.uid);
+            }
+            Ok(())
+        })?;
+        start = end;
+    }
+    Ok(wanted
+        .iter()
+        .map(|w| w.0)
+        .filter(|uid| same.contains(uid))
+        .collect())
+}
+
+/// What the run says when messages stayed that it was to take.
+fn stayed_behind(done: &Done, stayed: &Stayed) -> Error {
+    let n: usize = stayed.values().map(Vec::len).sum();
+    let names: Vec<String> = stayed
+        .iter()
+        .map(|(folder, uids)| format!("{folder} uid {}", uid_set(uids)))
+        .collect();
+    Error::Mismatch(format!(
+        "{} messages removed; {n} stay at the source, which no longer gives the bytes that were proven for \
+         them: {}. Run verify again",
+        done.removed,
+        names.join("; ")
+    ))
 }
 
 /// What the journal keeps of one message.
@@ -536,12 +617,16 @@ fn execute(job: &Job, plan: &Plan, opts: imap::Options) -> Result<Done> {
         Ok(folders?.into_iter().map(|f| f.name).collect())
     })?;
     let mut conn = open(job, opts)?;
+    let mut stayed = Stayed::new();
     let result = match &plan.gmail {
-        Some(work) => gmail::execute(&mut conn, job, work, &mut check),
-        None => execute_on(&mut conn, job, plan, &mut check),
+        Some(work) => gmail::execute(&mut conn, job, work, &mut check, &mut stayed),
+        None => execute_on(&mut conn, job, plan, &mut check, &mut stayed),
     };
     conn.logout();
-    result
+    match result {
+        Ok(done) if !stayed.is_empty() => Err(stayed_behind(&done, &stayed)),
+        result => result,
+    }
 }
 
 fn execute_on(
@@ -549,35 +634,47 @@ fn execute_on(
     job: &Job,
     plan: &Plan,
     check: &mut target::Check,
+    stayed: &mut Stayed,
 ) -> Result<Done> {
     let journal = Journal::of(job)?;
     let server = job.target()?.url.clone();
     let mut done = Done::default();
-    // The first portion is one message, and the target is asked again after it left.
+    // Until one message left, they are taken one at a time, and the target is asked again after it.
     let mut first = true;
     for f in plan.folders.iter().filter(|f| !f.uids.is_empty()) {
         select_same(conn, f)?;
-        let (one, rest) = f.uids.split_at(usize::from(first));
-        for chunk in std::iter::once(one)
-            .filter(|c| !c.is_empty())
-            .chain(rest.chunks(CHUNK))
-        {
+        let kept = |uid: &u64| &plan.listed[&(f.name.clone(), *uid)];
+        let mut gone = HashSet::new();
+        let mut rest = &f.uids[..];
+        while !rest.is_empty() {
+            let n = if first { 1 } else { rest.len().min(CHUNK) };
+            let (chunk, after) = rest.split_at(n);
+            rest = after;
+            same_messages(conn, f, chunk, plan)?;
+            let wanted: Vec<(u64, u64, &str)> = chunk
+                .iter()
+                .map(|uid| (*uid, kept(uid).0, kept(uid).1.sha256.as_str()))
+                .collect();
+            let go = proven_bytes(conn, &wanted)?;
+            if go.len() < chunk.len() {
+                let stay = chunk.iter().filter(|uid| !go.contains(uid));
+                stayed.entry(f.name.clone()).or_default().extend(stay);
+            }
+            if go.is_empty() {
+                continue;
+            }
             let canary = std::mem::take(&mut first);
-            let set = uid_set(chunk);
-            let records: Vec<Record> = chunk
+            let set = uid_set(&go);
+            let records: Vec<Record> = go
                 .iter()
                 .map(|uid| {
-                    let (size, a) = &plan.listed[&(f.name.clone(), *uid)];
+                    let (size, a) = kept(uid);
                     record(a, None, &f.name, f.uidvalidity, *uid, *size, &server)
                 })
                 .collect();
-            let copies = || {
-                chunk
-                    .iter()
-                    .map(|uid| &plan.listed[&(f.name.clone(), *uid)].1)
-            };
+            let copies = || go.iter().map(|uid| &kept(uid).1);
+            // after the bodies were read: the copy lasts at the moment the message leaves
             check.holds(copies())?;
-            same_messages(conn, f, chunk, plan)?;
             let before = if canary { Some(check.lasting()?) } else { None };
             // The first message goes to the Trash folder where that can be, and stays there to be had back.
             let trash = plan.trash.as_deref().unwrap_or_default();
@@ -596,7 +693,8 @@ fn execute_on(
                 conn.uid_expunge(&set)?;
             }
             journal.record(State::Moved, &records)?;
-            done.removed += chunk.len() as u64;
+            done.removed += go.len() as u64;
+            gone.extend(go.iter().copied());
             if let Some(before) = before {
                 check.still(&before, copies())?;
             }
@@ -605,9 +703,8 @@ fn execute_on(
         let after = conn.examine(&f.name)?;
         let mut left = 0u64;
         if after.exists > 0 {
-            let wanted: HashSet<u64> = f.uids.iter().copied().collect();
             conn.listing(after.exists, &mut |m| {
-                if wanted.contains(&m.uid) {
+                if gone.contains(&m.uid) {
                     left += 1;
                 }
             })?;

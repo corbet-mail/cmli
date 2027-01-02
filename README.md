@@ -605,9 +605,14 @@ changes at the target are theirs and no fault.
 
 `cmli empty --job job.toml --mode trash|delete [--limit N]` is the only command that changes the source. The
 way the mail leaves is chosen on every call; there is no default. Without `--confirm` it only shows the plan and
-prints the phrase that carries it out. The phrase names the count, the way, the login, the limit and the
-receipt, so a confirmation cannot be reused for another plan, and a source that changed since the plan was shown
-is refused.
+prints the phrase that carries it out. The phrase names the count, the way, the login, the limit, the receipt
+and a digest of the messages in the order they would leave, so a confirmation cannot be reused for another plan,
+and a source that changed since the plan was shown is refused.
+
+A message leaves only when, right before it does, the source still gives exactly the proven bytes and the target
+still holds exactly these bytes as a lasting copy. So every message is read from the source once more. One that
+the source no longer delivers whole, or delivers otherwise, stays; the run takes the others, then names it by
+folder and uid and exits with status 3.
 
 * it needs the receipt from `verify`: not older than a day (`receipt.max_age_hours`), made for this very job,
   and every folder in it must still have the UIDVALIDITY it recorded (a renumbered folder means the UIDs name
@@ -618,12 +623,12 @@ is refused.
   one mailbox can have two names, an empty folder with a name nobody has (`cmli-is-this-one-mailbox-...`) is made
   at the target before anything leaves; if the source shows it, the run is refused. The folder goes again at once.
   A target that makes no folder for the login is refused too;
-* right before each portion leaves, the sizes of its messages are compared with the plan once more, so that other
-  messages under the same uids (a login that now reaches another mailbox) are not removed;
+* right before each portion leaves, the sizes of its messages are compared with the plan once more; other sizes
+  under the same uids (a login that now reaches another mailbox) stop the run before anything of it moves;
 * the first portion is a single message, and the target is asked again after it left; if anything went there with
   it, the run stops. With `delete`, too, that message goes to the Trash folder where there is one, and stays
   there. Do not empty a mailbox that another program keeps in step with the target;
-* only the receipt's UIDs are touched, and only those whose size is still the one that was proven;
+* only the receipt's UIDs are touched;
 * `--limit N` takes the next N proven messages that can still be moved, for a supervised first trial or for
   equal portions;
 * the receipt and the journal belong to one source, login and `act_as`; another one is refused;
@@ -658,7 +663,8 @@ rely on them:
 * nothing is ever removed for good by this tool. `--mode delete` is refused. The one change `empty` makes is a
   `UID MOVE` from All Mail into the Trash folder. Google deletes what is in the Trash after 30 days by itself,
   or the owner empties the Trash with one click;
-* a message is the one that was proven only when its UID in All Mail, its `X-GM-MSGID` and its size all agree.
+* a message is the one that was proven only when its UID in All Mail, its `X-GM-MSGID`, its size and its bytes
+  all agree.
   A mismatch leaves it alone and is counted. Only All Mail is emptied; a message moved to Trash leaves its
   label folders with it;
 * a message the owner takes back out of the Trash is left alone by later runs, also after another `verify`.
@@ -671,8 +677,9 @@ rely on them:
 * the first batch is one message, the following ones are 100. After each, both folders are read back: the moved
   messages must have left All Mail and arrived in Trash, and nothing else may have gone or appeared but new
   mail. The first surprise stops the run;
-* Gmail limits IMAP traffic per day (published: 2500 MB down, 500 MB up). `empty` reads headers and sizes, never
-  bodies; a refusal for bandwidth ends the run with status 75 and a later run goes on.
+* Gmail limits IMAP traffic per day (published: 2500 MB down, 500 MB up). `empty` reads every message it takes
+  once more, so emptying a large mailbox takes several days; a refusal for bandwidth ends the run with status 75
+  and a later run goes on.
 
 Google does not document what `MOVE` does to a message in All Mail, which is why the folders are read back
 rather than assumed. Try a new account with `--limit` first and look at it in the web interface.

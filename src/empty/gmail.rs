@@ -5,12 +5,13 @@
 //!
 //! * Nothing is ever removed for good: the only thing done is a `UID MOVE` from All Mail into the folder the
 //!   server declares as Trash. Google deletes it there after 30 days, or the owner empties the Trash.
-//! * A message is the one `verify` proved only when its uid in All Mail, its `X-GM-MSGID` and its size agree.
+//! * A message is the one `verify` proved only when its uid in All Mail, its `X-GM-MSGID`, its size and, read
+//!   right before it moves, its bytes agree.
 //! * A message the owner took back out of the Trash is left alone from then on (the journal remembers).
 //! * Google does not document what the move does, so nothing is assumed: after every batch both folders are
 //!   read back, and the first thing that is not as expected stops the run. The first batch is one message.
 
-use super::{Done, FolderPlan, Plan, record, target, uid_set};
+use super::{Done, FolderPlan, Plan, Stayed, proven_bytes, record, target, uid_set};
 use crate::error::{Error, Result};
 use crate::imap::{Connection, Folder, Msg, Role, Selected};
 use crate::job::Job;
@@ -43,6 +44,13 @@ pub(super) struct Work {
 }
 
 impl Work {
+    /// The messages to be moved, in their order: folder, UIDVALIDITY, uid and proving copy.
+    pub(super) fn each(&self, mut add: impl FnMut(&str, u64, u64, &Arrived)) {
+        for i in &self.moves {
+            add(&self.all, self.all_validity, i.uid, &i.kept);
+        }
+    }
+
     /// The copies at the target that prove the messages to be moved.
     pub(super) fn copies(&self) -> impl Iterator<Item = &Arrived> {
         self.moves.iter().map(|i| &i.kept)
@@ -311,24 +319,40 @@ fn move_batch(conn: &mut Connection, work: &Work, batch: &[Item]) -> Result<()> 
     Ok(())
 }
 
-/// The first batch is one message, so that a surprise costs one; then the rest in groups.
-fn batches(items: &[Item]) -> impl Iterator<Item = &[Item]> {
-    let (first, rest) = items.split_at(items.len().min(1));
-    std::iter::once(first)
-        .filter(|b| !b.is_empty())
-        .chain(rest.chunks(BATCH))
-}
-
 pub(super) fn execute(
     conn: &mut Connection,
     job: &Job,
     work: &Work,
     check: &mut target::Check,
+    stayed: &mut Stayed,
 ) -> Result<Done> {
     let journal = Journal::of(job)?;
     let server = job.target()?.url.clone();
     let mut done = Done::default();
-    for (n, batch) in batches(&work.moves).enumerate() {
+    // Until one message left, they are taken one at a time, so that a surprise costs one; then in groups.
+    let mut first = true;
+    let mut rest = &work.moves[..];
+    while !rest.is_empty() {
+        let n = if first { 1 } else { rest.len().min(BATCH) };
+        let (next, after) = rest.split_at(n);
+        rest = after;
+        look(conn, &work.all, work.all_validity, false)?;
+        let wanted: Vec<(u64, u64, &str)> = next
+            .iter()
+            .map(|i| (i.uid, i.size, i.kept.sha256.as_str()))
+            .collect();
+        let go = proven_bytes(conn, &wanted)?;
+        let (batch, stay): (Vec<Item>, Vec<Item>) =
+            next.iter().cloned().partition(|i| go.contains(&i.uid));
+        if !stay.is_empty() {
+            stayed
+                .entry(work.all.clone())
+                .or_default()
+                .extend(stay.iter().map(|i| i.uid));
+        }
+        if batch.is_empty() {
+            continue;
+        }
         let records: Vec<Record> = batch
             .iter()
             .map(|i| {
@@ -346,8 +370,9 @@ pub(super) fn execute(
             .collect();
         check.holds(batch.iter().map(|i| &i.kept))?;
         journal.record(State::Moving, &records)?;
-        let before = if n == 0 { Some(check.lasting()?) } else { None };
-        move_batch(conn, work, batch)?;
+        let canary = std::mem::take(&mut first);
+        let before = if canary { Some(check.lasting()?) } else { None };
+        move_batch(conn, work, &batch)?;
         journal.record(State::Moved, &records)?;
         done.removed += batch.len() as u64;
         if let Some(before) = before {

@@ -203,6 +203,36 @@ fn moving_takes_the_proven_messages_from_all_mail_into_the_trash_role_folder() {
     assert_eq!(changes(&c).len(), 2, "nothing is touched twice");
 }
 
+/// The id, the uid and the size can all agree while the bytes do not: only they are the message.
+#[test]
+fn a_message_whose_bytes_are_not_the_proven_ones_stays_in_all_mail() {
+    let c = case(|_| {}, |_| {});
+    let p = empty::plan(&c.job, Mode::Trash, None, quick(), receipt::now()).unwrap();
+    {
+        let mut st = c.fake.state.lock().unwrap();
+        let raw = &mut st.folders[2].messages[0].raw;
+        let at = raw.len() - 3;
+        raw[at] ^= 1;
+    }
+    let err = empty::run(
+        &c.job,
+        Mode::Trash,
+        None,
+        Some(&p.phrase),
+        quick(),
+        &mut Vec::new(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("[Gmail]/All Mail uid 1."), "{err}");
+    assert_eq!(ids(&c, ALL), [1, 4]);
+    assert_eq!(
+        changes(&c),
+        [format!("MOVE {ALL} 2"), format!("MOVE {ALL} 3")],
+        "the first that leaves still leaves by itself"
+    );
+}
+
 #[test]
 fn delete_is_refused_and_nothing_is_removed_for_good() {
     let c = case(|_| {}, |_| {});

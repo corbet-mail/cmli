@@ -785,7 +785,7 @@ fn serve(stream: TcpStream, shared: Arc<Mutex<State>>) {
                                         "* {} FETCH (UID {} RFC822.SIZE {}{id})\r\n",
                                         i + 1,
                                         m.uid,
-                                        m.raw.len()
+                                        m.size_listed.unwrap_or(m.raw.len() as u64)
                                     );
                                     // another program marks it at this moment: news nobody asked for
                                     say!(
