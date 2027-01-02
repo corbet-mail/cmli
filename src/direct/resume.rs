@@ -173,16 +173,8 @@ fn resume_account(store: &mut Store, t: &Target, name: &str, rows: &[&Open]) -> 
                 .map_err(sql)?;
                 adopted += 1;
             }
-            // The server had answered that it made this email: it was brought, and somebody deleted it since.
-            None if !o.blob.is_empty() => {
-                tx.execute(
-                    "UPDATE arrived SET state = 'lost' WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
-                    params![o.folder, o.uidvalidity, o.uid],
-                )
-                .map_err(sql)?;
-            }
-            // No answer and nothing like it there: as far as can be known it never arrived. Brought once more
-            // rather than never.
+            // Nothing like it there. Also when the server had answered that it made the email: nobody has read it
+            // back, so nobody knows that it ever arrived. Brought once more rather than never.
             None => {
                 tx.execute(
                     "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
@@ -229,8 +221,6 @@ struct Arrival {
     flags: String,
     received: i64,
     mailbox: String,
-    /// Empty when it was never seen at the target.
-    email: String,
 }
 
 /// One that is not proven yet, because it was found otherwise than sent or because an interrupted run never
@@ -240,15 +230,15 @@ struct Arrival {
 /// - One with another date is brought once more; the copy made wrongly is removed when the right one is
 ///   proven (see `tidy`). Should that one be wrong too, it stays not proven and `verify` names it. One that
 ///   somebody has thrown into the trash is left there.
-/// - One that is not there any more was deleted and stays so. Only one the server claimed to have made and
-///   never showed is brought again.
+/// - One that is not there any more is brought again, whoever took it: it never arrived as it was sent, and
+///   only a proven one is ever taken for deleted.
 fn look_again(store: &mut Store, t: &Target) -> Result<()> {
     for (name, a) in t.names.iter().zip(&t.accounts) {
         let rows: Vec<Arrival> = {
             let mut st = store
                 .db()
                 .prepare(
-                    "SELECT folder, uidvalidity, uid, blob, sha256, flags, received, mailbox, email FROM arrived
+                    "SELECT folder, uidvalidity, uid, blob, sha256, flags, received, mailbox FROM arrived
                      WHERE state = 'bad' AND account = ?1",
                 )
                 .map_err(sql)?;
@@ -264,7 +254,6 @@ fn look_again(store: &mut Store, t: &Target) -> Result<()> {
                     flags: r.get(5)?,
                     received: r.get(6)?,
                     mailbox: r.get(7)?,
-                    email: r.get(8)?,
                 })
             })
             .map_err(sql)?
@@ -290,12 +279,13 @@ fn look_again(store: &mut Store, t: &Target) -> Result<()> {
             let at = params![row.key.0, row.key.1 as i64, row.key.2 as i64];
             let proven = match there.get(&row.blob) {
                 None => {
-                    let then = if row.email.is_empty() {
-                        "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3"
-                    } else {
-                        "UPDATE arrived SET state = 'lost' WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3"
-                    };
-                    store.db().execute(then, at).map_err(sql)?;
+                    store
+                        .db()
+                        .execute(
+                            "DELETE FROM arrived WHERE folder = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                            at,
+                        )
+                        .map_err(sql)?;
                     continue;
                 }
                 Some(_) if found.get(&row.blob) != Some(&row.sha) => false,

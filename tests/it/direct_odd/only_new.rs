@@ -83,10 +83,11 @@ fn deleted_and_moved_at_the_target_stay_so_and_new_mail_arrives() {
 }
 
 /// Cut off in the middle, and the owner deletes one of what had arrived before the run goes on: once with the
-/// import answered and never read back (`open` rows that name their content), once with a proven first portion.
+/// import answered and never read back, which is brought again since nobody has seen that it arrived, once with
+/// a proven first portion, which stays deleted.
 #[test]
-fn a_run_cut_off_goes_on_without_bringing_back_what_was_deleted() {
-    let Some(t) = given("a_run_cut_off_goes_on_without_bringing_back_what_was_deleted") else {
+fn a_run_cut_off_goes_on_and_only_what_was_read_back_stays_deleted() {
+    let Some(t) = given("a_run_cut_off_goes_on_and_only_what_was_read_back_stays_deleted") else {
         return;
     };
     for read_back in [false, true] {
@@ -114,10 +115,12 @@ fn a_run_cut_off_goes_on_without_bringing_back_what_was_deleted() {
             &["SELECT \"rest\"", "STORE 1 +FLAGS (\\Deleted)", "EXPUNGE"],
         );
         let left = ids(&c);
-        c.must("goes on", "run", 0, 249, 0, None);
+        let there = if read_back { 249 } else { 250 };
+        c.must("goes on", "run", 0, there, 0, None);
         assert_eq!(ids(&c).intersection(&left).count(), 99, "{:?}", c.rows());
-        c.says("run", &["1: deleted at the target"]);
-        c.must("verify", "verify", 0, 249, 0, Some(249));
+        let (_, said) = c.cmli("run");
+        assert_eq!(said.contains("deleted at the target"), read_back, "{said}");
+        c.must("verify", "verify", 0, there, 0, Some(there));
     }
 }
 
@@ -227,11 +230,39 @@ fn one_left_out_of_a_listing_is_proven_again_when_listed() {
     c.must("verify", "verify", 0, 6, 0, Some(6));
 }
 
-/// A copy of ours with a wrong date is brought once more, but not when the owner has deleted it or thrown it
-/// into the trash.
+/// A copy that was never seen as it was sent proves nothing about an arrival: when it goes, whoever took it,
+/// the message is brought again and not written off as deleted.
 #[test]
-fn a_wrong_copy_that_was_thrown_away_is_not_brought_again() {
-    let Some(t) = given("a_wrong_copy_that_was_thrown_away_is_not_brought_again") else {
+fn a_copy_never_seen_right_is_not_called_deleted() {
+    let Some(t) = given("a_copy_never_seen_right_is_not_called_deleted") else {
+        return;
+    };
+    let c = Case::new(&t, state(vec![folder("INBOX", &[], some(1, "m"))]), "");
+    // the server reads back other bytes than it was sent
+    c.on(|_, body| {
+        if !has(body, "digest:sha-256") {
+            return Do::Pass;
+        }
+        Do::Edit(Box::new(|v| {
+            v["methodResponses"][0][1]["list"][0]["digest:sha-256"] =
+                json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        }))
+    });
+    c.must("read back otherwise", "run", 3, 1, 0, None);
+    c.off();
+    owner(
+        &c,
+        &["SELECT \"rest\"", "STORE 1 +FLAGS (\\Deleted)", "EXPUNGE"],
+    );
+    c.must("brought again", "run", 0, 1, 0, None);
+    c.must("verify", "verify", 0, 1, 0, Some(1));
+}
+
+/// A copy of ours with a wrong date is named while it is there, and no second copy is put beside one in the
+/// trash. Once it is gone the message is brought again: it never arrived as it was sent.
+#[test]
+fn a_wrong_copy_that_was_thrown_away_is_brought_again() {
+    let Some(t) = given("a_wrong_copy_that_was_thrown_away_is_brought_again") else {
         return;
     };
     for act in ["deletes", "trashes"] {
@@ -253,8 +284,6 @@ fn a_wrong_copy_that_was_thrown_away_is_not_brought_again() {
         if act == "deletes" {
             let flag = format!("STORE {at} +FLAGS (\\Deleted)");
             owner(&c, &[&select, &flag, "EXPUNGE"]);
-            c.must(act, "run", 0, 2, 0, None);
-            c.must(act, "verify", 0, 2, 0, Some(2));
         } else {
             let to_trash = format!("MOVE {at} \"Deleted Items\"");
             owner(&c, &[&select, &to_trash]);
@@ -268,8 +297,9 @@ fn a_wrong_copy_that_was_thrown_away_is_not_brought_again() {
                     "EXPUNGE",
                 ],
             );
-            c.must(act, "run", 0, 2, 0, None);
         }
+        c.must(act, "run", 0, 3, 0, None);
+        c.must(act, "verify", 0, 3, 0, Some(3));
     }
 }
 
