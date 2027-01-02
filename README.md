@@ -479,27 +479,33 @@ from folders opened read-only.
 * A message without an arrival date stays at the source. One from before 1970 that the target dates
   otherwise stays too. A delivery shorter than the listed size arrives as delivered and stays at the source.
   `run` counts each of these.
-* Two messages with the same bytes are two messages and need two copies. A message the source has under a new
-  place (moved or renamed there, or the folder renumbered) was brought already: the same content and arrival
-  date, and the recorded place gone from the source, or at Gmail the same message id. While the recorded place
-  is still there, an identical one is a second message. What `empty` took from a source without Gmail's ids and
-  the owner has put back is brought again.
+* Two messages with the same bytes and date are two messages and need two copies. A message the source has
+  under a new place (moved or renamed there, or the folder renumbered) was brought already: the same content and
+  arrival date, and the recorded place gone from the source and never seen there beside the new one, or at Gmail
+  the same message id. What `empty` took from a source without Gmail's ids and the owner has put back is brought
+  again.
+* Outside Gmail nothing tells a message that moved from an exact double of it. The two are told apart only when
+  a `run` or `verify` has seen them at the source at the same time. When one goes and the other appears between
+  two such runs, or the folder is renumbered in that moment, the new one is taken for the moved one: one copy is
+  then at the target for the two, and it holds all that either held. The other way round, a message that is moved
+  while the folders are being read can be seen in both places and is then brought a second time.
 * The same command goes on where it was stopped, at any step. An upload or import whose answer was lost is
   looked up by content, date and size among what the account names as changed, after ten seconds without a
   change there. Only an import the server carries out later than that arrives a second time: nothing is lost,
   and `verify` counts it as a further copy. A provider's limit at the source ends the run with status 75.
 * Keywords are taken when the body is read. A later change of read, answered, flagged, draft or forwarded at
   the source is carried over by the next run as a difference, so the owner's own changes at the target stay.
-* `run` brings only what no earlier run has brought. A message deleted at the target stays deleted, also when
-  the trash has emptied itself: `run` counts it, `verify` names it as not at the target, and it stays at the
-  source. One moved at the target, into the trash too, is where the owner put it. A later deletion at the
-  source does not then hold up the receipt.
+* `run` brings only what no earlier run has brought. A message that was read back at the target as it was sent,
+  and is deleted there since, stays deleted, also when the trash has emptied itself: `run` counts it, `verify`
+  names it as not at the target, and it stays at the source. Once a run has seen that, deleting it at the source
+  too does not hold up the receipt. One moved at the target, into the trash too, is where the owner put it.
+* Only such a message is ever taken for deleted. One that was never read back as it was sent, because the run was
+  cut off first or because it arrived otherwise, and that is no longer in its account, is brought again, whoever
+  took it: rather twice than never.
 * What was brought is on record in the inventory file. Without that file everything is brought again, also
   what is still at the target.
-* One exception: when a run is cut off before the server's answer to an import arrives, and the owner deletes
-  that message for good (or carries it to another account) before the next run, nothing says that it ever
-  arrived, and it is brought once more.
-* A message the table now sends elsewhere is not moved by `run`; it says how many, and `place` moves them.
+* A message the table now sends elsewhere is not moved by `run`; it says how many, and `place` moves them. Until
+  then each is checked where it lies.
 * A message larger than the target takes stays at the source and is counted.
 
 `run --limit N` brings at most the N oldest messages (by arrival date), the same ones every time; a run without
@@ -571,13 +577,15 @@ verification needs a target with an ordinary certificate.
 `verify` on a job with a `[sorting]` table surveys and sorts again, then asks every target account anew; what
 the import remembers is not enough. A message is listed in the receipt only when the target holds its content
 now, one copy for each source message, with the source's arrival date, in the folder the table names or
-another one that lasts (reported, not blocking). A copy only in trash or spam does not count. What is not
+another one that lasts (reported, not blocking). One that an earlier run put into another account than the table
+names now is looked for there first, and reported the same way. A copy only in trash or spam does not count. What is not
 proven is an exception: named with its number, left out of the receipt, never emptied. Keywords the owner
 changes at the target are theirs and no fault.
 
 * Every message any run of this job ever brought is asked for, also one the source no longer lists (because
   `empty` moved it to the trash, for instance). One that the target no longer holds blocks, and is named by
-  number. Not so one that a run had found deleted at the target while the source still had it.
+  number. Not so one that had arrived as sent and that a run found deleted at the target while the source still
+  had it. A copy given to one message does not count again for one that `empty` took.
 * A message whose keywords at the source differ from what was carried over is an exception: run again.
 * The receipt is rebuilt whole by every check, or removed. It lists each source folder once, under one
   UIDVALIDITY, with the size the source states, and for Gmail the `X-GM-MSGID` of every message.
@@ -611,8 +619,8 @@ is refused.
 * the receipt and the journal belong to one source, login and `act_as`; another one is refused;
 * before each portion the target is asked again for the copy that proves each message of it: the email must
   be there and its content must have the proven SHA-256. One missing stops the run before the portion moves.
-  What counts is the content: of two identical messages both may go while the target holds one of them. Between
-  the question and the removal lies a moment in which nobody else should clear the target: do not empty two
+  Each message has a copy of its own in the receipt, so of two identical messages neither leaves on the other's.
+  Between the question and the removal lies a moment in which nobody else should clear the target: do not empty two
   mailboxes into each other at the same time;
 * every portion is written to a journal beside the receipt (`<receipt>.journal`) before it moves: place at
   the source, size, SHA-256, target server and account. A damaged journal stops the tool; only an unfinished

@@ -677,6 +677,34 @@ fn left_put_back_and_left_again(tools: &Tools, destroyed: bool) {
     assert_eq!(uids(&case), [40], "{said}");
 }
 
+/// A copy lost between the check and the removal keeps its own message at the source, though an identical one
+/// has its copy at the target.
+#[test]
+fn an_identical_message_does_not_leave_on_the_others_copy() {
+    let Some(tools) = stalwart::server_tools("receipt_twin_lost") else {
+        return;
+    };
+    let mut state = gmail_account();
+    all_mail(&mut state).retain(|m| m.uid == 5);
+    let mut twin = all_mail(&mut state)[0].clone();
+    (twin.uid, twin.gm_msgid) = (40, 9_000_040);
+    all_mail(&mut state).push(twin);
+    let case = Case::new(&tools, state, "");
+    case.done("run");
+    case.done("verify");
+    destroy_copy_of(&case, 40);
+    let (status, said) = empty(&case);
+    assert_ne!(status, 0, "{said}");
+    let left: Vec<u64> = case
+        .fake
+        .folder(ALL)
+        .messages
+        .iter()
+        .map(|m| m.uid)
+        .collect();
+    assert_eq!(left, [40], "{said}");
+}
+
 /// The inventory and the journal together lost, or put back from before mail left: `empty` asks the target for
 /// every portion anyway, and no new check can hand one copy to two messages of the source.
 #[test]
